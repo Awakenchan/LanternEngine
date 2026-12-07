@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "common.h"
+#include "game_heaps.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -176,6 +177,16 @@ unsigned long PoolRefused(std::uint64_t mib) {
                                         DWORD(size >> 32), DWORD(size), nullptr);
     PoolAnswer& answer = answers[mib];
     answer.error = section ? 0 : GetLastError();
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (section && lazy && GlobalMemoryStatusEx(&status) &&
+        game_heaps::LazyCommitShort(mib, status.ullAvailPageFile >> 20)) {
+        CloseHandle(section);
+        section = nullptr;
+        answer.error = ERROR_COMMITMENT_LIMIT;
+        Log("Memory: BB_POOL_LAZY=1 needs %llu MiB of commit left for the game's heaps at the start, Windows has %llu MiB",
+            (unsigned long long)game_heaps::LazyStartMib(mib), (unsigned long long)(status.ullAvailPageFile >> 20));
+    }
     answer.section = section;
     answer.bytes = size;
     return answer.error;

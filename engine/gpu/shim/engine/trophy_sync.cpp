@@ -3,6 +3,7 @@
 #include "engine_state.h"
 #include "online_fixes.h"
 #include "trophy_rules.h"
+#include "trophy_unlocks.h"
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +23,9 @@ void Tick() {
     const bool have_mode = event_flag_mode(&mode);
     const char* role = TrophyRules::RoleName(OnlineFixes::PartyRole());
     g_sync.Read(player_record(), world_player_block(nullptr), have_mode, mode, event_flag_get_own,
-                [role](int trophy) { std::printf("Runtime: trophy %d earned in this save as %s\n", trophy, role); });
+                [role](int trophy) {
+                    std::printf("Runtime: trophy %d earned in this save as %s\n", trophy, role);
+                    Trophies::EarnedInSave(trophy, role);
+                });
 }
 }

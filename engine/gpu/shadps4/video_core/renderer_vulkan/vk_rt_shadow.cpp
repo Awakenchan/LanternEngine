@@ -16,12 +16,16 @@
 
 #include "bbport_settings.h"
 #include "common/thread.h"
+#include "engine/game_status.h"
+#include "engine/rt_memory.h"
 #include "lantern_switches.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/host_shaders/rt_shadow_comp.h"
 #include "video_core/host_shaders/rt_shadow_filter_comp.h"
 #include "video_core/host_shaders/rt_unproject_bounds_comp.h"
 #include "video_core/host_shaders/rt_unproject_comp.h"
+#include "video_core/renderer_vulkan/path_light_rules.h"
+#include "video_core/renderer_vulkan/path_trace_rules.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_effect_pass.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
@@ -29,6 +33,7 @@
 #include "video_core/renderer_vulkan/vk_object_motion.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_vram_owners.h"
 
 namespace Vulkan {
 namespace {
@@ -36,6 +41,7 @@ constexpr u32 MaxParams = 8192;
 static_assert(1 + 4 * MaxParams == Shader::MotionVectors::CaptureParamsCapacity);
 constexpr u32 MaxPositions = 8u << 20;
 constexpr u32 MaxInstances = 8192;
+constexpr u32 InstanceSlotCap = 4 * MaxInstances;
 constexpr u32 MaxInstancesPerDraw = 64;
 constexpr u32 MaxTrianglesPerBlas = 2u << 20;
 constexpr u32 NewTrianglesPerFrame = 200000;
@@ -44,7 +50,6 @@ constexpr u32 RebuildEveryFrames = 120;
 constexpr u32 RebuildSpread = 32;
 constexpr u64 UnusedFrames = 240;
 constexpr u64 KeptFrames = 2;
-constexpr vk::DeviceSize ScratchBytes = 192ull << 20;
 constexpr u32 NewEntriesPerFrame = 32;
 constexpr u64 RetryFrames = 30;
 constexpr u64 AsChunkBytes = 64ull << 20;
@@ -83,7 +88,8 @@ struct UnprojectPush {
 };
 static_assert(offsetof(UnprojectPush, box) == 56 && sizeof(UnprojectPush) == 60);
 constexpr u32 BoxWords = 6;
-constexpr u32 NoBox = UINT32_MAX;
+constexpr u32 NoBox = RtRules::NoBoxSlot;
+constexpr u64 BoxBytes = u64(BoxWords) * sizeof(u32);
 
 constexpr auto Compute = vk::PipelineStageFlagBits2::eComputeShader;
 constexpr auto AsBuild = vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR;
@@ -179,30 +185,10 @@ bool AppendTriangles(std::span<const Index> source, bool strip, bool restart, u3
 }
 }
 
-RtShadow::RtShadow(const Instance& instance_, Scheduler& scheduler_, CameraMotion& camera_motion_,
-                   const ObjectMotion& object_motion)
+RtShadowCore::RtShadowCore(const Instance& instance_, Scheduler& scheduler_,
+                           CameraMotion& camera_motion_, const ObjectMotion& object_motion)
     : instance{instance_}, scheduler{scheduler_}, camera_motion{camera_motion_} {
-    if (!BbSettings::Get().startup_effects[BbSettings::EffectRayTracing]) {
-        return;
-    }
-    if (!instance.IsRayQuerySupported()) {
-        std::printf("Ray tracing: off - this GPU or driver has no ray query\n");
-        return;
-    }
-    if (!instance.GetPhysicalDevice().getFeatures().vertexPipelineStoresAndAtomics) {
-        std::printf("Ray tracing: off - no vertex shader stores\n");
-        return;
-    }
-    if (!camera_motion.Enabled()) {
-        std::printf("Ray tracing: off - the camera is not tracked (BB_UPSCALER=none)\n");
-        return;
-    }
-    if (const char* env = std::getenv("LANTERN_RT_SCENE_MB"); env && env[0]) {
-        blas_limit = u64(std::clamp(std::strtoul(env, nullptr, 10), 64ul, 4096ul)) << 20;
-    }
-    if (const char* env = std::getenv("LANTERN_RT_SHADOW_RAYS"); env && env[0]) {
-        rays = std::clamp(u32(std::strtoul(env, nullptr, 10)), 1u, 16u);
-    }
+    FollowTuning(false);
     capturing = Setup(object_motion);
     if (capturing) {
         std::printf("Ray tracing: on, sun %u rays a pixel, lamps and bounced light\n", rays);
@@ -212,17 +198,17 @@ RtShadow::RtShadow(const Instance& instance_, Scheduler& scheduler_, CameraMotio
             diag_window.start_ns = NowNs();
             std::printf("Ray tracing CPU: on (BB_FRAME_STATS), a line every 5 s\n");
         }
+        path_sun_option = switches.rt_path_sun != 0;
+        path_samples_option = switches.rt_path_samples != 0;
         camera_map = switches.rt_camera_map;
         std::printf("Ray tracing camera map: %s (LANTERN_RT_CAMERA_MAP=%d)\n",
                     camera_map ? "on" : "off, linear search", camera_map ? 1 : 0);
-        if (switches.rt_new_budget > 0) {
-            new_budget.max_entries = NewEntriesPerFrame;
-            new_budget.max_ns = u64(switches.rt_new_budget) * 1000;
-            std::printf("Ray tracing new-entry budget: on (LANTERN_RT_NEW_BUDGET=%ld), %u new entries "
-                        "and %ld us of MakeEntry a frame, failed entries wait %llu frames; characters "
+        if (new_budget.On()) {
+            std::printf("Ray tracing new-entry budget: on (LANTERN_RT_NEW_BUDGET=%llu), %u new entries "
+                        "and %llu us of MakeEntry a frame, failed entries wait %llu frames; characters "
                         "never wait, meshes within 25 m use the whole budget, the rest its first half\n",
-                        switches.rt_new_budget, NewEntriesPerFrame, switches.rt_new_budget,
-                        (unsigned long long)RetryFrames);
+                        (unsigned long long)(new_budget.max_ns / 1000), NewEntriesPerFrame,
+                        (unsigned long long)(new_budget.max_ns / 1000), (unsigned long long)RetryFrames);
         }
         pool = switches.rt_pool;
         if (pool) {
@@ -247,6 +233,12 @@ RtShadow::RtShadow(const Instance& instance_, Scheduler& scheduler_, CameraMotio
         if (cutout_lamps) {
             std::printf("Ray tracing cut-out lamps: on (LANTERN_RT_CUTOUT_LAMPS=1), lamp rays pass "
                         "animated cut-outs as sun rays do; bounce still hits them\n");
+        }
+        cutout_classify = switches.rt_cutout_classify;
+        if (cutout_classify) {
+            std::printf("Ray tracing cut-out classifier: on (LANTERN_RT_CUTOUT_CLASSIFY=1), a draw whose "
+                        "pixel shader discards only by screen position, constants or a clip distance is "
+                        "solid, not a cut-out\n");
         }
         rigid = switches.rt_rigid;
         if (rigid) {
@@ -279,8 +271,26 @@ RtShadow::RtShadow(const Instance& instance_, Scheduler& scheduler_, CameraMotio
                         "scene frees down to 5/8, sparing what was seen in the last 90 frames until "
                         "the cap\n");
         }
+        area_release = switches.rt_area_release != 0;
+        if (area_release) {
+            std::printf("Ray tracing area release: on (LANTERN_RT_AREA_RELEASE=1), %u s after entering another "
+                        "area the static casters it has not drawn since it was entered are freed (the area left "
+                        "behind)\n",
+                        RtRules::AreaSettleSeconds);
+        }
+        index_vram = switches.rt_index_vram;
+        if (index_vram) {
+            std::printf("Ray tracing indices in video memory: on (LANTERN_RT_INDEX_VRAM=1), mesh indices "
+                        "are copied to video memory before their first build instead of being read "
+                        "from host-visible memory by every build and refit\n");
+        }
         if (switches.rt_persistent_scene) {
-            persistent = MakeBounds();
+            persistent = MakeBounds(switches.rt_boxes_vram);
+            if (persistent && bounds_readback.buffer) {
+                std::printf("Ray tracing boxes in video memory: on (LANTERN_RT_BOXES_VRAM=1), the bounds "
+                            "shader writes boxes in video memory and each build pass copies its boxes to a "
+                            "host-readable buffer read a few frames later\n");
+            }
             if (persistent) {
                 std::printf("Ray tracing persistent scene: on (LANTERN_RT_PERSISTENT_SCENE=1), still meshes "
                             "stay %llu frames unseen unless memory runs short or a stretch without a "
@@ -300,7 +310,7 @@ RtShadow::RtShadow(const Instance& instance_, Scheduler& scheduler_, CameraMotio
     }
 }
 
-RtShadow::~RtShadow() {
+RtShadowCore::~RtShadowCore() {
     StopSetup();
     if (!tried) {
         return;
@@ -338,24 +348,26 @@ RtShadow::~RtShadow() {
         device.destroyImageView(raw_view);
     }
     if (raw_image) {
-        vmaDestroyImage(instance.GetAllocator(), raw_image, raw_allocation);
+        Vulkan::VramOwners::DestroyImage(instance.GetAllocator(), raw_image, raw_allocation);
     }
     for (Buffer* b : {&capture_addresses, &both_addresses, &params, &positions, &scratch,
-                      &instance_data, &tlas_storage, &tlas_scratch, &bounds}) {
+                      &instance_data, &tlas_storage, &tlas_scratch, &bounds, &bounds_readback}) {
         Free(*b);
     }
+    Vulkan::VramOwners::rt_pool_held_bytes.store(0, std::memory_order_relaxed);
+    Vulkan::VramOwners::rt_pool_used_bytes.store(0, std::memory_order_relaxed);
 }
 
-RtShadow::DiagTimer::DiagTimer(u64* sink_) noexcept
+RtShadowCore::DiagTimer::DiagTimer(u64* sink_) noexcept
     : sink{sink_}, start{sink_ ? u64(NowNs()) : 0} {}
 
-RtShadow::DiagTimer::~DiagTimer() {
+RtShadowCore::DiagTimer::~DiagTimer() {
     if (sink) {
         *sink += u64(NowNs()) - start;
     }
 }
 
-void RtShadow::DiagFrameEnd() {
+void RtShadowCore::DiagFrameEnd() {
     auto& w = diag_window;
     const auto& f = diag_frame;
     ++w.frames;
@@ -439,18 +451,41 @@ void RtShadow::DiagFrameEnd() {
     if (pool) {
         const auto pool_lock = PoolLock();
         u64 as_bytes = 0, index_bytes = 0;
+        u32 as_outside = 0, index_outside = 0;
+        const auto outside = [&](const Buffer& buffer) {
+            VkMemoryPropertyFlags flags = 0;
+            if (buffer.allocation) {
+                vmaGetAllocationMemoryProperties(instance.GetAllocator(), buffer.allocation, &flags);
+            }
+            return (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0;
+        };
         for (const auto* chunks : {&as_chunks, &index_chunks}) {
             for (const Chunk& chunk : *chunks) {
                 VmaStatistics used{};
                 vmaGetVirtualBlockStatistics(chunk.block, &used);
                 (chunks == &as_chunks ? as_bytes : index_bytes) += used.allocationBytes;
+                (chunks == &as_chunks ? as_outside : index_outside) += outside(chunk.buffer) ? 1 : 0;
             }
         }
+        const auto where = [&](const Buffer& buffer) {
+            return !buffer.allocation ? "none" : outside(buffer) ? "system memory" : "video memory";
+        };
+        std::printf("Ray tracing memory: %u of %zu geometry chunks and %u of %zu index chunks outside video "
+                    "memory; positions in %s (%llu MiB, peak %.1f MiB a frame), scratch in %s (%llu MiB, peak "
+                    "%.1f MiB), boxes in %s%s%s\n",
+                    as_outside, as_chunks.size(), index_outside, index_chunks.size(), where(positions),
+                    (unsigned long long)(u64(positions_capacity) * 16 >> 20),
+                    double(u64(positions_peak) * 16) / 1048576.0, where(scratch),
+                    (unsigned long long)(scratch_capacity >> 20), double(scratch_report_peak) / 1048576.0, where(bounds),
+                    bounds_readback.allocation ? " (LANTERN_RT_BOXES_VRAM=1), read back from " : "",
+                    bounds_readback.allocation ? where(bounds_readback) : "");
         std::printf("Ray tracing pool (LANTERN_RT_POOL=1): %zu geometry chunks, %.0f MB used; %zu "
                     "index chunks, %.0f MB used; %.2f pooled and %.2f own buffers a frame%s\n",
                     as_chunks.size(), double(as_bytes) / 1048576.0, index_chunks.size(),
                     double(index_bytes) / 1048576.0, per(p.pooled), per(p.dedicated),
                     pool_full ? "; no room for more chunks now" : "");
+        positions_peak = 0;
+        scratch_report_peak = 0;
         if (pool_returned) {
             std::printf("Ray tracing pool (LANTERN_RT_POOL=1): %u empty chunks returned\n", pool_returned);
             pool_returned = 0;
@@ -498,7 +533,7 @@ void RtShadow::DiagFrameEnd() {
     w.start_ns = now;
 }
 
-bool RtShadow::Make(Buffer& out, vk::DeviceSize size, bool host, VkBufferUsageFlags usage) {
+bool RtShadowCore::Make(Buffer& out, vk::DeviceSize size, bool host, VkBufferUsageFlags usage) {
     const VkBufferCreateInfo buffer_ci{
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = size,
@@ -520,48 +555,72 @@ bool RtShadow::Make(Buffer& out, vk::DeviceSize size, bool host, VkBufferUsageFl
     }
     out.buffer = raw;
     out.mapped = info.pMappedData;
+    Vulkan::VramOwners::Note(&out == &positions                          ? BbEngine::VramOwners::Owner::RtPositions
+                             : &out == &scratch || &out == &tlas_scratch ? BbEngine::VramOwners::Owner::RtScratch
+                                                                         : BbEngine::VramOwners::Owner::RtStructures,
+                             instance.GetAllocator(), out.allocation);
     out.address = instance.GetDevice().getBufferAddress({.buffer = out.buffer});
     return out.address != 0;
 }
 
-void RtShadow::Free(Buffer& buffer) {
+void RtShadowCore::Free(Buffer& buffer) {
     if (buffer.buffer && buffer.allocation) {
-        vmaDestroyBuffer(instance.GetAllocator(), buffer.buffer, buffer.allocation);
+        Vulkan::VramOwners::DestroyBuffer(instance.GetAllocator(), buffer.buffer, buffer.allocation);
     }
     buffer = {};
 }
 
-bool RtShadow::MakeBounds() {
+bool RtShadowCore::MakeBoxBuffer(Buffer& out, bool host, VkBufferUsageFlags usage) {
+    const VkBufferCreateInfo buffer_ci{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = VkDeviceSize(4) * MaxParams * BoxWords * sizeof(u32),
+        .usage = usage,
+    };
+    const VmaAllocationCreateInfo alloc_ci =
+        host ? VmaAllocationCreateInfo{
+                   .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+                   .usage = VMA_MEMORY_USAGE_AUTO,
+                   .requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+               }
+             : VmaAllocationCreateInfo{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    VkBuffer raw{};
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &raw, &out.allocation, &info) !=
+        VK_SUCCESS) {
+        out = {};
+        return false;
+    }
+    out.buffer = raw;
+    out.mapped = info.pMappedData;
+    Vulkan::VramOwners::Note(BbEngine::VramOwners::Owner::RtStructures, instance.GetAllocator(), out.allocation);
+    return !host || out.mapped != nullptr;
+}
+
+bool RtShadowCore::MakeBounds(bool vram) {
     using enum vk::DescriptorType;
     if (!EffectPass::Create(instance, bounds_set, bounds_layout, bounds_pipeline, {eStorageBuffer, eStorageBuffer},
                             sizeof(UnprojectPush), RT_UNPROJECT_BOUNDS_COMP, "Ray tracing positions and bounds")) {
         return false;
     }
-    const VkBufferCreateInfo buffer_ci{
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = VkDeviceSize(4) * MaxParams * BoxWords * sizeof(u32),
-        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-    };
-    const VmaAllocationCreateInfo alloc_ci{
-        .flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
-        .usage = VMA_MEMORY_USAGE_AUTO,
-        .requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    };
-    VkBuffer raw{};
-    VmaAllocationInfo info{};
-    if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &raw, &bounds.allocation, &info) !=
-        VK_SUCCESS) {
+    constexpr VkBufferUsageFlags Copies = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (vram && !(MakeBoxBuffer(bounds, false, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | Copies) &&
+                  MakeBoxBuffer(bounds_readback, true, Copies))) {
+        Free(bounds);
+        Free(bounds_readback);
+        std::printf("Ray tracing boxes in video memory: off - the video memory or readback buffer could not be "
+                    "made, boxes stay in host-visible memory\n");
+    }
+    if (!bounds.buffer && !MakeBoxBuffer(bounds, true, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
         return false;
     }
-    bounds.buffer = raw;
-    bounds.mapped = info.pMappedData;
+    box_words = static_cast<u32*>(bounds_readback.buffer ? bounds_readback.mapped : bounds.mapped);
     for (auto& pending : bounds_pending) {
         pending.reserve(MaxParams);
     }
-    return bounds.mapped != nullptr;
+    return true;
 }
 
-u32 RtShadow::BoundsBox(Entry& entry) {
+u32 RtShadowCore::BoundsBox(Entry& entry) {
     if (!persistent || entry.dynamic || entry.rebuilt) {
         return NoBox;
     }
@@ -574,7 +633,7 @@ u32 RtShadow::BoundsBox(Entry& entry) {
         bounds_pending[entry.box_slot][entry.box_pending] = nullptr;
     }
     const u32 box = slot * MaxParams + u32(pending.size());
-    u32* words = static_cast<u32*>(bounds.mapped) + u64(box) * BoxWords;
+    u32* words = box_words + u64(box) * BoxWords;
     for (u32 i = 0; i < 3; ++i) {
         words[i] = RtRules::EmptyLow;
         words[3 + i] = RtRules::EmptyHigh;
@@ -586,9 +645,9 @@ u32 RtShadow::BoundsBox(Entry& entry) {
     return box;
 }
 
-void RtShadow::ReadBounds(u32 slot) {
+void RtShadowCore::ReadBounds(u32 slot) {
     auto& pending = bounds_pending[slot];
-    const u32* words = static_cast<const u32*>(bounds.mapped) + u64(slot) * MaxParams * BoxWords;
+    const u32* words = box_words + u64(slot) * MaxParams * BoxWords;
     for (std::size_t i = 0; i < pending.size(); ++i) {
         Entry* entry = pending[i];
         if (!entry) {
@@ -601,7 +660,7 @@ void RtShadow::ReadBounds(u32 slot) {
     pending.clear();
 }
 
-void RtShadow::PickOffscreen(const std::array<float, 12>& view, const std::array<float, 12>& inv_view,
+void RtShadowCore::PickOffscreen(const std::array<float, 12>& view, const std::array<float, 12>& inv_view,
                              const std::array<float, 4>& proj, u32 room) {
     offscreen.clear();
     offscreen_candidates.clear();
@@ -639,7 +698,7 @@ void RtShadow::PickOffscreen(const std::array<float, 12>& view, const std::array
     }
 }
 
-void RtShadow::Destroy(Entry& entry) {
+void RtShadowCore::Destroy(Entry& entry) {
     if (entry.box_pending != NoBox) {
         bounds_pending[entry.box_slot][entry.box_pending] = nullptr;
         entry.box_pending = NoBox;
@@ -648,14 +707,17 @@ void RtShadow::Destroy(Entry& entry) {
     const auto device = instance.GetDevice();
     const auto allocator = instance.GetAllocator();
     DeferFree([device, allocator, handle = entry.handle, storage = entry.storage,
-               indices = entry.indices, retired = retired,
+               indices = entry.indices, upload = entry.index_upload, retired = retired,
                slices = std::array{entry.storage_slice, entry.index_slice}] {
         device.destroyAccelerationStructureKHR(handle);
         if (storage.allocation) {
-            vmaDestroyBuffer(allocator, storage.buffer, storage.allocation);
+            Vulkan::VramOwners::DestroyBuffer(allocator, storage.buffer, storage.allocation);
         }
         if (indices.allocation) {
-            vmaDestroyBuffer(allocator, indices.buffer, indices.allocation);
+            Vulkan::VramOwners::DestroyBuffer(allocator, indices.buffer, indices.allocation);
+        }
+        if (upload.allocation) {
+            Vulkan::VramOwners::DestroyBuffer(allocator, upload.buffer, upload.allocation);
         }
         if (retired && (slices[0].block || slices[1].block)) {
             std::scoped_lock lock{retired->mutex};
@@ -668,7 +730,7 @@ void RtShadow::Destroy(Entry& entry) {
     });
 }
 
-void RtShadow::DeferFree(Common::UniqueFunction<void>&& free) {
+void RtShadowCore::DeferFree(Common::UniqueFunction<void>&& free) {
     if (!free_off_thread) {
         scheduler.DeferOperation(std::move(free));
         return;
@@ -680,7 +742,7 @@ void RtShadow::DeferFree(Common::UniqueFunction<void>&& free) {
     free_wake.notify_one();
 }
 
-void RtShadow::FreeLoop(std::stop_token stop) {
+void RtShadowCore::FreeLoop(std::stop_token stop) {
     Common::SetCurrentThreadName("bb:RtFree");
     Semaphore& semaphore = *scheduler.GetWorkSemaphore();
     const auto device = instance.GetDevice();
@@ -724,7 +786,7 @@ void RtShadow::FreeLoop(std::stop_token stop) {
     }
 }
 
-void RtShadow::StopFree() {
+void RtShadowCore::StopFree() {
     if (!free_off_thread) {
         return;
     }
@@ -743,11 +805,11 @@ void RtShadow::StopFree() {
     }
 }
 
-std::unique_lock<std::mutex> RtShadow::PoolLock() {
+std::unique_lock<std::mutex> RtShadowCore::PoolLock() {
     return setup_worker ? std::unique_lock{pool_mutex} : std::unique_lock<std::mutex>{};
 }
 
-bool RtShadow::Suballocate(std::vector<Chunk>& chunks, bool host, VkBufferUsageFlags usage,
+bool RtShadowCore::Suballocate(std::vector<Chunk>& chunks, bool host, VkBufferUsageFlags usage,
                            u64 chunk_bytes, u64 size, u64 align, Buffer& out, u64& offset,
                            Slice& slice, u64 at_frame, u32& pooled) {
     if (!pool || size > chunk_bytes / 2) {
@@ -810,7 +872,7 @@ bool RtShadow::Suballocate(std::vector<Chunk>& chunks, bool host, VkBufferUsageF
     return take(chunks.back());
 }
 
-void RtShadow::ReturnEmptyChunks() {
+void RtShadowCore::ReturnEmptyChunks() {
     const auto pool_lock = PoolLock();
     const auto allocator = instance.GetAllocator();
     for (auto* chunks : {&as_chunks, &index_chunks}) {
@@ -820,7 +882,7 @@ void RtShadow::ReturnEmptyChunks() {
             }
             vmaDestroyVirtualBlock(chunk.block);
             DeferFree([allocator, buffer = chunk.buffer] {
-                vmaDestroyBuffer(allocator, buffer.buffer, buffer.allocation);
+                Vulkan::VramOwners::DestroyBuffer(allocator, buffer.buffer, buffer.allocation);
             });
             ++pool_returned;
             return true;
@@ -828,7 +890,67 @@ void RtShadow::ReturnEmptyChunks() {
     }
 }
 
-void RtShadow::FreeNow(Buffer& buffer, Slice& slice) {
+void RtShadowCore::PublishPool() {
+    const auto pool_lock = PoolLock();
+    u64 held = 0, used = 0;
+    for (const auto* chunks : {&as_chunks, &index_chunks}) {
+        for (const Chunk& chunk : *chunks) {
+            VkMemoryPropertyFlags flags = 0;
+            vmaGetAllocationMemoryProperties(instance.GetAllocator(), chunk.buffer.allocation, &flags);
+            if (!(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                continue;
+            }
+            VmaStatistics now{};
+            vmaGetVirtualBlockStatistics(chunk.block, &now);
+            held += now.blockBytes;
+            used += now.allocationBytes;
+        }
+    }
+    Vulkan::VramOwners::rt_pool_held_bytes.store(held, std::memory_order_relaxed);
+    Vulkan::VramOwners::rt_pool_used_bytes.store(used, std::memory_order_relaxed);
+}
+
+void RtShadowCore::FitScratch() {
+    if (!memory_fit || !builds.empty()) {
+        return;
+    }
+    const u64 window = frame - scratch_window_frame;
+    const u64 next = BbEngine::RtMemory::NextScratch(scratch_capacity, scratch_wanted, scratch_peak, window);
+    const u64 peak = scratch_peak;
+    if (window >= BbEngine::RtMemory::kWindowFrames || scratch_wanted > scratch_capacity) {
+        scratch_wanted = 0;
+        scratch_peak = 0;
+        scratch_window_frame = frame;
+    }
+    if (next == scratch_capacity) {
+        return;
+    }
+    if (next > scratch_capacity && !EffectPass::HasRoom(instance, next - scratch_capacity)) {
+        if (!scratch_refused) {
+            std::printf("Ray tracing memory fit: no room to grow scratch from %llu to %llu MiB, builds over it "
+                        "wait\n",
+                        (unsigned long long)(scratch_capacity >> 20), (unsigned long long)(next >> 20));
+        }
+        scratch_refused = true;
+        return;
+    }
+    const Buffer old = scratch;
+    scratch = {};
+    if (!Make(scratch, next, false, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        Free(scratch);
+        scratch = old;
+        return;
+    }
+    const auto allocator = instance.GetAllocator();
+    DeferFree([allocator, old] { Vulkan::VramOwners::DestroyBuffer(allocator, old.buffer, old.allocation); });
+    std::printf("Ray tracing memory fit: scratch %llu -> %llu MiB (peak %llu MiB in the last window)\n",
+                (unsigned long long)(scratch_capacity >> 20), (unsigned long long)(next >> 20),
+                (unsigned long long)(peak >> 20));
+    scratch_capacity = next;
+    scratch_refused = false;
+}
+
+void RtShadowCore::FreeNow(Buffer& buffer, Slice& slice) {
     if (slice.block) {
         const auto pool_lock = PoolLock();
         vmaVirtualFree(slice.block, slice.allocation);
@@ -839,7 +961,7 @@ void RtShadow::FreeNow(Buffer& buffer, Slice& slice) {
     Free(buffer);
 }
 
-void RtShadow::DrainRetired() {
+void RtShadowCore::DrainRetired() {
     if (!retired) {
         return;
     }
@@ -854,7 +976,7 @@ void RtShadow::DrainRetired() {
     }
 }
 
-bool RtShadow::Setup(const ObjectMotion& object_motion) {
+bool RtShadowCore::Setup(const ObjectMotion& object_motion) {
     tried = true;
     const auto device = instance.GetDevice();
     using enum vk::DescriptorType;
@@ -875,12 +997,24 @@ bool RtShadow::Setup(const ObjectMotion& object_motion) {
                             "Ray tracing positions")) {
         return false;
     }
+    memory_fit = Lantern::Switches::Get().rt_memory_fit;
+    scratch_capacity = BbEngine::RtMemory::ScratchStart(memory_fit);
+    const u64 positions_bytes = BbEngine::RtMemory::PositionsBytes(memory_fit, instance.GetDeviceMemoryBudgetNow());
+    positions_capacity = u32(std::min<u64>(MaxPositions, positions_bytes / 16));
+    if (memory_fit) {
+        std::printf("Ray tracing memory fit: on (LANTERN_RT_MEMORY_FIT=1), positions %llu MiB, scratch starts at "
+                    "%llu MiB and grows to what the builds need up to %llu MiB, shrinking after %llu quiet frames\n",
+                    (unsigned long long)(u64(positions_capacity) * 16 >> 20),
+                    (unsigned long long)(scratch_capacity >> 20),
+                    (unsigned long long)(BbEngine::RtMemory::kScratchMax >> 20),
+                    (unsigned long long)BbEngine::RtMemory::kWindowFrames);
+    }
     if (!Make(params, vk::DeviceSize(1 + 4 * MaxParams) * 32, true, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
-        !Make(positions, vk::DeviceSize(MaxPositions) * 16, false,
+        !Make(positions, vk::DeviceSize(positions_capacity) * 16, false,
               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | InputUsage) ||
-        !Make(scratch, ScratchBytes, false, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+        !Make(scratch, scratch_capacity, false, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
         !Make(instance_data,
-              vk::DeviceSize(4 * MaxInstances) * sizeof(vk::AccelerationStructureInstanceKHR), true,
+              vk::DeviceSize(4) * InstanceSlotCap * sizeof(vk::AccelerationStructureInstanceKHR), true,
               InputUsage) ||
         !Make(capture_addresses, 16, true, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
         !Make(both_addresses, 32, true, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
@@ -958,17 +1092,19 @@ bool RtShadow::Setup(const ObjectMotion& object_motion) {
     return true;
 }
 
-bool RtShadow::Wanted() const {
+bool RtShadowCore::Wanted() const {
     return capturing && !failed &&
-           BbSettings::Get().effects[BbSettings::EffectRayTracing].load(std::memory_order_relaxed);
+           (BbSettings::Get().effects[BbSettings::EffectRayTracing].load(std::memory_order_relaxed) ||
+            PathTrace::On(BbSettings::Get().effects[BbSettings::EffectPathTracing].load(std::memory_order_relaxed),
+                          BbSettings::Get().path_tracing_blocked));
 }
 
-bool RtShadow::Complete() const {
+bool RtShadowCore::Complete() const {
     return Wanted() && !frame_entries.empty() &&
            camera_motion.PassMatrices().valid;
 }
 
-void RtShadow::BindAddresses(vk::PipelineLayout layout, u32 mode) {
+void RtShadowCore::BindAddresses(vk::PipelineLayout layout, u32 mode) {
     const vk::DescriptorSet set = mode == 3u ? both_set : capture_set;
     scheduler.Record([layout, set](vk::CommandBuffer command) {
         command.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout,
@@ -976,7 +1112,7 @@ void RtShadow::BindAddresses(vk::PipelineLayout layout, u32 mode) {
     });
 }
 
-bool RtShadow::ToWorld(const float* constants, bool perspective, std::array<float, 12>& out) const {
+bool RtShadowCore::ToWorld(const float* constants, bool perspective, std::array<float, 12>& out) const {
     const float* proj = constants + 52;
     const bool ortho = proj[12] == 0.0f && proj[13] == 0.0f && proj[14] == 0.0f && proj[15] == 1.0f;
     if (!ortho && !perspective) {
@@ -1000,7 +1136,7 @@ bool RtShadow::ToWorld(const float* constants, bool perspective, std::array<floa
     return std::ranges::all_of(out, [](float v) { return std::isfinite(v); });
 }
 
-u32 RtShadow::Param(u32 store, const Entry& entry) {
+u32 RtShadowCore::Param(u32 store, const Entry& entry) {
     if (params_used >= MaxParams) {
         return 0;
     }
@@ -1019,7 +1155,7 @@ u32 RtShadow::Param(u32 store, const Entry& entry) {
     return index;
 }
 
-std::unique_ptr<RtShadow::Entry> RtShadow::MakeEntry(const Draw& draw, u8 mask) {
+std::unique_ptr<RtShadowCore::Entry> RtShadowCore::MakeEntry(const Draw& draw, u8 mask) {
     Made made = CreateEntry({.indices = reinterpret_cast<const void*>(draw.indices),
                        .palette = draw.palette,
                        .index_size = draw.index_size,
@@ -1038,7 +1174,7 @@ std::unique_ptr<RtShadow::Entry> RtShadow::MakeEntry(const Draw& draw, u8 mask) 
     return std::move(made.entry);
 }
 
-void RtShadow::Settle(const Made& made) {
+void RtShadowCore::Settle(const Made& made) {
     path_window.pooled += made.pooled;
     path_window.dedicated += made.dedicated;
     if (made.unsupported) {
@@ -1063,7 +1199,7 @@ void RtShadow::Settle(const Made& made) {
     }
 }
 
-RtShadow::Made RtShadow::CreateEntry(const Source& draw, u8 mask, u64 scene_bytes, u64 at_frame) {
+RtShadowCore::Made RtShadowCore::CreateEntry(const Source& draw, u8 mask, u64 scene_bytes, u64 at_frame) {
     const auto device = instance.GetDevice();
     Made made;
     u32 lo = UINT32_MAX, hi = 0;
@@ -1123,15 +1259,29 @@ RtShadow::Made RtShadow::CreateEntry(const Source& draw, u8 mask, u64 scene_byte
     }
     const u64 index_bytes = list.size() * sizeof(u32);
     u64 index_offset = 0;
-    if (!Suballocate(index_chunks, true, InputUsage, IndexChunkBytes, index_bytes, 16, entry->indices,
+    const VkBufferUsageFlags index_usage = index_vram ? InputUsage | VK_BUFFER_USAGE_TRANSFER_DST_BIT : InputUsage;
+    if (!Suballocate(index_chunks, !index_vram, index_usage, IndexChunkBytes, index_bytes, 16, entry->indices,
                      index_offset, entry->index_slice, at_frame, made.pooled)) {
         made.dedicated += pool ? 1 : 0;
-        if (!Make(entry->indices, index_bytes, true, InputUsage)) {
+        if (!Make(entry->indices, index_bytes, !index_vram, index_usage)) {
             made.over = OverIndexBuffer;
             return made;
         }
     }
-    std::memcpy(entry->indices.mapped, list.data(), list.size() * sizeof(u32));
+    entry->index_offset = index_offset;
+    entry->index_size = index_bytes;
+    if (index_vram) {
+        if (!Make(entry->index_upload, index_bytes, true, VK_BUFFER_USAGE_TRANSFER_SRC_BIT) ||
+            !entry->index_upload.mapped) {
+            Free(entry->index_upload);
+            FreeNow(entry->indices, entry->index_slice);
+            made.over = OverIndexBuffer;
+            return made;
+        }
+        std::memcpy(entry->index_upload.mapped, list.data(), list.size() * sizeof(u32));
+    } else {
+        std::memcpy(entry->indices.mapped, list.data(), list.size() * sizeof(u32));
+    }
     vk::AccelerationStructureGeometryKHR geometry{
         .geometryType = vk::GeometryTypeKHR::eTriangles,
         .geometry = {.triangles = vk::AccelerationStructureGeometryTrianglesDataKHR{
@@ -1162,6 +1312,7 @@ RtShadow::Made RtShadow::CreateEntry(const Source& draw, u8 mask, u64 scene_byte
         if (!Make(entry->storage, sizes.accelerationStructureSize, false,
                   VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR)) {
             FreeNow(entry->indices, entry->index_slice);
+            Free(entry->index_upload);
             made.over = OverStorage;
             return made;
         }
@@ -1175,6 +1326,7 @@ RtShadow::Made RtShadow::CreateEntry(const Source& draw, u8 mask, u64 scene_byte
     if (result != vk::Result::eSuccess) {
         FreeNow(entry->indices, entry->index_slice);
         FreeNow(entry->storage, entry->storage_slice);
+        Free(entry->index_upload);
         made.over = OverStorage;
         made.result = result;
         made.as_bytes = sizes.accelerationStructureSize;
@@ -1187,12 +1339,12 @@ RtShadow::Made RtShadow::CreateEntry(const Source& draw, u8 mask, u64 scene_byte
     return made;
 }
 
-void RtShadow::Retire(Entry& entry) {
+void RtShadowCore::Retire(Entry& entry) {
     entry.bytes = 0;
     Destroy(entry);
 }
 
-void RtShadow::SubmitSetup(const Draw& draw, u8 mask, u64 key, bool shared) {
+void RtShadowCore::SubmitSetup(const Draw& draw, u8 mask, u64 key, bool shared) {
     if (setup_keys.Pending(key)) {
         ++setup_window.waiting;
         return;
@@ -1255,7 +1407,7 @@ void RtShadow::SubmitSetup(const Draw& draw, u8 mask, u64 key, bool shared) {
     setup_wake.notify_one();
 }
 
-void RtShadow::SetupLoop(std::stop_token stop) {
+void RtShadowCore::SetupLoop(std::stop_token stop) {
     Common::SetCurrentThreadName("bb:RtSetup");
     while (true) {
         SetupJob job;
@@ -1288,7 +1440,7 @@ void RtShadow::SetupLoop(std::stop_token stop) {
     }
 }
 
-void RtShadow::StopSetup() {
+void RtShadowCore::StopSetup() {
     if (!setup_worker) {
         return;
     }
@@ -1297,7 +1449,7 @@ void RtShadow::StopSetup() {
     setup_worker = false;
 }
 
-void RtShadow::HandOffReady() {
+void RtShadowCore::HandOffReady() {
     if (!setup_worker) {
         return;
     }
@@ -1342,11 +1494,11 @@ void RtShadow::HandOffReady() {
                      });
 }
 
-u32 RtShadow::LampRayMask() const noexcept {
+u32 RtShadowCore::LampRayMask() const noexcept {
     return cutout_lamps ? u32(0xffu & ~u32(CutShadowMask | CutCameraMask)) : 0xffu;
 }
 
-u32 RtShadow::KeepPrevious(Entry& entry) {
+u32 RtShadowCore::KeepPrevious(Entry& entry) {
     if (!RtRules::KeepInScene(keep_previous, entry.built, frame - entry.data_frame)) {
         path_window.not_kept += keep_previous ? 1 : 0;
         path_window.too_old += keep_previous && entry.built ? 1 : 0;
@@ -1358,7 +1510,7 @@ u32 RtShadow::KeepPrevious(Entry& entry) {
     return 0;
 }
 
-u32 RtShadow::PrepareDraw(const Draw& draw) {
+u32 RtShadowCore::PrepareDraw(const Draw& draw) {
     if (!Wanted() || (!draw.shadow_pass && !draw.camera_pass)) {
         return 0;
     }
@@ -1368,14 +1520,20 @@ u32 RtShadow::PrepareDraw(const Draw& draw) {
     if (!draw.solid) {
         return 0;
     }
-    const bool cut_out = draw.alpha && (draw.skinned || draw.palette != 0);
+    const bool screen_solid = cutout_classify && draw.alpha && draw.screen_discard;
+    const bool alpha = draw.alpha && !screen_solid;
+    if (screen_solid) {
+        ++stats.screen_solid;
+        stats.screen_characters += draw.skinned || draw.palette != 0 ? 1 : 0;
+    }
+    const bool cut_out = alpha && (draw.skinned || draw.palette != 0);
     if (cut_out) {
         ++stats.cut_characters;
         if (cutout_map) {
             ++(draw.shadow_pass ? path_window.cut_casters : path_window.cut_camera);
             alpha_casters += draw.shadow_pass ? 1 : 0;
         }
-    } else if (draw.alpha) {
+    } else if (alpha) {
         ++stats.alpha;
         if (draw.shadow_pass) {
             ++alpha_casters;
@@ -1578,11 +1736,16 @@ u32 RtShadow::PrepareDraw(const Draw& draw) {
         }
         const u64 stored = u64(entry.vertices) * entry.instances;
         const u64 needed = (update ? entry.update_scratch : entry.scratch) + 256;
-        if (positions_used + stored > MaxPositions || scratch_used + needed > ScratchBytes || over) {
-            CountOver(positions_used + stored > MaxPositions ? OverPositions
-                      : scratch_used + needed > ScratchBytes ? OverScratch
-                      : entry.rebuilt                        ? OverRebuiltCap
-                                                             : OverNewCap);
+        const bool no_positions = positions_used + stored > positions_capacity;
+        const bool no_scratch = scratch_used + needed > scratch_capacity;
+        if (no_scratch && !no_positions && !over) {
+            scratch_wanted = std::max(scratch_wanted, scratch_used + needed);
+        }
+        if (no_positions || no_scratch || over) {
+            CountOver(no_positions    ? OverPositions
+                      : no_scratch    ? OverScratch
+                      : entry.rebuilt ? OverRebuiltCap
+                                      : OverNewCap);
             return KeepPrevious(entry);
         }
         param = Param(positions_used, entry);
@@ -1594,6 +1757,9 @@ u32 RtShadow::PrepareDraw(const Draw& draw) {
         entry.data_frame = frame;
         positions_used += u32(stored);
         scratch_used += needed;
+        positions_peak = std::max(positions_peak, positions_used);
+        scratch_peak = std::max(scratch_peak, scratch_used);
+        scratch_report_peak = std::max(scratch_report_peak, scratch_used);
         if (!update) {
             if (entry.rebuilt) {
                 rebuilt_triangles += entry.triangles;
@@ -1619,7 +1785,7 @@ u32 RtShadow::PrepareDraw(const Draw& draw) {
     return param;
 }
 
-void RtShadow::RecordBuilds() {
+void RtShadowCore::RecordBuilds() {
     if (builds.empty()) {
         return;
     }
@@ -1630,16 +1796,31 @@ void RtShadow::RecordBuilds() {
         std::vector<vk::AccelerationStructureBuildRangeInfoKHR> ranges;
         std::vector<const vk::AccelerationStructureBuildRangeInfoKHR*> pointers;
         std::vector<UnprojectPush> unproject;
+        std::vector<vk::AccelerationStructureBuildGeometryInfoKHR> full_infos, refit_infos;
+        std::vector<const vk::AccelerationStructureBuildRangeInfoKHR*> full_pointers, refit_pointers;
+        std::vector<std::pair<vk::Buffer, vk::Buffer>> upload_buffers;
+        std::vector<vk::BufferCopy> upload_copies;
     };
     auto job = std::make_shared<Job>();
     job->geometries.reserve(builds.size());
     job->ranges.reserve(builds.size());
     job->unproject.reserve(builds.size());
     u64 scratch_at = 0;
+    RtRules::BoxSpan box_span;
     const auto align = [&](u64 v) { return (v + scratch_align - 1) / scratch_align * scratch_align; };
     for (const Build& build : builds) {
         Entry& e = *build.entry;
+        if (e.index_upload.buffer) {
+            job->upload_buffers.push_back({e.index_upload.buffer, e.indices.buffer});
+            job->upload_copies.push_back({0, e.index_offset, e.index_size});
+            const auto allocator = instance.GetAllocator();
+            DeferFree([allocator, upload = e.index_upload] {
+                Vulkan::VramOwners::DestroyBuffer(allocator, upload.buffer, upload.allocation);
+            });
+            e.index_upload = {};
+        }
         job->unproject.push_back({build.to_world, build.store, e.vertices * e.instances, BoundsBox(e)});
+        box_span.Add(job->unproject.back().box);
         job->geometries.push_back({
             .geometryType = vk::GeometryTypeKHR::eTriangles,
             .geometry = {.triangles = vk::AccelerationStructureGeometryTrianglesDataKHR{
@@ -1670,13 +1851,18 @@ void RtShadow::RecordBuilds() {
         e.built = true;
         ++(build.update ? diag_window.refit : diag_window.built);
     }
+    for (std::size_t i = 0; i < builds.size(); ++i) {
+        const bool update = builds[i].update;
+        (update ? job->refit_infos : job->full_infos).push_back(job->infos[i]);
+        (update ? job->refit_pointers : job->full_pointers).push_back(job->pointers[i]);
+    }
     builds.clear();
     positions_used = 0;
     scratch_used = 0;
     auto* profiler = GpuProfiler::Get();
     const u64 resume = profiler ? profiler->Current() : 0;
     if (resume) {
-        EffectPass::Mark(13, "ray tracing geometry builds");
+        EffectPass::Mark(13, "ray tracing geometry: positions");
     }
     scheduler.RecordCrumb(
         {.name = "Ray tracing geometry"},
@@ -1684,6 +1870,8 @@ void RtShadow::RecordBuilds() {
          unproject_pipeline = persistent ? *bounds_pipeline : *unproject_pipeline,
          unproject_layout = persistent ? *bounds_layout : *unproject_layout,
          bounds = persistent ? bounds.buffer : vk::Buffer{},
+         readback = persistent ? bounds_readback.buffer : vk::Buffer{},
+         box_copy = vk::BufferCopy{box_span.Offset(BoxBytes), box_span.Offset(BoxBytes), box_span.Bytes(BoxBytes)},
          push_size = persistent ? u32(sizeof(UnprojectPush)) : u32(offsetof(UnprojectPush, box))](
             vk::CommandBuffer cmdbuf) {
             const auto memory = [&](vk::PipelineStageFlags2 src, vk::AccessFlags2 src_access,
@@ -1692,6 +1880,18 @@ void RtShadow::RecordBuilds() {
                                                  .dstStageMask = dst, .dstAccessMask = dst_access};
                 cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
             };
+            if (!job->upload_copies.empty()) {
+                for (std::size_t i = 0; i < job->upload_copies.size(); ++i) {
+                    cmdbuf.copyBuffer(job->upload_buffers[i].first, job->upload_buffers[i].second,
+                                      job->upload_copies[i]);
+                }
+                memory(vk::PipelineStageFlagBits2::eAllTransfer, vk::AccessFlagBits2::eTransferWrite, AsBuild,
+                       vk::AccessFlagBits2::eAccelerationStructureReadKHR | vk::AccessFlagBits2::eShaderRead);
+            }
+            const bool copy_boxes = readback && box_copy.size != 0;
+            if (copy_boxes) {
+                cmdbuf.copyBuffer(readback, bounds, box_copy);
+            }
             memory(vk::PipelineStageFlagBits2::eAllCommands, vk::AccessFlagBits2::eMemoryWrite, Compute,
                    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
             const vk::DescriptorBufferInfo position_info{positions, 0, VK_WHOLE_SIZE};
@@ -1714,22 +1914,46 @@ void RtShadow::RecordBuilds() {
                    vk::AccessFlagBits2::eAccelerationStructureReadKHR |
                        vk::AccessFlagBits2::eAccelerationStructureWriteKHR |
                        vk::AccessFlagBits2::eShaderRead);
-            if (bounds) {
+            if (copy_boxes) {
+                memory(Compute, vk::AccessFlagBits2::eShaderWrite, vk::PipelineStageFlagBits2::eCopy,
+                       vk::AccessFlagBits2::eTransferRead);
+                cmdbuf.copyBuffer(bounds, readback, box_copy);
+                memory(vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite,
+                       vk::PipelineStageFlagBits2::eHost, vk::AccessFlagBits2::eHostRead);
+            } else if (bounds && !readback) {
                 memory(Compute, vk::AccessFlagBits2::eShaderWrite, vk::PipelineStageFlagBits2::eHost,
                        vk::AccessFlagBits2::eHostRead);
             }
-            cmdbuf.buildAccelerationStructuresKHR(job->infos, job->pointers);
-            memory(AsBuild, vk::AccessFlagBits2::eAccelerationStructureWriteKHR, AsBuild,
-                   vk::AccessFlagBits2::eAccelerationStructureReadKHR |
-                       vk::AccessFlagBits2::eAccelerationStructureWriteKHR);
         });
+    if (resume) {
+        EffectPass::Mark(18, "ray tracing geometry: full builds");
+    }
+    scheduler.RecordCrumb({.name = "Ray tracing full builds"}, [job](vk::CommandBuffer cmdbuf) {
+        if (!job->full_infos.empty()) {
+            cmdbuf.buildAccelerationStructuresKHR(job->full_infos, job->full_pointers);
+        }
+    });
+    if (resume) {
+        EffectPass::Mark(17, "ray tracing geometry: refits");
+    }
+    scheduler.RecordCrumb({.name = "Ray tracing refits"}, [job](vk::CommandBuffer cmdbuf) {
+        if (!job->refit_infos.empty()) {
+            cmdbuf.buildAccelerationStructuresKHR(job->refit_infos, job->refit_pointers);
+        }
+        const vk::MemoryBarrier2 barrier{.srcStageMask = AsBuild,
+                                         .srcAccessMask = vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
+                                         .dstStageMask = AsBuild,
+                                         .dstAccessMask = vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+                                                          vk::AccessFlagBits2::eAccelerationStructureWriteKHR};
+        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+    });
     if (profiler && resume) {
         profiler->Resume(resume);
     }
     tlas_count = 0;
 }
 
-bool RtShadow::PrepareScene() {
+bool RtShadowCore::PrepareScene() {
     const auto camera = camera_motion.PassMatrices();
     if (!Wanted()) {
         return false;
@@ -1749,10 +1973,16 @@ bool RtShadow::PrepareScene() {
     if (persistent ? RtRules::SceneUnchanged(count, tlas_count, drawn, tlas_drawn) : count == tlas_count) {
         return true;
     }
+    u32 first = 0;
+    if (!RtRules::InstanceRegion(instances_used, count, InstanceSlotCap, first)) {
+        ++stats.instance_regions_full;
+        return false;
+    }
+    instances_used = first + count;
     tlas_drawn = drawn;
     const u32 slot = u32(frame % 4);
-    auto* out = static_cast<vk::AccelerationStructureInstanceKHR*>(instance_data.mapped) +
-                slot * MaxInstances;
+    const u64 region = u64(slot) * InstanceSlotCap + first;
+    auto* out = static_cast<vk::AccelerationStructureInstanceKHR*>(instance_data.mapped) + region;
     u64 triangles = 0;
     for (u32 i = 0; i < count; ++i) {
         const Entry* entry = i < drawn ? frame_entries[i] : offscreen[i - drawn];
@@ -1772,7 +2002,7 @@ bool RtShadow::PrepareScene() {
     tlas_count = count;
     slot_ticks[slot] = scheduler.CurrentTick();
     const u64 instances_address =
-        instance_data.address + u64(slot) * MaxInstances * sizeof(vk::AccelerationStructureInstanceKHR);
+        instance_data.address + region * sizeof(vk::AccelerationStructureInstanceKHR);
     auto* profiler = GpuProfiler::Get();
     const u64 resume = profiler ? profiler->Current() : 0;
     if (resume) {
@@ -1821,7 +2051,7 @@ bool RtShadow::PrepareScene() {
     return true;
 }
 
-bool RtShadow::MakeRaw(u32 width, u32 height) {
+bool RtShadowCore::MakeRaw(u32 width, u32 height) {
     if (raw_image && raw_width == width && raw_height == height) {
         return true;
     }
@@ -1831,7 +2061,7 @@ bool RtShadow::MakeRaw(u32 width, u32 height) {
         scheduler.DeferOperation([device, allocator, image = raw_image, memory = raw_allocation,
                                   view = raw_view] {
             device.destroyImageView(view);
-            vmaDestroyImage(allocator, image, memory);
+            Vulkan::VramOwners::DestroyImage(allocator, image, memory);
         });
         raw_image = vk::Image{};
         raw_view = vk::ImageView{};
@@ -1853,6 +2083,7 @@ bool RtShadow::MakeRaw(u32 width, u32 height) {
     if (vmaCreateImage(allocator, &image_ci, &alloc_ci, &raw, &raw_allocation, nullptr) != VK_SUCCESS) {
         return false;
     }
+    Vulkan::VramOwners::Note(BbEngine::VramOwners::Owner::RtImages, allocator, raw_allocation);
     raw_image = raw;
     const auto [result, view] = device.createImageView({
         .image = raw_image,
@@ -1869,16 +2100,36 @@ bool RtShadow::MakeRaw(u32 width, u32 height) {
     return true;
 }
 
-bool RtShadow::Record(const Inputs& in) {
+bool RtShadowCore::Record(const Inputs& in) {
     if (!PrepareScene() || !MakeRaw(in.width, in.height)) {
         return false;
     }
+    const auto& settings = BbSettings::Get();
+    const bool path_on =
+        PathTrace::On(settings.effects[BbSettings::EffectPathTracing].load(std::memory_order_relaxed),
+                      settings.path_tracing_blocked);
+    const bool path_sun = path_sun_option && path_on;
+    const auto sun = PathLight::Sun(
+        path_sun, rays, camera_motion.Jittered(),
+        PathLight::MoreSamples(path_samples_option,
+                               BbSettings::PathQuality(settings.rt_path_quality.load(std::memory_order_relaxed))));
+    if (path_sun != path_sun_on) {
+        path_sun_on = path_sun;
+        BbSettings::MarkPathPart(BbSettings::Get().path_parts, BbSettings::PathPartSun, path_sun);
+        if (path_sun) {
+            std::printf("Path traced sun: on, the sun and moon cone is traced with at least 2 rays a pixel and its "
+                        "noise moves each frame under an upscaler's jitter (LANTERN_RT_PATH_SUN=1)\n");
+        } else {
+            const char* why = PathLight::SunOff(path_sun_option, path_on);
+            std::printf("Path traced sun: off, %s; the ray traced sun as before\n", why ? why : "unknown");
+        }
+    }
     const TracePush trace{
         .buf_off = in.constants_offset_word,
-        .frame_index = 0u,
+        .frame_index = sun.animate ? in.frame_index : 0u,
         .size = {float(in.width), float(in.height)},
-        .rays = rays,
-        .light_tan = 0.02f,
+        .rays = sun.rays,
+        .light_tan = PathLight::SunConeTan,
         .bias_m = 0.01f,
         .max_distance = 800.0f,
     };
@@ -1888,7 +2139,7 @@ bool RtShadow::Record(const Inputs& in) {
         .size = {float(in.width), float(in.height)},
         .keep_map = KeepMap() ? 1u : 0u,
     };
-    EffectPass::Mark(12, "ray traced sun");
+    EffectPass::Mark(path_sun ? 22 : 12, path_sun ? "path traced sun" : "ray traced sun");
     scheduler.RecordCrumb(
         {.name = "Ray traced sun"},
         [in, trace, filter, tlas = tlas, raw_image = raw_image, raw_view = raw_view,
@@ -1958,7 +2209,53 @@ bool RtShadow::Record(const Inputs& in) {
     return true;
 }
 
-void RtShadow::OnFrameEnd() {
+void RtShadowCore::FollowTuning(bool report) {
+    const auto& settings = BbSettings::Get();
+    const u64 limit = BbSettings::RtSceneBytes(settings.rt_scene_mb.load(std::memory_order_relaxed));
+    const u32 wanted_rays = BbSettings::RtShadowRays(settings.rt_shadow_rays.load(std::memory_order_relaxed));
+    const u64 budget_ns = BbSettings::RtNewBudgetNs(settings.rt_new_budget_us.load(std::memory_order_relaxed));
+    if (report && limit != blas_limit) {
+        std::printf("Ray tracing: scene memory %llu MB (was %llu)\n", (unsigned long long)(limit >> 20),
+                    (unsigned long long)(blas_limit >> 20));
+    }
+    if (report && wanted_rays != rays) {
+        std::printf("Ray tracing: sun %u rays a pixel (was %u)\n", wanted_rays, rays);
+    }
+    if (report && budget_ns != new_budget.max_ns) {
+        std::printf("Ray tracing new-entry budget: %llu us a frame (was %llu)\n",
+                    (unsigned long long)(budget_ns / 1000), (unsigned long long)(new_budget.max_ns / 1000));
+    }
+    blas_limit = limit;
+    rays = wanted_rays;
+    new_budget.max_entries = budget_ns ? NewEntriesPerFrame : 0;
+    new_budget.max_ns = budget_ns;
+    if (!report) {
+        return;
+    }
+    const bool wanted_map = settings.rt_camera_map.load(std::memory_order_relaxed);
+    const bool wanted_keep = settings.rt_keep_previous.load(std::memory_order_relaxed);
+    const bool wanted_hold = settings.rt_evict_hold.load(std::memory_order_relaxed);
+    const bool wanted_rigid = settings.rt_rigid.load(std::memory_order_relaxed);
+    if (wanted_map != camera_map || wanted_keep != keep_previous || wanted_hold != evict_hold || wanted_rigid != rigid) {
+        std::printf("Ray tracing: camera map %d, keep previous %d, eviction hold %d, rigid motion %d (was %d %d %d %d)\n",
+                    wanted_map ? 1 : 0, wanted_keep ? 1 : 0, wanted_hold ? 1 : 0, wanted_rigid ? 1 : 0, camera_map ? 1 : 0,
+                    keep_previous ? 1 : 0, evict_hold ? 1 : 0, rigid ? 1 : 0);
+    }
+    if (rigid && !wanted_rigid) {
+        for (auto& [key, entry] : entries) {
+            if (entry->dynamic || entry->rigid_pending) {
+                entry->stale = true;
+                ++stale_count;
+            }
+        }
+    }
+    camera_map = wanted_map;
+    keep_previous = wanted_keep;
+    evict_hold = wanted_hold;
+    rigid = wanted_rigid;
+}
+
+void RtShadowCore::OnFrameEnd() {
     if (!capturing) {
         return;
     }
@@ -1983,6 +2280,15 @@ void RtShadow::OnFrameEnd() {
                     double(stats.merged) / f, double(stats.cut_characters) / f,
                     double(stats.built_triangles) / f, double(stats.evicted) / f,
                     double(blas_bytes) / 1048576.0, double(blas_limit) / 1048576.0);
+        if (stats.instance_regions_full) {
+            std::printf("Ray tracing: %llu scene builds found no room for their instance records and skipped rays\n",
+                        (unsigned long long)stats.instance_regions_full);
+        }
+        if (cutout_classify) {
+            std::printf("Ray tracing cut-out classifier (LANTERN_RT_CUTOUT_CLASSIFY=1): %.1f screen-discard "
+                        "draws solid a frame, %.1f of them characters\n",
+                        double(stats.screen_solid) / f, double(stats.screen_characters) / f);
+        }
         stats = {};
     }
     if (persistent) {
@@ -2012,9 +2318,16 @@ void RtShadow::OnFrameEnd() {
             }
             path_window.evict_passes += evict_hold ? 1 : 0;
         }
-        const auto plan = RtRules::EvictBefore(
+        auto plan = RtRules::EvictBefore(
             std::move(aged), blas_bytes, blas_limit, frame,
             {.unused_frames = UnusedFrames, .kept_frames = KeptFrames, .hold = evict_hold});
+        const RtRules::EvictResult plan_kept = plan;
+        const u32 second = u32(std::chrono::duration_cast<std::chrono::seconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count());
+        area_entry.Note(BbEngine::GameStatus::CurrentMap(), frame, second);
+        plan.area_from = area_entry.LeftFrom(area_release, second);
+        u64 freed_now = 0, freed_now_bytes = 0;
         const u64 keep_from = plan.keep_from;
         path_window.spared += plan.spared;
         if (frame % 64 == 0) {
@@ -2030,12 +2343,25 @@ void RtShadow::OnFrameEnd() {
                 return false;
             }
             scene_window.stale += e.stale ? 1 : 0;
+            if (!e.stale && !RtRules::Evicted(e.seen_frame, plan_kept, keep_statics, still, frame)) {
+                ++freed_now;
+                freed_now_bytes += e.bytes;
+            }
             Destroy(*item.second);
             ++stats.evicted;
             ++diag_window.evicted;
             return true;
         });
         scene_window.kept_static = kept_static;
+        area_freed += freed_now;
+        area_freed_bytes += freed_now_bytes;
+        if (freed_now != 0 && area_freed_reports < 20) {
+            ++area_freed_reports;
+            std::printf("Ray tracing area release: %llu static casters of the area left freed (%.0f MB); %llu so far "
+                        "(%.0f MB)\n",
+                        (unsigned long long)freed_now, double(freed_now_bytes) / 1048576.0,
+                        (unsigned long long)area_freed, double(area_freed_bytes) / 1048576.0);
+        }
         scene_window.flushes += persistent && dark ? 1 : 0;
         dark = dark_run >= RtRules::DarkFrames;
         stale_count = 0;
@@ -2048,6 +2374,7 @@ void RtShadow::OnFrameEnd() {
     if (persistent) {
         ReadBounds(slot);
     }
+    FitScratch();
     params_used = 0;
     positions_used = 0;
     scratch_used = 0;
@@ -2056,6 +2383,7 @@ void RtShadow::OnFrameEnd() {
     alpha_casters = 0;
     missed = 0;
     tlas_count = 0;
+    instances_used = 0;
     frame_entries.clear();
     frame_cameras.clear();
     camera_slots.Clear();
@@ -2063,9 +2391,81 @@ void RtShadow::OnFrameEnd() {
     DrainRetired();
     if (pool && frame % 64 == 0) {
         ReturnEmptyChunks();
+        PublishPool();
     }
     occurrences.clear();
+    FollowTuning(true);
     HandOffReady();
+}
+
+RtShadow::RtShadow(const Instance& instance_, Scheduler& scheduler_, CameraMotion& camera_motion_,
+                   const ObjectMotion& object_motion_)
+    : instance{instance_}, scheduler{scheduler_}, camera_motion{camera_motion_},
+      object_motion{object_motion_} {
+    auto& live = BbSettings::Get();
+    const auto& start = Lantern::Switches::Get();
+    live.rt_camera_map = start.rt_camera_map != 0;
+    live.rt_keep_previous = start.rt_keep_previous != 0;
+    live.rt_evict_hold = start.rt_evict_hold != 0;
+    live.rt_rigid = start.rt_rigid != 0;
+    live.rt_bounce_motion = start.rt_bounce_motion != 0;
+    live.rt_game_lights = start.rt_game_lights != 0;
+    unavailable = FindUnavailable();
+    live.ray_unavailable.store(unavailable, std::memory_order_relaxed);
+    if (unavailable != BbSettings::RayAvailable && BbSettings::RayScene(live.startup_effects)) {
+        std::printf("Ray tracing: off - %s\n", BbSettings::RayReasonTexts[unavailable].text);
+    } else if (unavailable == BbSettings::RayAvailable) {
+        std::printf("Ray tracing: available, turns on and off live (LANTERN_RT_EXTENSIONS=%d)\n",
+                    start.rt_extensions ? 1 : 0);
+    }
+}
+
+RtShadow::~RtShadow() = default;
+
+int RtShadow::FindUnavailable() const {
+    if (!instance.IsRayQueryPossible()) {
+        return BbSettings::RayNoQuery;
+    }
+    if (!instance.GetPhysicalDevice().getFeatures().vertexPipelineStoresAndAtomics) {
+        return BbSettings::RayNoVertexStores;
+    }
+    if (!camera_motion.Enabled()) {
+        return BbSettings::RayNoCamera;
+    }
+    if (!instance.IsRayQuerySupported()) {
+        return BbSettings::RayStartOnly;
+    }
+    return BbSettings::RayAvailable;
+}
+
+bool RtShadow::Available() const noexcept {
+    return unavailable == BbSettings::RayAvailable;
+}
+
+bool RtShadow::Enable() {
+    if (core) {
+        return core->Capturing();
+    }
+    if (!Available()) {
+        return false;
+    }
+    ++generation;
+    core = std::make_unique<RtShadowCore>(instance, scheduler, camera_motion, object_motion);
+    if (core->Capturing()) {
+        return true;
+    }
+    core.reset();
+    return false;
+}
+
+void RtShadow::Disable() {
+    if (!core) {
+        return;
+    }
+    scheduler.Finish();
+    scheduler.PopPendingOperations();
+    core.reset();
+    std::printf("Ray tracing: off, scene and its buffers freed\n");
 }
 
 }

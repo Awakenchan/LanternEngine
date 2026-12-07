@@ -93,9 +93,11 @@ public:
             wake.notify_one();
         }
         // bbport: the lookahead thread (BB_DRAWREC_WORKERS) sleeps the same way (WaitForCommit).
-        if (ahead_sleeping.load(std::memory_order_seq_cst)) {
-            ahead_wake.fetch_add(1, std::memory_order_seq_cst);
-            ahead_wake.notify_one();
+        for (auto& follower : followers) {
+            if (follower.sleeping.load(std::memory_order_seq_cst)) {
+                follower.wake.fetch_add(1, std::memory_order_seq_cst);
+                follower.wake.notify_one();
+            }
         }
     }
 
@@ -220,7 +222,10 @@ public:
     /// The lookahead thread: returns once a packet is committed past `position`, or on `stop`.
     /// A short spin, then it sleeps until Commit() wakes it (the announce-then-check order of
     /// stage B's own sleep: either this thread sees the packet or stage A sees it sleeping).
-    void WaitForCommit(u64 position, std::stop_token& stop) {
+    enum class Follower : u32 { Ahead, Presolve, Count };
+    void WaitForCommit(u64 position, std::stop_token& stop, Follower who = Follower::Ahead) {
+        auto& follower_wake = followers[static_cast<u32>(who)].wake;
+        auto& follower_sleeping = followers[static_cast<u32>(who)].sleeping;
         static const auto spin_time = std::chrono::microseconds(20);
         const auto spin_until = std::chrono::steady_clock::now() + spin_time;
         for (u32 spins = 1;; ++spins) {
@@ -232,16 +237,16 @@ public:
                 break;
             }
         }
-        const u32 seen = ahead_wake.load(std::memory_order_seq_cst);
-        ahead_sleeping.store(true, std::memory_order_seq_cst);
+        const u32 seen = follower_wake.load(std::memory_order_seq_cst);
+        follower_sleeping.store(true, std::memory_order_seq_cst);
         if (published.load(std::memory_order_seq_cst) <= position && !stop.stop_requested()) {
-            std::stop_callback on_stop{stop, [this] {
-                ahead_wake.fetch_add(1, std::memory_order_seq_cst);
-                ahead_wake.notify_all();
+            std::stop_callback on_stop{stop, [&follower_wake] {
+                follower_wake.fetch_add(1, std::memory_order_seq_cst);
+                follower_wake.notify_all();
             }};
-            ahead_wake.wait(seen, std::memory_order_seq_cst);
+            follower_wake.wait(seen, std::memory_order_seq_cst);
         }
-        ahead_sleeping.store(false, std::memory_order_relaxed);
+        follower_sleeping.store(false, std::memory_order_relaxed);
     }
 
     /// Statistics (stage A): packets, drains that had to wait, cycles waited, cycles stage B
@@ -407,8 +412,11 @@ private:
     std::atomic<bool> sleeping{false};
     std::atomic<u32> stage_b_tid{0};
     /// bbport: the lookahead thread's sleep (WaitForCommit), woken by Commit like stage B.
-    std::atomic<bool> ahead_sleeping{false};
-    std::atomic<u32> ahead_wake{0};
+    struct FollowerWait {
+        alignas(64) std::atomic<bool> sleeping{false};
+        std::atomic<u32> wake{0};
+    };
+    std::array<FollowerWait, static_cast<u32>(Follower::Count)> followers{};
     /// bbport: the packet a sleeping wait of stage A needs run (NoWaiter: none), read by stage B
     /// after every packet (its own line: written only when stage A goes to sleep), and the word
     /// stage A sleeps on (WaitUntil, WakeStageA).

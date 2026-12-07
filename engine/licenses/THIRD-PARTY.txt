@@ -197,7 +197,7 @@ libdatrie 0.2.14-1
 libdeflate 1.26-1
     License (MSYS2 package field): MIT
     Text: engine/licenses/msys2/libdeflate/
-    Files (engine/out): libdeflate.dll
+    Files (engine/out): libdeflate.dll; also linked statically into bb-probe.exe (the native DCX inflate)
     Source: https://repo.msys2.org/mingw/sources/mingw-w64-libdeflate-1.26-1.src.tar.zst
 
 libffi 3.8.0-1

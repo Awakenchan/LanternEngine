@@ -57,6 +57,8 @@ enum class Mutant : int {
 };
 inline int g_mutant = 0;
 inline bool Is(Mutant m) { return g_mutant == int(m); }
+inline void (*g_take_window)(void*) = nullptr;
+inline void* g_take_window_arg = nullptr;
 #define LANTERN_MJB_MUTANT(name) (::BbEngine::MainJobsBarrier::Is(::BbEngine::MainJobsBarrier::Mutant::name))
 #else
 #define LANTERN_MJB_MUTANT(name) false
@@ -121,6 +123,9 @@ private:
         if (LANTERN_MJB_MUTANT(TakeNotExchanged)) {
             const u64 n = counter.load(std::memory_order_relaxed);
             for (int spin = 0; spin < 64; ++spin) __asm__ volatile("" ::: "memory");
+#ifdef LANTERN_MAIN_JOBS_BARRIER_MUTANTS
+            if (g_take_window) g_take_window(g_take_window_arg);
+#endif
             counter.store(0, std::memory_order_relaxed);
             return n;
         }

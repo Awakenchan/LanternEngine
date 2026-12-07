@@ -5,6 +5,9 @@
 #include "ring_constants.h"
 #include "../lantern_switches.h"
 #include "gx_sealed.h"
+#include "gx_buffer_handles.h"
+#include "gx_constant_homes.h"
+#include "gx_shader_store.h"
 #include "vertex_census.h"
 #include "batch.h"
 #include "engine_hooks.h"
@@ -153,17 +156,52 @@ u64 BufferBytes(u64 buffer) {
     return std::max<u64>(Peek<u32>(buffer + GxSealed::kBufferSizeOffset), Peek<u32>(buffer + GxSealed::kBufferAlignedSizeOffset));
 }
 
+std::atomic<bool> g_buffer_handles{false};
+std::atomic<bool> g_constant_homes{false};
+GxConstantHomes::Table* g_homes = nullptr;
+std::atomic<u64> g_window_lo{0}, g_window_hi{0};
+
+u64 HomesFrame() {
+    return GxConstantHomes::g_frames.load(std::memory_order_relaxed);
+}
+
+u32 MakeHome(u64 buffer, const GxSealed::BufferTraits& traits, u64 base, u64 bytes) {
+    const u32 spare = Peek<u32>(buffer + GxBufferHandles::kHolderHandleOffset);
+    if (GxConstantHomes::IsHandle(spare)) g_homes->EndHandle(spare, buffer, GxConstantHomes::Replaced, HomesFrame());
+    GxConstantHomes::NoHome why = GxConstantHomes::Rule(traits.usage, traits.cpu_access, traits.bind, base ? bytes : 0);
+    u32 handle = 0;
+    if (why == GxConstantHomes::kNoHomes) {
+        const GxConstantHomes::Table::Made made = g_homes->Make(buffer, base, u32(bytes), HomesFrame());
+        handle = made.handle;
+        why = made.why;
+    }
+    GxConstantHomes::NoteMade(GxConstantHomes::g_totals, why);
+    return handle;
+}
+static_assert(GxBufferHandles::kIdCapacity >= (1u << 18));
+
+void WriteHolderHandle(u64 buffer, u32 word) {
+    std::memcpy(reinterpret_cast<void*>(buffer + GxBufferHandles::kHolderHandleOffset), &word, sizeof word);
+}
+
 void NoteBufferMade(u64 buffer, u64 init_data) {
     const GxSealed::BufferTraits traits = TraitsOf(buffer, init_data);
     const u64 base = Peek<u64>(buffer + GxSealed::kBufferBaseOffset), bytes = BufferBytes(buffer);
     if (VertexCensus::g_buffers) VertexCensus::g_buffers->Add(base, bytes, traits.dynamic, GxSealed::HolderOf(traits));
-    if (!g_sealed) return;
-    const GxSealed::Refusal refusal = GxSealed::SealRule(traits);
-    if (VertexCensus::On()) {
-        if (refusal == GxSealed::Sealable) g_sealed_by[traits.usage][traits.bind].fetch_add(1, std::memory_order_relaxed);
-        else g_refused_by[refusal].fetch_add(1, std::memory_order_relaxed);
+    const bool handles = g_buffer_handles.load(std::memory_order_relaxed), homes = g_constant_homes.load(std::memory_order_relaxed);
+    u32 word = 0;
+    if (g_sealed) {
+        const GxSealed::Refusal refusal = GxSealed::SealRule(traits);
+        if (VertexCensus::On()) {
+            if (refusal == GxSealed::Sealable) g_sealed_by[traits.usage][traits.bind].fetch_add(1, std::memory_order_relaxed);
+            else g_refused_by[refusal].fetch_add(1, std::memory_order_relaxed);
+        }
+        u32 id = 0, generation = 0;
+        if (refusal == GxSealed::Sealable) id = g_sealed->Seal(base, bytes, &generation);
+        if (id && handles) word = GxBufferHandles::Word(id, generation);
     }
-    if (refusal == GxSealed::Sealable) g_sealed->Seal(base, bytes);
+    if (homes && !word) word = MakeHome(buffer, traits, base, bytes);
+    if (handles || homes) WriteHolderHandle(buffer, word);
 }
 struct ImageSeen {
     u64 uid;
@@ -274,8 +312,9 @@ template <int C> std::int64_t __attribute__((sysv_abi)) OnCreate(std::uint64_t, 
     const Kind kind = kCreators[C].kind;
     const u64 made = result == 0 && out ? Peek<u64>(out) : 0;
     const u64 init_data = saved[2];
+    if (made && kind == Shader) GxShaderStore::NoteCreated(third, saved[2] & 0xffffffff, made);
     if (made && !g_shards) {
-        NoteBufferMade(made, init_data);
+        if (kind == Buffer) NoteBufferMade(made, init_data);
     } else if (made) {
         if (kind == Shader) NoteInputs(made, C);
         g_made[kind].fetch_add(1, std::memory_order_relaxed);
@@ -362,6 +401,8 @@ template <int V> std::int64_t __attribute__((sysv_abi)) OnRelease(std::uint64_t,
     if (kVtables[V].kind == Buffer && VertexCensus::g_buffers) VertexCensus::g_buffers->Remove(Peek<u64>(address + kResourceBase));
     if (kVtables[V].kind == Buffer && g_sealed)
         g_sealed->RetireRange(Peek<u64>(address + GxSealed::kBufferBaseOffset), BufferBytes(address), GxSealed::ByRelease);
+    if (kVtables[V].kind == Buffer && g_homes)
+        g_homes->EndHandle(Peek<u32>(address + GxBufferHandles::kHolderHandleOffset), address, GxConstantHomes::Gone, HomesFrame());
     if (!g_shards) return 0;
     if (kVtables[V].kind == Buffer) BufferVersionOf(address).fetch_add(1, std::memory_order_release);
     if (kVtables[V].kind == Buffer || kVtables[V].kind == Texture2D || kVtables[V].kind == Texture3D) DropResource(address);
@@ -508,6 +549,45 @@ bool InstallCensus(std::uint8_t* image, std::size_t size) {
     VertexCensus::g_registry = g_sealed;
     return true;
 }
+
+void InstallShaderStore(std::uint8_t* image, std::size_t size, bool compute) {
+    std::array<std::size_t, kCreatorCount> shaders{};
+    std::size_t count = 0;
+    for (std::size_t c = 0; c < kCreatorCount; ++c)
+        if (kCreators[c].kind == Shader) shaders[count++] = c;
+    std::array<Callback, kCreatorCount> creators{};
+    Fill(creators, std::make_integer_sequence<int, kCreatorCount>{});
+    std::array<Hook, kCreatorCount> hooks;
+    bool ready = true;
+    for (std::size_t i = 0; i < count && ready; ++i) {
+        const std::size_t c = shaders[i];
+        ready = Prepare(hooks[i], image, size, kCreators[c].offset, SiteKind::Entry, kCreators[c].entry, creators[c]);
+        if (ready) {
+            g_originals[c] = OriginalStub(hooks[i]);
+            ready = g_originals[c] != nullptr;
+        }
+    }
+    const auto release = [&] {
+        for (std::size_t i = 0; i < count; ++i) {
+            FreeStub(g_originals[shaders[i]]);
+            g_originals[shaders[i]] = nullptr;
+        }
+    };
+    if (!ready) {
+        for (Hook& hook : hooks) Discard(hook);
+        release();
+        host_log("GX shader store: GX's shader creators differ from 1.09, the store is off");
+        return;
+    }
+    if (const WriteResult result = Commit(std::span<Hook>(hooks.data(), count)); result != WriteResult::Applied) {
+        if (result == WriteResult::NotApplied) release();
+        host_log("GX shader store: GX's shader creators could not be written (%s), the store is off", Describe(result));
+        return;
+    }
+    GxShaderStore::Install(true, compute);
+    host_log("GX shader store: on, %zu shader creators watched (LANTERN_GX_SHADER_STORE=1 or LANTERN_GX_COMPUTE_LIFT=1)%s", count,
+             compute ? ", compute shaders go to the lift at creation" : "");
+}
 }
 
 bool On() {
@@ -615,16 +695,71 @@ bool SealedLevels(SealLevels* out) {
     return true;
 }
 
+bool BufferHandlesOn() {
+    return g_buffer_handles.load(std::memory_order_relaxed);
+}
+
+std::uint64_t BufferHandle(std::uint64_t holder) {
+    if (!holder || !g_buffer_handles.load(std::memory_order_relaxed)) return 0;
+    return GxBufferHandles::Capture(Peek<u32>(holder + GxBufferHandles::kHolderHandleOffset),
+                                    [](u32 id, u32* generation) { return g_sealed->LiveGeneration(id, generation); });
+}
+
+bool ConstantHomesOn() {
+    return g_constant_homes.load(std::memory_order_relaxed);
+}
+
+std::uint32_t HomeHandle(std::uint64_t holder) {
+    if (!holder || !g_constant_homes.load(std::memory_order_relaxed)) return 0;
+    const u32 word = Peek<u32>(holder + GxBufferHandles::kHolderHandleOffset);
+    return g_homes->IsLive(word) ? word : 0;
+}
+
+GxConstantHomes::Table* HomesTable() {
+    return g_constant_homes.load(std::memory_order_relaxed) ? g_homes : nullptr;
+}
+
+void HomesCopyWindow(std::uint64_t address, std::uint64_t size) {
+    g_window_hi.store(0, std::memory_order_relaxed);
+    g_window_lo.store(address, std::memory_order_relaxed);
+    g_window_hi.store(size ? address + size : 0, std::memory_order_release);
+}
+
+bool InHomesWindow(u64 address, u64 size) {
+    const u64 hi = g_window_hi.load(std::memory_order_acquire);
+    const u64 lo = g_window_lo.load(std::memory_order_relaxed);
+    return hi && address >= (lo & ~u64(0xfff)) && address + size <= ((hi + 0xfff) & ~u64(0xfff));
+}
+
+void NoteHomesUnmap(std::uint64_t address, std::uint64_t size) {
+    if (g_homes) g_homes->EndOver(address, size, GxConstantHomes::Unmapped, HomesFrame());
+}
+
+bool SealedDescribe(std::uint32_t id, std::uint32_t generation, std::uint64_t* base, std::uint64_t* bytes) {
+    return g_sealed && g_sealed->Describe(id, generation, base, bytes);
+}
+
 bool SealedValid(std::uint32_t id, std::uint32_t generation) {
     return g_sealed && g_sealed->Valid({id, generation, 0, 0});
 }
 
+std::uint64_t SealsRefreshed() {
+    if (!g_sealed) return 0;
+    std::uint64_t refreshed = 0;
+    for (unsigned why = 0; why < GxSealed::kRetiredKinds; ++why) refreshed += g_sealed->RefreshedCount(GxSealed::Retired(why));
+    return refreshed;
+}
+
 void NoteCpuWrite(std::uint64_t address, std::uint64_t size, std::uint8_t retired_by) {
-    if (g_sealed) g_sealed->RetireRange(address, size, retired_by < GxSealed::kRetiredKinds ? GxSealed::Retired(retired_by) : GxSealed::ByCpuWrite);
+    const GxSealed::Retired why = retired_by < GxSealed::kRetiredKinds ? GxSealed::Retired(retired_by) : GxSealed::ByCpuWrite;
+    if (g_sealed) g_sealed->RetireRange(address, size, why);
+    if (g_homes && !GxSealed::LayoutEvent(why) && !InHomesWindow(address, size))
+        g_homes->EndOver(address, size, GxConstantHomes::CpuWrite, HomesFrame());
 }
 
 void NoteGpuWrite(std::uint64_t address, std::uint64_t size) {
     if (g_sealed) g_sealed->RetireRange(address, size, GxSealed::ByGpuWrite);
+    if (g_homes) g_homes->EndOver(address, size, GxConstantHomes::Edge, HomesFrame());
 }
 
 bool SealedAt(std::uint64_t address) {
@@ -869,12 +1004,19 @@ bool Install(std::uint8_t* image, std::size_t size) {
     const bool want_census = census && census[0] == '1';
     const bool want_ring = Lantern::Switches::Get().ring_constants != Lantern::Mode::Off;
     const bool own_buffers = Batch::Switch("LANTERN_GX_OWN_BUFFERS") != Batch::Off;
+    const bool index_handle = Batch::Switch("LANTERN_GX_INDEX_HANDLE") != Batch::Off;
+    const bool buffer_handles = Batch::Switch("LANTERN_GX_BUFFER_HANDLES") != Batch::Off;
+    const bool constant_homes = Batch::Switch("LANTERN_GX_CONSTANT_HOMES") != Batch::Off;
+    const bool seal = own_buffers || index_handle || buffer_handles;
     const bool objects = textures || buffers || want_records || want_census || (on && on[0] == '1');
     const bool vertex_census = VertexCensus::On();
-    if (!objects && !own_buffers) {
+    const bool compute_lift = Lantern::Switches::Get().gx_compute_lift;
+    const bool shader_store = Lantern::Switches::Get().gx_shader_store || compute_lift;
+    if (!objects && !seal && !constant_homes) {
         host_log("GX objects: off (LANTERN_GX_TEXTURES, LANTERN_GX_BUFFERS or LANTERN_GX_RECORDS=1 turns them on)");
+        if (shader_store) InstallShaderStore(image, size, compute_lift);
         if (vertex_census && InstallCensus(image, size)) {
-            host_log("GX buffers: creations, releases and the upload pool watched for the vertex data census (BB_FRAME_STATS)");
+            host_log("GX buffers: creations, releases and the upload pool watched for the vertex data census (BB_FRAME_STATS=1 with BB_DRAW_DIAG=1)");
             if (want_ring) host_log("GX upload pool: watched for ring constants (LANTERN_RING_CONSTANTS=1)");
             return false;
         }
@@ -959,18 +1101,33 @@ bool Install(std::uint8_t* image, std::size_t size) {
         return false;
     }
     g_shards = new Shard[kShards];
-    if (own_buffers || vertex_census) g_sealed = new GxSealed::Registry();
+    if (seal || vertex_census) g_sealed = new GxSealed::Registry();
+    if (index_handle) g_sealed->RefreshOnGpuSideChanges();
+    if (buffer_handles && g_sealed->Capacity() <= GxBufferHandles::kIdCapacity) g_buffer_handles.store(true, std::memory_order_relaxed);
+    if (constant_homes) {
+        g_homes = new GxConstantHomes::Table();
+        g_constant_homes.store(true, std::memory_order_relaxed);
+    }
     if (vertex_census) {
         VertexCensus::g_buffers = new VertexCensus::Buffers();
         g_sealed->TrackRetired();
         VertexCensus::g_registry = g_sealed;
     }
     g_on.store(objects, std::memory_order_relaxed);
+    GxShaderStore::Install(shader_store, compute_lift);
+    if (shader_store) host_log("GX shader store: on with GX objects (LANTERN_GX_SHADER_STORE=1 or LANTERN_GX_COMPUTE_LIFT=1)%s",
+                               compute_lift ? ", compute shaders go to the lift at creation" : "");
     g_textures_owned.store(textures, std::memory_order_relaxed);
     g_textures_checked.store(checked, std::memory_order_relaxed);
     g_buffers_owned.store(buffers, std::memory_order_relaxed);
     if (buffers) host_log("GX objects: GX's upload arena stays in place (LANTERN_GX_BUFFERS=1)");
     if (own_buffers) host_log("GX objects: static GX buffers are sealed for their own buffers (LANTERN_GX_OWN_BUFFERS)");
+    if (g_constant_homes.load(std::memory_order_relaxed))
+        host_log("GX objects: constant buffers get a home and its handle at creation, ended with their buffer (LANTERN_GX_CONSTANT_HOMES)");
+    if (g_buffer_handles.load(std::memory_order_relaxed))
+        host_log("GX objects: static GX buffers carry their seal's handle in the holder for vertex and index binds (LANTERN_GX_BUFFER_HANDLES)");
+    if (index_handle)
+        host_log("GX objects: static GX buffers are sealed for index binds by handle; GPU writes and buffer moves refresh a seal instead of retiring it (LANTERN_GX_INDEX_HANDLE)");
     if (objects)
         host_log(textures ? "GX objects: on, textures hold their images (LANTERN_GX_TEXTURES)" : "GX objects: on (LANTERN_GX_OBJECTS=1)");
     return true;

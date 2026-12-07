@@ -186,6 +186,7 @@ struct Counts {
     u64 checked = 0, skipped = 0, differ = 0, fields = 0, fields_differ = 0;
     u64 kept_checks = 0, kept_words = 0, kept_changed = 0;
     u64 other_writers = 0;
+    u64 body_skipped = 0;
     u64 field_differ[kFields]{};
     u64 field_changed[kFields]{};
 };
@@ -412,15 +413,19 @@ inline void PutShaders(const Gx::Whole& whole, Writer& out) {
     for (u32 i = 0; i < whole.pixel_semantics_count && i < kPixelInputs; ++i) out.Put(SpiPsInputCntl, i, PixelInputControl(whole, i));
 }
 
-inline u32 RegistersFromRecord(const Gx::State& state, bool indexed, std::span<Value, kMaxValues> out) {
-    if (!state.whole.captured) return 0;
+inline u32 RegistersFromParts(const Gx::Render& render, const Gx::Whole& whole, bool indexed, std::span<Value, kMaxValues> out) {
+    if (!whole.captured) return 0;
     Writer writer(out);
-    PutOutputMerger(state.render, state.whole, writer);
-    PutRasterizer(state.render, writer);
-    PutTargets(state.render, state.whole, writer);
-    PutInputAssembly(state.render, state.whole, indexed, writer);
-    PutShaders(state.whole, writer);
+    PutOutputMerger(render, whole, writer);
+    PutRasterizer(render, writer);
+    PutTargets(render, whole, writer);
+    PutInputAssembly(render, whole, indexed, writer);
+    PutShaders(whole, writer);
     return writer.Count();
+}
+
+inline u32 RegistersFromRecord(const Gx::State& state, bool indexed, std::span<Value, kMaxValues> out) {
+    return RegistersFromParts(state.render, state.whole, indexed, out);
 }
 
 inline constexpr u32 kStencilEnableBit = 0x1, kDepthBoundsEnableBit = 0x8, kFirstUnreadSlot = 1;
@@ -652,6 +657,7 @@ inline std::size_t FormatLine(char* out, std::size_t size, Mode mode, const Coun
         line.Add(" (%llu without a payload, %llu without its whole part, %llu overwritten while read); %llu checked, %llu skipped by the sample, %llu differ; %llu fields compared, %llu differ; kept fields %llu checks, %llu draws with a change",
                  ull(c.no_payload), ull(c.no_whole), ull(c.overwritten), ull(c.checked), ull(c.skipped), ull(c.differ), ull(c.fields),
                  ull(c.fields_differ), ull(c.kept_checks), ull(c.kept_changed));
+        if (c.body_skipped) line.Add("; %llu with a skipped body not compared", ull(c.body_skipped));
         if (c.other_writers) line.Add("; %llu calls from other writers", ull(c.other_writers));
         bool first = true;
         for (u32 f = 0; f < kFields; ++f) {
@@ -675,6 +681,30 @@ inline std::size_t FormatLine(char* out, std::size_t size, Mode mode, const Coun
             first = false;
         }
     }
+    return line.Used();
+}
+
+inline constexpr u32 kColorFirst = kContext + 0x318, kTargetMask = kContext + 0x08e, kShaderMask = kContext + 0x08f;
+
+inline bool ColorTargetRegister(u32 reg) {
+    return reg >= kColorFirst && reg < kColorFirst + kColorTargets * kColorStride;
+}
+
+inline std::size_t FormatColorTarget(char* out, std::size_t size, const Gx::Render& render, const Gx::Whole& whole,
+                                     std::span<const u32> registers, u32 reg) {
+    if (!ColorTargetRegister(reg) || size == 0) return 0;
+    const u32 slot = (reg - kColorFirst) / kColorStride;
+    const auto at = [&](u32 r) { return r < registers.size() ? registers[r] : 0u; };
+    const bool bound = ((render.color_valid >> slot) & 1) != 0;
+    const auto word = [&](u32 w) { return bound ? render.targets[slot][w] : 0u; };
+    const u32 base = kColorFirst + kColorStride * slot;
+    LineBuilder line(out, size);
+    line.Add("GX whole: color target %u at that difference: record bound %u, written %u; CB_TARGET_MASK record %08x registers %08x; "
+             "CB_SHADER_MASK record %08x (pixel shader %s) registers %08x; record BASE %08x PITCH %08x SLICE %08x VIEW %08x INFO %08x "
+             "ATTRIB %08x; registers BASE %08x PITCH %08x SLICE %08x VIEW %08x INFO %08x ATTRIB %08x\n",
+             slot, bound ? 1u : 0u, SlotWritten(render, whole, slot) ? 1u : 0u, render.blend[0], at(kTargetMask),
+             whole.ps_registers[11], whole.ps_bound ? "bound" : "none", at(kShaderMask), word(0), word(1), word(2), word(3), word(4),
+             word(5), at(base), at(base + 1), at(base + 2), at(base + 3), at(base + 4), at(base + 5));
     return line.Used();
 }
 }

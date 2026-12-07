@@ -47,6 +47,9 @@ void SubmitResult::EngineSink::DeviceLost(Site site) {
 }
 
 void SubmitResult::EngineSink::Report(Site site, Outcome outcome, std::int32_t code) {
+    if (outcome == Outcome::OutOfDeviceMemory || outcome == Outcome::OutOfHostMemory) {
+        Breadcrumbs::PrintVram("out of memory");
+    }
     LOG_CRITICAL(Render_Vulkan,
                  "GPU {} failed: {} ({}, VkResult {}): the engine stops (exit code {}); the GPU "
                  "did not take this work, and everything waiting for it would never finish",

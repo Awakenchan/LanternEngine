@@ -561,8 +561,36 @@ void TestFormatBound() {
     Check(std::string(big).find("VGT_NUM_INSTANCES 99999") != std::string::npos, "a large buffer holds every field name");
 }
 
+void TestColorTargetEvidence() {
+    auto state = Recorded();
+    state->render.color_valid = 0b011;
+    state->render.targets[1][0] = 0x1234;
+    state->render.targets[1][4] = 0x00060730;
+    state->render.blend[0] = 0xff;
+    state->whole.ps_bound = 1;
+    state->whole.ps_registers[11] = 0x0f;
+    auto regs = ExpectedRegisters();
+    regs[Ctx(0x08e)] = 0xff;
+    regs[Ctx(0x08f)] = 0x0f;
+    regs[Ctx(0x318 + 15)] = 0;
+    regs[Ctx(0x32b)] = 0;
+    char line[512];
+    const std::size_t used = W::FormatColorTarget(line, sizeof line, state->render, state->whole, regs, Ctx(0x32b));
+    const std::string text(line, used);
+    Check(text.find("color target 1 at that difference: record bound 1, written 0") != std::string::npos,
+          "the 0xa32b evidence names slot 1, bound in the record, not written by the pixel shader");
+    Check(text.find("CB_SHADER_MASK record 0000000f (pixel shader bound) registers 0000000f") != std::string::npos, "with both masks");
+    Check(text.find("record BASE 00001234") != std::string::npos && text.find("INFO 00060730") != std::string::npos &&
+              text.find("registers BASE 00000000") != std::string::npos,
+          "and the target's words on both sides");
+    Check(W::FormatColorTarget(line, sizeof line, state->render, state->whole, regs, Ctx(0x08e)) == 0, "no line outside CB_COLOR");
+    char small[16];
+    Check(W::FormatColorTarget(small, sizeof small, state->render, state->whole, regs, Ctx(0x32b)) < sizeof small, "a short buffer is not overrun");
+}
+
 int RunSuite() {
     g_failed = 0;
+    TestColorTargetEvidence();
     TestWholeRecordMatches();
     TestMasks();
     TestDifferenceNamesTheField();

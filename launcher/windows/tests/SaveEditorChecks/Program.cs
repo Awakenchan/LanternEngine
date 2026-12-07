@@ -170,10 +170,12 @@ static int Check(string[] saves)
         foreach (var flag in boss.FightFlags.Concat(boss.DefeatOn).Concat(boss.DefeatOff).Concat(boss.LockFlags).Append(boss.Defeated))
             Require(SaveSlot.FlagBlock(flag) != null, $"{boss.Name}: flag {flag} has no place in the pool");
     foreach (var lamp in SaveWorld.Lamps)
-        Require(SaveSlot.FlagBlock(lamp.Flag) != null, $"Lamp {lamp.Flag} has no place in the pool");
+        foreach (var flag in new[] { lamp.Lit, lamp.Current, lamp.Lighting, lamp.Travel, lamp.Requires, lamp.Headstone })
+            Require(SaveSlot.FlagBlock(flag) != null, $"Lamp {lamp.NameId}: flag {flag} has no place in the pool");
+    LampChecks(fixture);
 
     Require(SaveWorld.Bosses.Count(SaveWorld.IsDlcBoss) == 5, "The Old Hunters has five bosses here");
-    Require(SaveWorld.Lamps.Count(l => SaveWorld.IsDlcLamp(l.Flag)) == 10, "The Old Hunters has ten lamps");
+    Require(SaveWorld.Lamps.Length == 44 && SaveWorld.Lamps.Count(l => l.Dlc) == 10, "44 lamps, ten of them in The Old Hunters");
     Require(SaveWorld.IsDlcWeapon(31000000) && SaveWorld.IsDlcWeapon(19100000) && !SaveWorld.IsDlcWeapon(19000000) && !SaveWorld.IsDlcWeapon(8101000), "Weapons of The Old Hunters");
     Require(SaveWorld.IsDlcArmor(371000) && SaveWorld.IsDlcArmor(41000) && !SaveWorld.IsDlcArmor(71000) && !SaveWorld.IsDlcArmor(920000), "Armor of The Old Hunters");
 
@@ -256,6 +258,109 @@ static void StoreChecks(byte[] fixture)
     }
 }
 
+static void LampChecks(byte[] fixture)
+{
+    var groups = new (int Headstone, int[] Flags)[]
+    {
+        (12105030, new[] { 12307810, 12307830, 12307850, 12307851, 12407810, 12407830, 12407831, 12417810, 12417830, 12417850, 12417870, 12417871, 12427810, 12427830, 12427850, 12427851, 72300200, 72300201, 72300202, 72400200, 72400201, 72410200, 72410201, 72410202, 72410203, 72420200, 72420201, 72420202 }),
+        (12105031, new[] { 12207810, 12207830, 12207831, 12707810, 12707830, 12707831, 13207810, 13207850, 13207851, 72200200, 72200201, 72700200, 72700201, 73200200, 73200202 }),
+        (12105032, new[] { 12117810, 12117811, 12507810, 12507830, 12507850, 12507851, 12807810, 12807830, 12807850, 12807870, 12807871, 72110200, 72500200, 72500201, 72500202, 72800200, 72800201, 72800202, 72800203 }),
+        (12105033, new[] { 12607810, 12607830, 12607850, 12607870, 12607871, 13207830, 13207870, 13207871, 13307810, 13307830, 13307831, 72600200, 72600201, 72600202, 72600203, 73200201, 73200203, 73300200, 73300201 }),
+        (12105034, new[] { 13407810, 13407830, 13407850, 13407870, 13407871, 13507810, 13507830, 13507850, 13507851, 13607810, 13607830, 13607850, 13607851, 73400200, 73400201, 73400202, 73400203, 73500200, 73500201, 73500202, 73600200, 73600201, 73600202 }),
+    };
+    Require(groups.Select(g => g.Headstone).SequenceEqual(SaveWorld.Headstones), "Five headstones");
+    Require(SaveWorld.Lamps.Select(l => l.Lit).Distinct().Count() == 44 && SaveWorld.Lamps.All(l => SaveWorld.Headstones.Contains(l.Headstone)), "Each lamp has its own flags and a headstone");
+    Require(SaveWorld.Lamps.Count(l => SaveWorld.Waits(l) == LampWait.Boss) == 18 && SaveWorld.Lamps.Where(l => SaveWorld.Waits(l) == LampWait.Boss).All(l => SaveWorld.RequiredBoss(l) != null), "Lamps that wait for a boss name it");
+    Require(SaveWorld.Lamps.Count(l => SaveWorld.Waits(l) == LampWait.BloodMoon) == 1 && SaveWorld.Lamps.Count(l => SaveWorld.Waits(l) == LampWait.FirstDream) == 1, "The Rom lamp waits for the blood moon and Central Yharnam's first lamp for the Dream");
+
+    foreach (var (headstone, flags) in groups)
+    {
+        var lamps = SaveWorld.Lamps.Where(l => l.Headstone == headstone).ToList();
+        var before = SaveSlot.Parse(fixture);
+        before.SetFlag(999, true);
+        foreach (var lamp in lamps) before.SetFlag(lamp.Requires, true);
+        var after = SaveSlot.Parse(before.ToBytes());
+        foreach (var lamp in lamps) SaveWorld.Light(after, lamp);
+        var expected = SaveSlot.Parse(before.ToBytes());
+        foreach (var flag in flags) expected.SetFlag(flag, true);
+        Require(after.ToBytes().AsSpan().SequenceEqual(expected.ToBytes()), $"Headstone {headstone}: lighting its lamps sets exactly the lit, current and lighting flags");
+        Require(lamps.All(l => SaveWorld.IsLit(after, l)) && !after.Flag(headstone), $"Headstone {headstone}: lamps lit, the headstone itself is left to the game");
+        foreach (var lamp in lamps) SaveWorld.PutOut(after, lamp);
+        Require(after.ToBytes().AsSpan().SequenceEqual(before.ToBytes()), $"Headstone {headstone}: putting the lamps out gives the old bytes back");
+    }
+
+    var start = SaveSlot.Parse(fixture);
+    start.SetFlag(999, true);
+    var boss = SaveWorld.Lamps.Single(l => l.Map == 230 && l.Index == 1);
+    Require(!SaveWorld.CanLight(start, boss), "A lamp behind a living boss can't be lit");
+    Throws(() => SaveWorld.Light(start, boss), "Lighting a lamp behind a living boss is refused");
+    var all = SaveSlot.Parse(start.ToBytes());
+    Require(SaveWorld.LightAll(all, true, false) == 19 && SaveWorld.LightAll(SaveSlot.Parse(start.ToBytes()), true, true) == 24, "Light all skips the lamps that wait for a boss or the first Dream visit");
+    Require(SaveWorld.Lamps.All(l => SaveWorld.IsLit(all, l) == (!l.Dlc && l.Requires == 999)), "Light all lights the base game's open lamps only");
+    Require(SaveWorld.Bosses.All(b => all.Flag(b.Defeated) == start.Flag(b.Defeated)) && SaveWorld.Headstones.All(h => !all.Flag(h)), "Light all touches no boss or headstone");
+
+    var old = SaveSlot.Parse(start.ToBytes());
+    foreach (var lamp in SaveWorld.Lamps) old.SetFlag(lamp.Travel, true);
+    SaveWorld.LightAll(old, true, true);
+    Require(SaveWorld.Lamps.All(l => !old.Flag(l.Travel)), "Light all clears the travel requests an older editor left on, lit or not");
+
+    var moved = SaveSlot.Parse(start.ToBytes());
+    var first = SaveWorld.Lamps.Single(l => l.Map == 250 && l.Index == 0);
+    var second = SaveWorld.Lamps.Single(l => l.Map == 250 && l.Index == 1);
+    moved.SetFlag(second.Lit, true);
+    moved.SetFlag(second.Current, true);
+    SaveWorld.Light(moved, first);
+    Require(moved.Flag(first.Current) && !moved.Flag(second.Current), "Lighting a lamp makes it the map's current one, as the game does");
+    SaveWorld.PutOut(moved, first);
+    Require(moved.Flag(second.Current) && !moved.Flag(first.Current), "Putting out the current lamp hands current to another lit lamp of the map");
+    var third = SaveWorld.Lamps.Single(l => l.Map == 250 && l.Index == 2);
+    moved.SetFlag(third.Current, true);
+    SaveWorld.PutOut(moved, second);
+    Require(SaveWorld.Lamps.Where(l => l.Map == 250).All(l => !moved.Flag(l.Current)), "A stale current flag on an unlit lamp is cleared");
+    Require(SaveWorld.LightAll(SaveSlot.Parse(moved.ToBytes()), true, false) == SaveWorld.LightAll(SaveSlot.Parse(start.ToBytes()), true, false), "Light all counts only lamps it lights");
+
+    var bits = SaveSlot.Parse(start.ToBytes());
+    var oldLamp = SaveWorld.Lamps.Single(l => l.Map == 230 && l.Index == 0);
+    Require(SaveSlot.FlagBlock(oldLamp.Lit) == 858, "12307810 sits in pool block 858 (zone 7)");
+    var at = bits.FlagPool + 858 * 125 + 101;
+    Require((bits.ToBytes()[at] & 0x20) == 0, "12307810 starts off");
+    SaveWorld.Light(bits, oldLamp);
+    var lit = bits.ToBytes();
+    Require(lit[at] == 0x30, "Lighting Old Yharnam's first lamp sets mask 0x20 (12307810, lit) and 0x10 (12307811, current) of pool byte block 858 + 101");
+
+    RealSaveCheck(fixture);
+}
+
+static void Plant(byte[] bytes, int block, string hex)
+{
+    var slot = SaveSlot.Parse(bytes);
+    var at = slot.FlagPool + SaveSlot.FlagBlock(block * 1000)!.Value * 125;
+    Convert.FromHexString(hex).CopyTo(bytes, at);
+}
+
+static void RealSaveCheck(byte[] fixture)
+{
+    const string before12307 = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000300000000000000000000000000000000000000000000000";
+    const string before72300 = "0000000000000000000000000e0000000000000000000000008000000000000000000000000c002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+    const string before12301 = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000800000000000000000000000080000000000000000000000000000000000000000000000000";
+    const string game12307 = "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000200003000000000000000000000000000000000000000000";
+    const string game72300 = "0000000000000000000000000e000000000000000000000000c000000000000000000000000c002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+    var before = (byte[])fixture.Clone();
+    Plant(before, 12307, before12307);
+    Plant(before, 72300, before72300);
+    Plant(before, 12301, before12301);
+    var game = (byte[])before.Clone();
+    Plant(game, 12307, game12307);
+    Plant(game, 72300, game72300);
+    var gameSlot = SaveSlot.Parse(game);
+    gameSlot.SetFlag(72300101, false);
+    var edited = SaveSlot.Parse(before);
+    var lamp = SaveWorld.Lamps.Single(l => l.Map == 230 && l.Index == 1);
+    Require(SaveWorld.CanLight(edited, lamp) && !SaveWorld.IsLit(edited, lamp), "Real save: Old Yharnam's second lamp is open and unlit before");
+    SaveWorld.Light(edited, lamp);
+    Require(edited.ToBytes().AsSpan().SequenceEqual(gameSlot.ToBytes()), "Real save: lighting Old Yharnam's second lamp gives the flags the game set when the owner lit it, and clears the old editor's travel request");
+}
+
 static void Throws(Action action, string message)
 {
     try
@@ -306,13 +411,17 @@ static int Edit(string[] args)
             case "defeat": SaveWorld.MarkDefeated(slot, SaveWorld.Bosses.Single(b => b.Defeated == int.Parse(parts[1]))); break;
             case "fight": SaveWorld.FightAgain(slot, SaveWorld.Bosses.Single(b => b.Defeated == int.Parse(parts[1]))); break;
             case "lock": SaveWorld.LockAgain(slot, SaveWorld.Bosses.Single(b => b.Defeated == int.Parse(parts[1]))); break;
-            case "lamp": slot.SetFlag(int.Parse(parts[1]), parts[2] == "1"); break;
+            case "lamp":
+                var lamp = SaveWorld.Lamps.Single(l => l.NameId == int.Parse(parts[1]));
+                if (parts[2] == "1") SaveWorld.Light(slot, lamp); else SaveWorld.PutOut(slot, lamp);
+                break;
+            case "lamps": SaveWorld.LightAll(slot, true, parts[1] == "1"); break;
             case "list":
                 Console.OutputEncoding = System.Text.Encoding.UTF8;
                 Console.WriteLine($"goods {catalog.Goods.Count} ({catalog.Goods.Count(g => g.Dlc)} DLC) weapons {catalog.Weapons.Count} ({catalog.Weapons.Count(w => w.Dlc)} DLC) armor {catalog.Armor.Count} ({catalog.Armor.Count(a => a.Dlc)} DLC) lamps {catalog.Lamps.Count} ({catalog.Lamps.Count(l => l.Dlc)} DLC)");
                 Console.WriteLine(string.Join(", ", catalog.Goods.Where(g => g.Dlc).Select(g => g.Name)));
                 Console.WriteLine(string.Join(", ", catalog.Armor.Where(a => a.Dlc).Select(a => a.Name)));
-                foreach (var l in catalog.Lamps) Console.WriteLine($"lamp {l.Flag} {l.Area}: {l.Name}");
+                foreach (var l in catalog.Lamps) Console.WriteLine($"lamp {l.Lamp.NameId} {l.Lamp.Lit} {l.Area}: {l.Name}");
                 foreach (var i in slot.Items.Take(int.Parse(parts[1]))) Console.WriteLine($"{i.List} {catalog.ItemName(i.ItemId)} x{i.Quantity}");
                 break;
             default: throw new ArgumentException(command);

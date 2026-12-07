@@ -38,6 +38,30 @@ int RunAll() {
     Expect(Bindable(r, 0x10f00, 0x100), "and a range ending at its end");
     Expect(!Bindable(r, 0x10f00, 0x200), "a V# running past the sealed end is refused, though Find finds its start");
     Expect(!Bindable(r, 0x11000, 0x10), "past the buffer");
+
+    Sealed::Hit before;
+    Expect(r.Find(0x10100, 0x10, &before) && r.Valid(before), "a live seal before any write");
+    r.RetireRange(0x10200, 0x40, Sealed::ByGpuWrite);
+    Expect(!r.Valid(before) && r.Live() == 0, "without refreshing, a GPU write retires the seal");
+
+    Sealed::Registry kept(16);
+    kept.RefreshOnGpuSideChanges();
+    const Sealed::u32 id = kept.Seal(0x20000, 0x1000);
+    Sealed::Hit first, again;
+    Expect(kept.Find(0x20100, 0x10, &first) && first.id == id, "the refreshing registry finds its seal");
+    kept.RetireRange(0x20200, 0x40, Sealed::ByGpuWrite);
+    Expect(!kept.Valid(first), "a GPU write moves the generation, so a kept handle is resolved again");
+    Expect(kept.Find(0x20100, 0x10, &again) && again.id == id && kept.Valid(again), "the seal stays live under the same id");
+    Expect(kept.RefreshedCount(Sealed::ByGpuWrite) == 1 && kept.RetiredCount(Sealed::ByGpuWrite) == 0, "counted as refreshed, not retired");
+    kept.RetireRange(0x20000, 0x1000, Sealed::ByDemotion);
+    Expect(!kept.Valid(again) && kept.Live() == 1 && kept.RefreshedCount(Sealed::ByDemotion) == 1, "a layout move refreshes too");
+    Expect(kept.Find(0x20100, 0x10, &again) && kept.Valid(again), "and the seal is found again");
+    kept.RetireRange(0x20800, 4, Sealed::ByCpuWrite);
+    Expect(!kept.Valid(again) && kept.Live() == 0 && kept.RetiredCount(Sealed::ByCpuWrite) == 1, "a CPU write still retires it");
+    Expect(Sealed::Refreshes(Sealed::ByGpuWrite) && Sealed::Refreshes(Sealed::ByPromotion), "GPU writes and layout moves refresh");
+    Expect(!Sealed::Refreshes(Sealed::ByCpuWrite) && !Sealed::Refreshes(Sealed::ByRelease) && !Sealed::Refreshes(Sealed::ByAsset) &&
+               !Sealed::Refreshes(Sealed::ByImageStore) && !Sealed::Refreshes(Sealed::ByFault),
+           "CPU-side changes and releases retire");
     return failures;
 }
 }

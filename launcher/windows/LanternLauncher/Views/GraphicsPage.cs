@@ -14,7 +14,7 @@ namespace BloodborneLauncher.Views
         private readonly SettingRow _frameGenFramesCard, _frameGenDynamicCard, _reflexCard, _frameGenCapCard;
 
         public GraphicsPage() : base(L.T("Graphics"),
-            L.T("Stored in lantern.ini; the upscaler can also be changed in game (Insert or L3 + R3)."))
+            MenuKey.Text(L.T("Stored in lantern.ini; the upscaler can also be changed in game (Insert or L3 + R3)."), Ini))
         {
             Add(Card(SymbolRegular.Gauge24, L.T("Best settings for this PC"), Hardware.Detect().Summary,
                 SmallButton(L.T("Recommend…"), SymbolRegular.Sparkle24, (_, _) => MainWindow.Instance!.OfferBestSettings(firstRun: false)), out _));
@@ -50,7 +50,7 @@ namespace BloodborneLauncher.Views
 
             var dlssMore = Advanced(L.T("DLSS options"));
             IniCombo(SymbolRegular.BrainCircuit24, L.T("DLSS model"),
-                L.T("Which NVIDIA model DLSS runs. Also in game (Insert or L3 + R3), where it changes at once"), Choices.DlssModels, "dlss_preset", into: dlssMore);
+                MenuKey.Text(L.T("Which NVIDIA model DLSS runs. Also in game (Insert or L3 + R3), where it changes at once"), Ini), Choices.DlssModels, "dlss_preset", into: dlssMore);
             ToggleRow(SymbolRegular.BrightnessHigh24, L.T("DLSS auto exposure"),
                 L.T("DLSS works out each frame's exposure itself, for the game's finished frame too. Can calm ghosting in dark scenes"),
                 () => Ini.Get("dlss_auto_exposure", "0") == "1", v => Ini.Set("dlss_auto_exposure", v ? "1" : "0"), dlssMore);
@@ -87,7 +87,7 @@ namespace BloodborneLauncher.Views
 
             Group(L.T("Picture"));
             var picture = new StackPanel();
-            IniToggle(SymbolRegular.Color24, L.T("Picture tuning"), L.T("Turns the settings below on. Changes here apply when the game next starts; in a running game use the game's System menu (PC Graphics, PC Effects, PC Colour) or the Insert menu"), "graphics_controls");
+            IniToggle(SymbolRegular.Color24, L.T("Picture tuning"), MenuKey.Text(L.T("Turns the settings below on. Changes here apply when the game next starts; in a running game use the game's System menu (PC Graphics, PC Effects, PC Colour) or the Insert menu"), Ini), "graphics_controls");
             IniToggle(SymbolRegular.CircleHalfFill24, L.T("Vignette"), null, "graphics_vignette", picture);
             IniSlider(SymbolRegular.DarkTheme24, L.T("Ambient occlusion strength"), 0, 3, "graphics_ao_strength", picture);
             IniSlider(SymbolRegular.WeatherSunny24, L.T("Shadow distance"), 0.5, 4, "graphics_shadow_scale", picture);
@@ -136,6 +136,8 @@ namespace BloodborneLauncher.Views
                 var motionBlur = effect.Key == "effect_motion_blur";
                 IniToggle(EffectIcon(effect.Key), effect.Title, effect.Hint, effect.Key, changed: motionBlur ? UpdateUpscaler : null);
                 if (motionBlur) _motionBlurHint = ((SettingRow)Body.Children[^1]).Hint;
+                if (effect.Key == "effect_path_tracing")
+                    IniToggle(EffectIcon(effect.Key), Choices.RtReflectionsTitle, Choices.RtReflectionsHint, Choices.RtReflectionsKey);
                 if (effect.Key == "effect_gtao")
                     IniCombo(SymbolRegular.Color24, L.T("Ambient occlusion quality"),
                         L.T("Regular GTAO is unchanged. High traces three visibility-bitmask GTAO directions at the full internal render resolution (follows DLSS/FSR scaling) and applies a depth/normal-aware denoiser for sharper, more stable contact shadows. Higher GPU cost; needs Better ambient occlusion (GTAO) on. Requires restarting Bloodborne."),
@@ -310,7 +312,7 @@ namespace BloodborneLauncher.Views
             {
                 "dlss" when !StreamlineFound() => L.T("NVIDIA Streamline (sl.interposer.dll, sl.dlss_g.dll) is missing from the engine folder: the game uses no frame generation"),
                 "dlss" when !DlssFrameGenGpu() => L.T("Needs an NVIDIA RTX 40 or 50 GPU with Hardware-accelerated GPU scheduling on; other GPUs: choose FSR 3.1"),
-                "dlss" => L.T("RTX 40: 2x; RTX 50: up to 6x. Loaded when the game starts; in game you can switch it off and on (Insert or L3 + R3)"),
+                "dlss" => MenuKey.Text(L.T("RTX 40: 2x; RTX 50: up to 6x. Loaded when the game starts; in game you can switch it off and on (Insert or L3 + R3)"), Ini),
                 "fsr3" => L.T("Any GPU. Not in menus, movies or with HDR output"),
                 "fsr" when !FsrFrameGenFound() => L.T("amd_fidelityfx_framegeneration_vk.dll is missing from the engine's fsr_sdk folder: the game uses the built-in FSR 3.1 frame generation"),
                 "fsr" when Amd() => L.T("Radeon RX 9000 on Windows 11: FSR 4 (ML) frame generation; older Radeons: FSR 3.1. Applies when the game starts (while it runs, after a restart); not in menus, movies, loading screens or with HDR output"),

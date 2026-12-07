@@ -42,6 +42,7 @@ constexpr std::uint8_t kDirectionalSizeCode[] = {
     0xb8, 0x00, 0x08, 0x00, 0x00, 0x48, 0x83, 0xf9, 0x03, 0x77, 0x0a,
     0x48, 0x8d, 0x05, 0x1e, 0xd4, 0x9f, 0x03, 0x8b, 0x04, 0x88};
 std::atomic<bool> g_cascade_overlap{false};
+std::atomic<bool> g_cascade_overlap_applied{false};
 
 constexpr std::size_t kLocalShadowPool = 0x22440b0, kLocalShadowSize = 0x224443f;
 constexpr std::uint8_t kLocalShadowPoolEntry[] = {
@@ -191,7 +192,16 @@ GUEST_ABI std::int64_t BeforeShadowSetup(std::uint64_t, std::uint64_t* saved) no
     return 0;
 }
 
+bool CascadeOverlapWanted() noexcept {
+    const auto& s = BbSettings::Get();
+    return s.effects[BbSettings::EffectPcss].load(std::memory_order_relaxed) ||
+           s.effects[BbSettings::EffectContactShadows].load(std::memory_order_relaxed);
+}
+
 GUEST_ABI std::int64_t BeforeCascadeRangeStores(std::uint64_t, std::uint64_t* saved) noexcept {
+    const bool wanted = CascadeOverlapWanted();
+    g_cascade_overlap_applied.store(wanted, std::memory_order_relaxed);
+    if (!wanted) return 0;
     const unsigned cascade = unsigned(saved[1]);
     if (cascade == 0 || cascade > 3 || !saved[5] || !saved[3]) return 0;
     float near = 0, previous = 0, camera_near = 0;
@@ -292,7 +302,10 @@ bool Enabled() { return g_enabled; }
 std::uint64_t YebisRecords() { return g_yebis_records.load(std::memory_order_relaxed); }
 
 float DirectionalShadowBlend() {
-    return g_cascade_overlap.load(std::memory_order_relaxed) ? kCascadeBlend : 0.0f;
+    return g_cascade_overlap.load(std::memory_order_relaxed) &&
+                   g_cascade_overlap_applied.load(std::memory_order_relaxed)
+               ? kCascadeBlend
+               : 0.0f;
 }
 
 bool InstallDirectionalShadowResolution(std::uint8_t* image, std::size_t size) {
@@ -321,11 +334,6 @@ bool InstallDirectionalShadowResolution(std::uint8_t* image, std::size_t size) {
 }
 
 bool InstallDirectionalShadows(std::uint8_t* image, std::size_t size) {
-    const auto& settings = BbSettings::Get();
-    if (!settings.startup_effects[BbSettings::EffectPcss] &&
-        !settings.startup_effects[BbSettings::EffectContactShadows]) {
-        return false;
-    }
     Hook hook;
     if (!image || !Matches(image, size, kCascadeRange, kCascadeRangeEntry, sizeof kCascadeRangeEntry) ||
         !Prepare(hook, image, size, kCascadeRangeTail, SiteKind::Inside, kCascadeRangeStores, BeforeCascadeRangeStores)) {
@@ -337,7 +345,7 @@ bool InstallDirectionalShadows(std::uint8_t* image, std::size_t size) {
         return false;
     }
     g_cascade_overlap.store(true, std::memory_order_relaxed);
-    std::printf("Engine: directional cascades overlap by 10%%; authored splits and atlas size retained\n");
+    std::printf("Engine: directional cascades overlap by 10%% while contact or soft sun shadows are on; authored splits and atlas size retained\n");
     return true;
 }
 

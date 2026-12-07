@@ -164,6 +164,31 @@ void TestEvict() {
            "entries seen in the last frames are never freed");
 }
 
+void TestAreaChangeEvict() {
+    const std::uint64_t limit = 8000;
+    constexpr std::uint64_t kAreaChange = 5000;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> aged;
+    for (std::uint64_t i = 0; i < 300; ++i) {
+        aged.emplace_back(kAreaChange - 1 - i % 200, 4);
+    }
+    for (std::uint64_t i = 0; i < 100; ++i) {
+        aged.emplace_back(kAreaChange + 240, 4);
+    }
+    const std::uint64_t frame = kAreaChange + 250;
+    const auto plan = R::EvictBefore(aged, 1600, limit, frame, {});
+    const auto kept = std::ranges::count_if(aged, [&](const auto& entry) { return entry.first >= plan.keep_from; });
+    Expect(kept == 100, "after an area change every BLAS unseen for the unused frames is released, below pressure too");
+    std::uint64_t scene = 1600;
+    for (int cycle = 0; cycle < 20; ++cycle) {
+        const auto again = R::EvictBefore(aged, scene, limit, frame + std::uint64_t(cycle), {});
+        scene = 0;
+        for (const auto& [last, bytes] : aged) {
+            if (last >= again.keep_from) scene += bytes;
+        }
+    }
+    Expect(scene == 400, "twenty passes later the scene holds only the meshes still seen");
+}
+
 void TestKeepPrevious() {
     Expect(R::KeepInScene(true, true, 0) && R::KeepInScene(true, true, R::KeepFrames),
            "a built mesh over budget stays in the scene for a few frames");
@@ -688,6 +713,25 @@ void TestBoxBits() {
     Expect(!R::BoxFromBits(empty, box), "a slot no shader touched gives no box");
 }
 
+void TestBoxSpan() {
+    constexpr std::uint64_t BoxBytes = 24;
+    R::BoxSpan none;
+    none.Add(R::NoBoxSlot);
+    Expect(none.Empty() && none.Bytes(BoxBytes) == 0, "a job without boxes copies nothing");
+    R::BoxSpan job;
+    for (const std::uint32_t box : {R::NoBoxSlot, 8195u, 8193u, R::NoBoxSlot, 8194u}) {
+        job.Add(box);
+    }
+    Expect(!job.Empty() && job.Offset(BoxBytes) == 8193 * BoxBytes && job.Bytes(BoxBytes) == 3 * BoxBytes,
+           "the copy covers the lowest to the highest box of the job, skipping builds without one");
+    R::BoxSpan one;
+    one.Add(0);
+    Expect(!one.Empty() && one.Offset(BoxBytes) == 0 && one.Bytes(BoxBytes) == BoxBytes,
+           "a single box at the start of the buffer copies one box");
+    const R::BoxSpan touching{5, 5};
+    Expect(touching.Empty() && touching.Bytes(BoxBytes) == 0, "a span that ends where it starts is empty");
+}
+
 void TestFrustum() {
     const std::array<float, 12> view{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     const std::array<float, 4> proj{1.0f, -1.0f, 1.0f, -0.1f};
@@ -734,6 +778,12 @@ void TestOffscreen() {
     Expect(R::SceneUnchanged(10, 10, 6, 6), "the same lists keep the scene");
     Expect(!R::SceneUnchanged(11, 10, 6, 6) && !R::SceneUnchanged(10, 10, 7, 6),
            "a drawn entry trading places with an added one rebuilds the scene");
+    std::uint32_t first_a = 99, first_b = 99, first_c = 99;
+    Expect(R::InstanceRegion(0, 10, 32, first_a) && first_a == 0 && R::InstanceRegion(10, 12, 32, first_b) &&
+               first_b == 10 && first_b >= first_a + 10,
+           "each scene build in a frame writes its own instance records");
+    Expect(!R::InstanceRegion(22, 11, 32, first_c) && first_c == 99 && R::InstanceRegion(22, 10, 32, first_c) && first_c == 22,
+           "a build that does not fit the frame's records is refused");
 }
 
 void TestPersistentEvict() {
@@ -763,6 +813,28 @@ void TestPersistentEvict() {
            "under memory pressure statics go, oldest first");
     Expect(!R::Evicted(990, pressed, true, true, 1000), "and pressure frees only down to its target");
     Expect(pressed.keep_from == pressed.pressure_from, "the old plan is unchanged under pressure");
+}
+
+void TestAreaRelease() {
+    R::AreaEntry entry;
+    Expect(entry.LeftFrom(true, 100) == 0, "no area entered: nothing left behind");
+    entry.Note(0x18010000, 5000, 100);
+    Expect(entry.LeftFrom(true, 109) == 0, "not before the area settled 10 s");
+    Expect(entry.LeftFrom(true, 110) == 5000, "10 s in, statics unseen since the entry frame are left behind");
+    Expect(entry.LeftFrom(false, 200) == 0, "the switch off leaves nothing behind");
+    entry.Note(0, 6000, 130);
+    Expect(entry.LeftFrom(true, 140) == 0, "nothing during a loading screen");
+    entry.Note(0x18010000, 7000, 140);
+    Expect(entry.LeftFrom(true, 141) == 5000, "the same area after a load keeps its first entry");
+    entry.Note(0x19000000, 8000, 150);
+    Expect(entry.LeftFrom(true, 160) == 8000, "another area is entered anew");
+    const std::uint64_t limit = 800;
+    auto plan = R::EvictBefore({}, 100, limit, 9000, {});
+    plan.area_from = 8000;
+    Expect(R::Evicted(7999, plan, true, true, 9000), "a static of the area left goes");
+    Expect(!R::Evicted(8000, plan, true, true, 9000), "a static the new area drew stays");
+    plan.area_from = 0;
+    Expect(!R::Evicted(7999, plan, true, true, 9000), "without the area rule the static stays its long limit");
 }
 
 void TestTickQueue() {
@@ -809,9 +881,11 @@ void TestTickQueue() {
 int RunSuite() {
     g_failed = 0;
     TestBoxBits();
+    TestBoxSpan();
     TestFrustum();
     TestOffscreen();
     TestPersistentEvict();
+    TestAreaChangeEvict();
     TestCameraSlots();
     TestBudget();
     TestTiers();
@@ -829,6 +903,7 @@ int RunSuite() {
     TestLand();
     TestSetupFlow();
     TestTickQueue();
+    TestAreaRelease();
     return g_failed;
 }
 }

@@ -11,6 +11,14 @@ namespace BloodborneLauncher.Views
     /// <summary>Trophies: completion, every trophy earned or locked, and the in-game notification.</summary>
     public sealed class TrophiesPage : LauncherPage
     {
+        public static Color GradeColor(Grade grade) => grade switch
+        {
+            Grade.Platinum => Color.FromRgb(0xB9, 0xD3, 0xEE),
+            Grade.Gold => Color.FromRgb(0xE3, 0xB3, 0x41),
+            Grade.Silver => Color.FromRgb(0xC4, 0xC8, 0xD0),
+            _ => Color.FromRgb(0xC8, 0x84, 0x4B),
+        };
+
         private readonly TextBlock _percent, _count, _points, _baseText, _dlcText;
         private readonly ProgressBar _overall, _base, _dlc;
         private readonly UniformGrid _grades = new() { Rows = 1, Margin = new Thickness(0, 16, 0, 0) };
@@ -97,8 +105,8 @@ namespace BloodborneLauncher.Views
                     Ws.SaveSoon();
                     Ws.Log(L.T("Trophy sound: built-in chime."), LogLevel.Step);
                 })), out _));
-            Add(Card(SymbolRegular.PlayCircle24, L.T("Try it"), L.T("Shows a sample notification and plays the sound"),
-                SmallButton(L.T("Test"), SymbolRegular.Trophy24, (_, _) => TrophyToast.Announce(TrophyTracker.ById[14])), out _));
+            Add(Card(SymbolRegular.PlayCircle24, L.T("Try it"), L.T("Play a sound"),
+                SmallButton(L.T("Test"), SymbolRegular.Trophy24, (_, _) => Chime.Play(S.Int("trophy_volume"), S.Str("trophy_sound_file"))), out _));
             Add(Card(SymbolRegular.Folder24, L.T("Trophy log"), "", IconButton(SymbolRegular.Open24, L.T("Open the saves folder"),
                 (_, _) => Paths.OpenFolder(GameEnvironment.UserDir(S))), out _logHint));
             Add(Card(SymbolRegular.ArrowReset24, L.T("Reset trophy progress"), L.T("Starts trophies and completion over, for a fresh run. The old log is kept as a backup"),
@@ -266,7 +274,7 @@ namespace BloodborneLauncher.Views
         private static IBrush GradeBrush(Grade grade)
         {
             if (!GradeBrushes.TryGetValue(grade, out var brush))
-                GradeBrushes[grade] = brush = new ImmutableSolidColorBrush(TrophyToast.GradeColor(grade));
+                GradeBrushes[grade] = brush = new ImmutableSolidColorBrush(GradeColor(grade));
             return brush;
         }
 

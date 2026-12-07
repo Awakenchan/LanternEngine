@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "game_status.h"
+#include "discord_status.h"
 #include "engine_state.h"
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +36,7 @@ struct Status {
     bool operator==(const Status&) const = default;
 };
 Status g_said{};
+std::atomic<std::uint32_t> g_map_now{0};
 
 template <typename T> bool Peek(std::uint64_t at, T* out) {
     return at && host_read_safe(reinterpret_cast<const void*>(at), out, sizeof(T));
@@ -70,6 +73,9 @@ Status Read() {
 void Say(const Status& s, Clock::time_point now) {
     g_said = s;
     g_said_at = now;
+    g_map_now.store(s.present ? s.map : 0, std::memory_order_relaxed);
+    DiscordStatus::SetGame(s.present ? std::optional<DiscordRules::Game>(DiscordRules::Game{s.map, s.boss, s.level, s.echoes, s.insight})
+                                     : std::nullopt);
     if (!s.present) {
         std::printf("Game status: none\n");
         return;
@@ -105,5 +111,9 @@ void Tick() {
     const bool place = s.present != g_said.present || s.map != g_said.map || s.boss != g_said.boss ||
                        s.level != g_said.level;
     if (place || now - g_said_at >= kMinGap) Say(s, now);
+}
+
+std::uint32_t CurrentMap() {
+    return g_map_now.load(std::memory_order_relaxed);
 }
 }

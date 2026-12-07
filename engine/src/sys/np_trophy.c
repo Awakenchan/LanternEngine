@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "sys.h"
+#include "gpu/bbgpu.h"
 #include <stdio.h>
 #include <string.h>
 

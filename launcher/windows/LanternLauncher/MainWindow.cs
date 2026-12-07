@@ -191,9 +191,6 @@ namespace BloodborneLauncher
             (_sidebarNav ? _classicPlay : _playItem).IsChecked = true;
             UpdatePlayButton();
             var args = Environment.GetCommandLineArgs();
-            // --test-trophy: a sample notification, to check how it looks over the game.
-            if (args.Contains("--test-trophy"))
-                TrophyToast.Announce(TrophyTracker.ById[14]);
             ws.Log(Paths.IsPortDir(Paths.PortDir)
                     ? L.F($"Lantern Engine ready. Engine: {Paths.PortDir}")
                     : L.T("Lantern Engine ready. Choose the engine folder in Settings."),
@@ -740,7 +737,7 @@ namespace BloodborneLauncher
         {
             var ws = Workspace.Current;
             var choice = Prompt.Choose(L.T("The game crashed"),
-                L.F($"{CrashReport.Explain(code)} It ran for {SessionStats.Duration(session.Length)}.\n\n") +
+                L.F($"{EngineCrashSummary.Cause(code) ?? EngineCrashSummary.Fallback(code)} It ran for {SessionStats.Duration(session.Length)}.\n\n") +
                 L.T("Safe mode starts the next run with the experimental engine options and mods off. ") +
                 L.T("Copy report puts the details and the end of the log on the clipboard, for a bug report."),
                 L.T("Close"), L.T("Copy report"), L.T("Use safe mode"));
@@ -748,7 +745,7 @@ namespace BloodborneLauncher
             {
                 try
                 {
-                    if (ClipboardText.Set(CrashReport.Build(ws.Settings, ws.Ini, code)))
+                    if (ClipboardText.Set(EngineCrashSummary.Summary(code) ?? EngineCrashSummary.Fallback(code)))
                         ws.Log(L.T("Crash report copied to the clipboard."), LogLevel.Good);
                     else
                         ws.Log(L.T("Could not copy the report: another program is using the clipboard."), LogLevel.Warn);
@@ -1099,7 +1096,7 @@ namespace BloodborneLauncher
             var running = Workspace.Current.Game.Running;
             if (running && _gameStartedUtc == null) _gameStartedUtc = DateTime.UtcNow;
             if (!running) _gameStartedUtc = null;
-            DiscordPresence.Update(Workspace.Current.Settings, running, _gameStartedUtc);
+            Workspace.Current.SaveSoon();
         }
 
         private void OnClosing(object? sender, WindowClosingEventArgs e)
@@ -1108,7 +1105,6 @@ namespace BloodborneLauncher
             Workspace.Current.SaveNow();
             if (_closing || !Workspace.Current.Game.Running)
             {
-                DiscordPresence.Stop();
                 return;
             }
             e.Cancel = true;
@@ -1604,12 +1600,12 @@ namespace BloodborneLauncher
         // ---------------------------------------------------------------- play
 
         /// <summary>The one place the game is started from, so the title bar and the Play page agree.</summary>
-        public async Task PlayOrStopAsync()
+        public async Task PlayOrStopAsync(bool safeMode = false)
         {
             var ws = Workspace.Current;
             if (ws.Game.Running)
             {
-                await ws.StopGameAsync();
+                if (!safeMode) await ws.StopGameAsync();
                 return;
             }
 
@@ -1852,7 +1848,7 @@ namespace BloodborneLauncher
 
             if (!await SignInBeforeStartAsync()) return;
 
-            var error = ws.StartGame();
+            var error = ws.StartGame(safeMode);
             if (error != null)
             {
                 Prompt.Tell(L.T("Could not start the game"), error);

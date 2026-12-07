@@ -129,6 +129,7 @@ public:
 
     bool Present(Frame* frame, bool is_reusing_frame = false, bool is_game_frame = true);
     Frame* PrepareLastFrame();
+    void ReleaseFrame(Frame* frame);
 
     /// bbport: frame generation: a flip was queued for the swap thread (+1) or reached it (-1).
     void NoteFlipQueued(int delta) {

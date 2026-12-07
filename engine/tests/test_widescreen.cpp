@@ -14,6 +14,8 @@ bool ReadProcessMemory(const void* p, void* out, size_t n) {
     return true;
 }
 }
+#else
+extern "C" int runtime_memory_vma_info(std::uintptr_t, int*, int*, std::uintptr_t*) { return 0; }
 #endif
 
 namespace {

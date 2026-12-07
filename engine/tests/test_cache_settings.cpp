@@ -2,6 +2,7 @@
 #include "gpu/shim/engine/cache_settings.h"
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace C = BbEngine::CacheSettings;
@@ -153,6 +154,51 @@ void TestValues() {
           "the lifter off stores the effects as 0");
 }
 
+std::vector<u8> StampedV1(const C::Values& values) {
+    auto blob = Profile();
+    C::PutWord(blob, C::kMagic);
+    C::PutWord(blob, C::kVersionV1);
+    for (std::size_t i = 0; i < C::kFieldsV1; ++i) blob.push_back(values.field[i]);
+    C::PutWord(blob, 0);
+    return blob;
+}
+
+void TestContainer() {
+    const C::Values plain = C::Make(kOn, false, false, false, false);
+    const C::Values container = C::Make(kOn, false, false, false, true);
+    Check(container.field[C::Container] == 1, "the container path has its field");
+    Check(C::Make(kOff, false, false, false, true).field[C::Container] == 0,
+          "the lifter off stores the container path as 0: it lifts nothing");
+    Check(VerdictOf(Stamped(plain), container) == C::Verdict::Rebuild,
+          "LANTERN_LIFTER_CONTAINER on after shaders lifted without it rebuilds");
+    Check(VerdictOf(Stamped(container), plain) == C::Verdict::Rebuild,
+          "LANTERN_LIFTER_CONTAINER off after container shaders rebuilds");
+    Check(C::FirstDifference(container, plain) == C::Container, "the log names the container path");
+    Check(VerdictOf(Stamped(container), container) == C::Verdict::Keep, "the same container setting keeps the cache");
+    C::Values stored;
+    Check(C::Split(WithField(container, C::Container, 2), kProfileBytes, stored) == C::Read::Unreadable,
+          "a container value above 1 is not a readable record");
+}
+
+void TestOlderRecord() {
+    const C::Values now = C::Make(kOn, true, true, false);
+    const auto v1 = StampedV1(now);
+    Check(v1.size() == kProfileBytes + C::kRecordBytesV1, "the version 1 record is one field shorter");
+    C::Values stored;
+    bool older = false;
+    Check(C::Split(v1, kProfileBytes, stored, &older) == C::Read::Valid && older && stored == now,
+          "a version 1 record reads, with the container path off");
+    const auto opened = C::Open(v1, kProfileBytes, now);
+    Check(opened.verdict == C::Verdict::Adopt && IsProfile(opened.profile),
+          "a version 1 record with the same settings is kept and rewritten as version 2");
+    Check(VerdictOf(v1, C::Make(kOn, true, true, false, true)) == C::Verdict::Rebuild,
+          "a version 1 record under the container path rebuilds");
+    auto other = v1;
+    other[kProfileBytes + 4] = 3;
+    Check(C::Open(other, kProfileBytes, now).read == C::Read::ForeignSize,
+          "a short record of another version is a profile of another size");
+}
+
 void TestProfileOf() {
     Check(IsProfile(C::ProfileOf(Profile(), kProfileBytes).value_or(std::span<const u8>{})), "an unstamped profile is read");
     Check(IsProfile(C::ProfileOf(Stamped(C::Make(kOn, true, true, true)), kProfileBytes).value_or(std::span<const u8>{})),
@@ -200,8 +246,82 @@ void TestLabProfile() {
     }
 }
 
+std::vector<u8> NewerStamped(const C::Values& values, u8 extra, C::u32 version) {
+    auto blob = Profile();
+    C::PutWord(blob, C::kMagic);
+    C::PutWord(blob, version);
+    for (std::size_t i = 0; i < C::kFields; ++i) blob.push_back(values.field[i]);
+    blob.push_back(extra);
+    C::PutWord(blob, 0);
+    return blob;
+}
+
+void TestLabNewerRecord() {
+    const C::Values lifted = C::Make(kOn, false, true, false);
+    const auto newer = NewerStamped(lifted, 1, C::kVersion + 1);
+    Check(C::Open(newer, kProfileBytes, lifted).verdict == C::Verdict::Rebuild,
+          "the engine still rebuilds from a record of a newer engine");
+    const auto lab = C::OpenForLab(newer, kProfileBytes, false, kOff);
+    Check(lab && !lab->recorded && lab->compile == lifted && IsProfile(lab->profile),
+          "lab: a newer engine's record gives the settings this engine knows and is stamped again");
+    Check(!C::OpenForLab(newer, kProfileBytes, true, kOn), "lab: a newer record with another direct memory access is refused");
+    if (lab) {
+        const auto relabelled = C::LabStamped(lab->profile, lab->compile);
+        Check(C::Open(relabelled, kProfileBytes, lifted).verdict == C::Verdict::Keep,
+              "lab: after the lab recompiles a newer engine's cache the engine keeps it");
+    }
+    Check(!C::OpenForLab(NewerStamped(lifted, 1, C::kVersion), kProfileBytes, false, kOn),
+          "lab: a longer record of this version is refused");
+    auto foreign = NewerStamped(lifted, 1, C::kVersion + 1);
+    foreign[kProfileBytes] ^= 1;
+    Check(!C::OpenForLab(foreign, kProfileBytes, false, kOn), "lab: a longer record without the magic is refused");
+    auto wild = NewerStamped(lifted, 1, C::kVersion + 1);
+    wild[kProfileBytes + 8 + C::DirectMemory] = 2;
+    Check(!C::OpenForLab(wild, kProfileBytes, false, kOn), "lab: a newer record with a value out of range is refused");
+}
+
+void TestFolderKeys() {
+    Check(C::FolderSuffix(false, kOn).empty(), "folder: the default settings keep the plain title folder");
+    Check(C::FolderSuffix(false, kCompare).empty(), "folder: compare lifts like on, same folder");
+    Check(C::FolderSuffix(true, kOn) == "-dma", "folder: direct memory access has a folder of its own");
+    Check(C::FolderSuffix(false, kOff) == "-nolift", "folder: the lifter off has a folder of its own");
+    Check(C::FolderSuffix(true, kOff) == "-dma-nolift", "folder: both settings name both");
+    Check(C::FolderSuffix(false, kOn, true) == "-container", "folder: the container path has a folder of its own");
+    Check(C::FolderSuffix(false, kOff, true) == "-nolift", "folder: the lifter off lifts nothing, so the container path changes no folder");
+    const C::Values plain = C::Make(kOn, false, false, false), boxed = C::Make(kOn, false, false, false, true);
+    Check(C::Decide(C::Read::Valid, plain, boxed) == C::Verdict::Rebuild &&
+              C::FolderSuffix(false, kOn, false) != C::FolderSuffix(false, kOn, true),
+          "folder: the container switch rebuilds, so each side keeps a folder and neither wipes the other");
+    const C::Values on = C::Make(kOn, false, true, true), off = C::Make(kOff, true, false, false);
+    Check(C::Decide(C::Read::Valid, off, on) == C::Verdict::Rebuild &&
+              C::FolderSuffix(true, kOff) != C::FolderSuffix(false, kOn),
+          "folder: every pair of settings that rebuilds a cache lives in two folders, so neither wipes the other");
+}
+
+void TestFolderHome() {
+    Check(C::HomeOf(Stamped(C::Make(kOn, false, true, true)), kProfileBytes, "-container") == std::string{},
+          "home: a plain folder made with the default settings stays where it is");
+    Check(C::HomeOf(Stamped(C::Make(kOn, false, false, false, true)), kProfileBytes, "") == "-container",
+          "home: a plain folder of container shaders moves to the container folder, even when the run is plain");
+    Check(C::HomeOf(Stamped(C::Make(kOn, true, false, false)), kProfileBytes, "") == "-dma",
+          "home: a plain folder made with direct memory access moves to its folder");
+    Check(C::HomeOf(Stamped(C::Make(kOff, false, false, false)), kProfileBytes, "") == "-nolift",
+          "home: a plain folder made with the lifter off moves to its folder");
+    Check(C::HomeOf(StampedV1(C::Make(kOn, false, false, false)), kProfileBytes, "-container") == std::string{},
+          "home: a version 1 record was made without the container path, so it stays plain");
+    Check(C::HomeOf(Profile(), kProfileBytes, "-container") == "-container",
+          "home: a folder with no record yet (a seeded catalog) goes to the settings that adopt it");
+    Check(C::HomeOf(Profile(), kProfileBytes, "") == std::string{}, "home: adopted by the default settings it stays");
+    auto foreign = Stamped(C::Make(kOn, true, false, false));
+    foreign[kProfileBytes] ^= 1;
+    Check(!C::HomeOf(foreign, kProfileBytes, "-dma"), "home: an unreadable record moves nothing");
+    Check(!C::HomeOf({}, kProfileBytes, "-dma"), "home: an empty profile moves nothing");
+}
+
 int RunSuite() {
     g_failed = 0;
+    TestFolderKeys();
+    TestFolderHome();
     TestRoundTrip();
     TestWholeRebuilds();
     TestEffectsWhileLifting();
@@ -210,8 +330,11 @@ int RunSuite() {
     TestFresh();
     TestUnreadable();
     TestValues();
+    TestContainer();
+    TestOlderRecord();
     TestProfileOf();
     TestLabProfile();
+    TestLabNewerRecord();
     return g_failed;
 }
 }

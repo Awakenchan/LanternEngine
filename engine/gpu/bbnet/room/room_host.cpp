@@ -45,6 +45,7 @@ void NonBlocking(Sock s) {
 }
 bool WouldBlock() { return WSAGetLastError() == WSAEWOULDBLOCK; }
 int Poll(pollfd* fds, std::size_t count, int timeout_ms) { return WSAPoll(fds, static_cast<ULONG>(count), timeout_ms); }
+constexpr int kSendFlags = 0;
 #else
 using Sock = int;
 constexpr Sock kBad = -1;
@@ -52,6 +53,7 @@ void CloseSock(Sock s) { ::close(s); }
 void NonBlocking(Sock s) { fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK); }
 bool WouldBlock() { return errno == EAGAIN || errno == EWOULDBLOCK; }
 int Poll(pollfd* fds, std::size_t count, int timeout_ms) { return ::poll(fds, static_cast<nfds_t>(count), timeout_ms); }
+constexpr int kSendFlags = MSG_NOSIGNAL;
 #endif
 
 using Clock = std::chrono::steady_clock;
@@ -172,7 +174,7 @@ struct LocalRoom::Impl {
 
     void Flush(Peer& peer) {
         while (!peer.dead && peer.Queued()) {
-            const auto n = ::send(peer.sock, peer.out.data() + peer.sent, static_cast<int>(std::min<std::size_t>(peer.Queued(), 1 << 20)), 0);
+            const auto n = ::send(peer.sock, peer.out.data() + peer.sent, static_cast<int>(std::min<std::size_t>(peer.Queued(), 1 << 20)), kSendFlags);
             if (n > 0) {
                 peer.sent += static_cast<std::size_t>(n);
                 continue;
@@ -217,8 +219,10 @@ struct LocalRoom::Impl {
     }
 
     void Broadcast(const nlohmann::json& message, int except) {
+        std::vector<Peer*> targets;
         for (auto& [slot, member] : members)
-            if (slot != except) Text(*member, message);
+            if (slot != except) targets.push_back(member);
+        for (Peer* member : targets) Text(*member, message);
     }
 
     void CloseWith(Peer& peer, int code) {

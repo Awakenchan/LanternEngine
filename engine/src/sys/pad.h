@@ -53,7 +53,7 @@ _Static_assert(offsetof(PadData, timestamp) == 80, "PadData timestamp at 80");
 uint64_t pad_now_us(void);
 void pad_touch_click(PadData *pad, int right_half);
 
-void pad_host_sample(PadData *pad);
+void pad_host_sample(PadData *pad, int captured);
 void pad_host_refresh(void);
 uint8_t pad_host_connected_count(void);
 int pad_host_sdl_state(void);

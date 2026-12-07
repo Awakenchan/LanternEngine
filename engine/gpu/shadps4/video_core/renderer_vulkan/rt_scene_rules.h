@@ -156,6 +156,7 @@ struct EvictResult {
     std::uint64_t keep_from = 0;
     std::uint64_t spared = 0;
     std::uint64_t pressure_from = 0;
+    std::uint64_t area_from = 0;
 };
 
 inline EvictResult EvictBefore(std::vector<std::pair<std::uint64_t, std::uint64_t>> aged,
@@ -438,6 +439,29 @@ inline bool BoxFromBits(const std::uint32_t* bits, Box& out) {
     return true;
 }
 
+inline constexpr std::uint32_t NoBoxSlot = 0xffffffffu;
+
+struct BoxSpan {
+    std::uint32_t first = NoBoxSlot, end = 0;
+
+    void Add(std::uint32_t box) {
+        if (box == NoBoxSlot) {
+            return;
+        }
+        first = LANTERN_RT_RULES_PICK(82, first == NoBoxSlot ? box : first, std::min(first, box));
+        end = std::max(end, LANTERN_RT_RULES_PICK(83, box, box + 1));
+    }
+    bool Empty() const {
+        return LANTERN_RT_RULES_PICK(84, end < first, end <= first);
+    }
+    std::uint64_t Offset(std::uint64_t box_bytes) const {
+        return std::uint64_t(first) * box_bytes;
+    }
+    std::uint64_t Bytes(std::uint64_t box_bytes) const {
+        return Empty() ? 0 : std::uint64_t(end - first) * box_bytes;
+    }
+};
+
 inline bool OutsideFrustum(const Box& box, const std::array<float, 12>& view,
                            const std::array<float, 4>& proj) {
     const float sx = std::abs(proj[0]), sy = std::abs(proj[1]);
@@ -504,9 +528,34 @@ inline std::size_t KeepNearest(std::vector<Caster>& casters, std::size_t room) {
 inline constexpr std::uint64_t StaticFrames = 2700, DarkFrames = 30, RecentFrames = 600;
 
 inline std::uint64_t StaticKeepFrom(const EvictResult& plan, std::uint64_t frame) {
-    return std::max(plan.pressure_from,
-                    LANTERN_RT_RULES_PICK(63, std::uint64_t(0), frame > StaticFrames ? frame - StaticFrames : 0));
+    return std::max({plan.pressure_from, LANTERN_RT_RULES_PICK(87, std::uint64_t(0), plan.area_from),
+                     LANTERN_RT_RULES_PICK(63, std::uint64_t(0), frame > StaticFrames ? frame - StaticFrames : 0)});
 }
+
+inline constexpr std::uint32_t AreaSettleSeconds = 10;
+
+struct AreaEntry {
+    std::uint32_t current = 0;
+    std::uint32_t area = 0;
+    std::uint64_t frame = 0;
+    std::uint32_t second = 0;
+
+    void Note(std::uint32_t now_area, std::uint64_t now_frame, std::uint32_t now_second) {
+        current = now_area;
+        if (now_area != 0 && now_area != LANTERN_RT_RULES_PICK(88, 0u, area)) {
+            area = now_area;
+            frame = now_frame;
+            second = now_second;
+        }
+    }
+
+    std::uint64_t LeftFrom(bool on, std::uint32_t now_second) const {
+        if (!on || frame == 0 || LANTERN_RT_RULES_PICK(89, false, current == 0)) {
+            return 0;
+        }
+        return now_second - second >= LANTERN_RT_RULES_PICK(90, 0u, AreaSettleSeconds) ? frame : 0;
+    }
+};
 
 inline bool KeepStatics(bool persistent, bool dark) {
     return persistent && LANTERN_RT_RULES_PICK(64, true, !dark);
@@ -526,6 +575,14 @@ inline bool StaleReturn(std::uint64_t frame, std::uint64_t seen_frame, std::uint
 
 inline bool RecentCaster(std::uint64_t frame, std::uint64_t seen_frame) {
     return LANTERN_RT_RULES_PICK(67, true, frame - seen_frame <= RecentFrames);
+}
+
+inline bool InstanceRegion(std::uint32_t used, std::uint32_t count, std::uint32_t cap, std::uint32_t& first) {
+    if (LANTERN_RT_RULES_PICK(85, used > cap, used > cap || count > cap - used)) {
+        return false;
+    }
+    first = LANTERN_RT_RULES_PICK(86, 0u, used);
+    return true;
 }
 
 inline bool SceneUnchanged(std::uint32_t count, std::uint32_t built_count, std::uint32_t drawn,
@@ -620,7 +677,7 @@ inline Refit DynamicRefit(bool on, bool pose_changed, bool cut_only, std::uint64
 }
 
 #ifdef LANTERN_RT_RULES_MUTANTS
-inline constexpr int kMutants = 81;
+inline constexpr int kMutants = 90;
 #endif
 
 }

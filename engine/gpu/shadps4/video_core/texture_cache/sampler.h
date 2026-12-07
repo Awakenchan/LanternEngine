@@ -31,6 +31,7 @@ public:
     }
 
     size_t lru_id{};
+    u64 serial{};
 
 private:
     vk::UniqueSampler handle;

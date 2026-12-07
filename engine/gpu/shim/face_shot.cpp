@@ -12,6 +12,7 @@
 #include <map>
 #include <mutex>
 #include <zlib.h>
+#include "common/path_util.h"
 
 namespace BbFaceShot {
 namespace {
@@ -42,8 +43,8 @@ std::int64_t NowMs() {
 bool g_loaded = false;
 
 std::filesystem::path File() {
-    const char* dir = std::getenv("BB_GPU_USER_DIR");
-    return std::filesystem::path(dir && *dir ? dir : ".") / "party_portrait.png";
+    const std::filesystem::path dir = Common::FS::EnvPath("BB_GPU_USER_DIR");
+    return (dir.empty() ? std::filesystem::path(".") : dir) / "party_portrait.png";
 }
 
 void PutBe32(std::vector<std::uint8_t>& out, std::uint32_t v) {

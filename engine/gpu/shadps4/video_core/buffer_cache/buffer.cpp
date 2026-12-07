@@ -7,11 +7,13 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "video_core/buffer_cache/buffer.h"
+#include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
 #include <vk_mem_alloc.h>
+#include "video_core/renderer_vulkan/vk_vram_owners.h"
 
 namespace VideoCore {
 
@@ -73,7 +75,7 @@ UniqueBuffer::~UniqueBuffer() {
 
 void UniqueBuffer::Destroy() {
     if (allocation) {
-        vmaDestroyBuffer(allocator, buffer, allocation);
+        Vulkan::VramOwners::DestroyBuffer(allocator, buffer, allocation);
     } else if (buffer) {
         device.destroyBuffer(buffer);
     }
@@ -114,9 +116,16 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
                             vk::to_string(vk::Result{result}).c_str());
             }
         }
+        if (result != VK_SUCCESS) {
+            Vulkan::Breadcrumbs::PrintVram("out of memory");
+        }
         ASSERT_MSG(result == VK_SUCCESS, "Failed allocating buffer with error {}",
                    vk::to_string(vk::Result{result}));
         buffer = vk::Buffer{unsafe_buffer};
+        const auto fallback = mem_type == MemoryType::Stream     ? BbEngine::VramOwners::Owner::StreamBuffers
+                              : mem_type == MemoryType::DeviceLocal ? BbEngine::VramOwners::Owner::Unnamed
+                                                                     : BbEngine::VramOwners::Owner::Staging;
+        Vulkan::VramOwners::Note(BbEngine::VramOwners::FromScopeOr(fallback), allocator, allocation);
     } else {
         buffer_ci.flags |=
             vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
@@ -178,10 +187,36 @@ Buffer::Buffer(const Vulkan::Instance& instance, u64 size_bytes_, vk::DeviceMemo
     is_coherent = true;
 }
 
+Buffer::Buffer(const Vulkan::Instance& instance, vk::DeviceMemory memory, u64 size_bytes_, u32 memory_type,
+               std::string_view debug_name)
+    : size_bytes{size_bytes_}, mem_type{MemoryType::DeviceLocal},
+      buffer{instance.GetDevice(), instance.GetAllocator()} {
+    const vk::BufferCreateInfo buffer_ci = {
+        .size = size_bytes,
+        .usage = vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst,
+        .sharingMode = vk::SharingMode::eExclusive,
+    };
+    const auto device = instance.GetDevice();
+    const auto [result, handle] = device.createBuffer(buffer_ci);
+    if (result != vk::Result::eSuccess) {
+        return;
+    }
+    const auto requirements = device.getBufferMemoryRequirements(handle);
+    if (!(requirements.memoryTypeBits & (1u << memory_type)) || requirements.size > size_bytes ||
+        device.bindBufferMemory(handle, memory, 0) != vk::Result::eSuccess) {
+        device.destroyBuffer(handle);
+        return;
+    }
+    buffer.buffer = handle;
+    Vulkan::SetObjectName(device, Handle(), debug_name);
+}
+
 Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,
                MemoryType mem_type_, std::string_view debug_name)
     : cpu_addr{cpu_addr_}, size_bytes{size_bytes_}, mem_type{mem_type_},
       buffer{instance.GetDevice(), instance.GetAllocator()} {
+    const BbEngine::VramOwners::Scope owner{BbEngine::VramOwners::FromScopeOr(BbEngine::VramOwners::FromBufferName(
+        debug_name, debug_name.empty() ? BbEngine::VramOwners::Owner::Unnamed : BbEngine::VramOwners::Owner::EngineBuffers))};
 
     vk::BufferCreateInfo buffer_ci = {
         .size = size_bytes,

@@ -3,6 +3,7 @@
 
 #include "shader_recompiler/frontend/opcodes.h"
 #include "shader_recompiler/frontend/translate/translate.h"
+#include "shader_recompiler/gcn_float_rules.h"
 #include "shader_recompiler/ir/attribute.h"
 #include "shader_recompiler/profile.h"
 
@@ -24,7 +25,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_SUBREV_F32:
         return V_SUBREV_F32(inst);
     case Opcode::V_MAC_LEGACY_F32:
-        return V_MAC_F32(inst);
+        return V_MAC_LEGACY_F32(inst);
     case Opcode::V_MUL_LEGACY_F32:
         return V_MUL_LEGACY_F32(inst);
     case Opcode::V_MUL_F32:
@@ -180,9 +181,9 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
     case Opcode::V_RCP_IFLAG_F32:
         return V_RCP_F32(inst);
     case Opcode::V_RCP_CLAMP_F32:
-        return V_RCP_F32(inst);
+        return V_RCP_CLAMP_F32(inst);
     case Opcode::V_RSQ_CLAMP_F32:
-        return V_RSQ_F32(inst);
+        return V_RSQ_CLAMP_F32(inst);
     case Opcode::V_RSQ_LEGACY_F32:
         return V_RSQ_F32(inst);
     case Opcode::V_RSQ_F32:
@@ -414,7 +415,7 @@ void Translator::EmitVectorAlu(const GcnInst& inst) {
 
         // VOP3a
     case Opcode::V_MAD_LEGACY_F32:
-        return V_MAD_F32(inst);
+        return V_MAD_LEGACY_F32(inst);
     case Opcode::V_MAD_F32:
         return V_MAD_F32(inst);
     case Opcode::V_MAD_I32_I24:
@@ -607,13 +608,43 @@ void Translator::V_MUL_LEGACY_F32(const GcnInst& inst) {
     // GCN V_MUL_LEGACY_F32: if either source is zero, the result is +0.0
     // regardless of the other operand (even if NaN or Inf).
     // Standard IEEE multiply would produce NaN for 0 * Inf.
-    const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
-    const IR::F32 src1{GetSrc<IR::F32>(inst.src[1])};
+    SetDst(inst.dst[0], LegacyMul(GetSrc<IR::F32>(inst.src[0]), GetSrc<IR::F32>(inst.src[1])));
+}
+
+IR::F32 Translator::LegacyMul(const IR::F32& src0, const IR::F32& src1) {
     const IR::F32 zero{ir.Imm32(0.0f)};
     const IR::U1 src0_zero{ir.FPEqual(src0, zero)};
     const IR::U1 src1_zero{ir.FPEqual(src1, zero)};
     const IR::U1 either_zero{ir.LogicalOr(src0_zero, src1_zero)};
-    SetDst(inst.dst[0], IR::F32{ir.Select(either_zero, zero, ir.FPMul(src0, src1))});
+    return IR::F32{ir.Select(either_zero, zero, ir.FPMul(src0, src1))};
+}
+
+void Translator::V_MAC_LEGACY_F32(const GcnInst& inst) {
+    const auto src0 = GetSrc<IR::F32>(inst.src[0]);
+    const auto src1 = GetSrc<IR::F32>(inst.src[1]);
+    const auto dst0 = GetSrc<IR::F32>(inst.dst[0]);
+    SetDst(inst.dst[0], ir.FPAdd(LegacyMul(src0, src1), dst0));
+}
+
+void Translator::V_MAD_LEGACY_F32(const GcnInst& inst) {
+    const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
+    const IR::F32 src1{GetSrc<IR::F32>(inst.src[1])};
+    const IR::F32 src2{GetSrc<IR::F32>(inst.src[2])};
+    SetDst(inst.dst[0], ir.FPAdd(LegacyMul(src0, src1), src2));
+}
+
+IR::F32 Translator::ClampInf(const IR::F32& value) {
+    const IR::F32 top{ir.Select(ir.FPLessThan(value, ir.Imm32(0.0f)), ir.Imm32(-GcnFloat::FloatMax),
+                                ir.Imm32(GcnFloat::FloatMax))};
+    return IR::F32{ir.Select(ir.FPIsInf(value), top, value)};
+}
+
+void Translator::V_RCP_CLAMP_F32(const GcnInst& inst) {
+    SetDst(inst.dst[0], ClampInf(IR::F32{ir.FPRecip(GetSrc<IR::F32>(inst.src[0]))}));
+}
+
+void Translator::V_RSQ_CLAMP_F32(const GcnInst& inst) {
+    SetDst(inst.dst[0], ClampInf(IR::F32{ir.FPRecipSqrt(GetSrc<IR::F32>(inst.src[0]))}));
 }
 
 void Translator::V_MUL_I32_I24(const GcnInst& inst, bool is_signed) {
@@ -839,9 +870,16 @@ void Translator::V_CVT_PKNORM_I16_F32(const GcnInst& inst) {
     SetDst(inst.dst[0], ir.Pack2x16(AmdGpu::NumberFormat::Snorm, vec_f32));
 }
 
+IR::F32 Translator::PackedHalf(const IR::F32& value) {
+    const IR::U1 over{ir.FPGreaterThanEqual(ir.FPAbs(value), ir.Imm32(GcnFloat::HalfOver))};
+    const IR::F32 top{ir.Select(ir.FPLessThan(value, ir.Imm32(0.0f)), ir.Imm32(-GcnFloat::HalfMax),
+                                ir.Imm32(GcnFloat::HalfMax))};
+    return IR::F32{ir.Select(over, top, value)};
+}
+
 void Translator::V_CVT_PKRTZ_F16_F32(const GcnInst& inst) {
-    const IR::Value vec_f32 =
-        ir.CompositeConstruct(GetSrc<IR::F32>(inst.src[0]), GetSrc<IR::F32>(inst.src[1]));
+    const IR::Value vec_f32 = ir.CompositeConstruct(PackedHalf(GetSrc<IR::F32>(inst.src[0])),
+                                                    PackedHalf(GetSrc<IR::F32>(inst.src[1])));
     SetDst(inst.dst[0], ir.Pack2x16(AmdGpu::NumberFormat::Float, vec_f32));
 }
 

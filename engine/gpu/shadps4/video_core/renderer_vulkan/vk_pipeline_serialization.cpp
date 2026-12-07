@@ -25,6 +25,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_effect_shaders.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/pipeline_manifest.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 namespace Serialization {
@@ -448,6 +449,10 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage, 
     Program* target = it == program_cache.end() ? program.get() : it->second.get();
     program->info.has_discard |= discards;
     target->info.has_discard |= discards;
+    if (target != program.get()) {
+        target->info.discard_kind =
+            Shader::MergeDiscardKinds(target->info.discard_kind, program->info.discard_kind);
+    }
     vk::ShaderModule module;
     if (perm_idx < target->modules.size() && target->modules[perm_idx].module) {
         // The persisted index is part of the pipeline key. Equal specializations at other
@@ -509,7 +514,7 @@ BbEngine::CacheSettings::Values StoredOutputSettings() {
     const auto& effects = BbSettings::Get().startup_effects;
     return C::Make(C::LifterValue(lifter == Lifter::Mode::On, lifter == Lifter::Mode::Compare),
                    EmulatorSettings.IsDirectMemoryAccessEnabled(), effects[BbSettings::EffectModernSsr],
-                   effects[BbSettings::EffectPomCavity]);
+                   effects[BbSettings::EffectPomCavity], Lifter::ContainerEnabled());
 }
 
 std::vector<u8> ProfileBlob(const Shader::Profile& profile, const BbEngine::CacheSettings::Values& settings) {
@@ -542,6 +547,7 @@ void PipelineCache::WarmUp() {
     }
     auto& database = Storage::DataBase::Instance();
     const auto names = database.ListBlobs(Storage::BlobType::PipelineKey);
+    PipelineManifest::Begin(database.FolderPath(), names);
     {
         std::scoped_lock lock{progress_mutex};
         precache_progress.total = static_cast<u32>(names.size());
@@ -727,6 +733,7 @@ void PipelineCache::WarmUp() {
             ++precache_progress.rejected;
             continue;
         }
+        if (PipelineManifest::Drop(name)) { database.Remove(Storage::BlobType::PipelineKey, name); std::scoped_lock lock{progress_mutex}; ++precache_progress.rejected; continue; }
         building.assign(1, name);
         write_guard();
         const size_t jobs_before = batch.jobs.size();
@@ -760,6 +767,7 @@ void PipelineCache::WarmUp() {
     }
     warmup_jobs = nullptr;
     const auto rebuilt_at = std::chrono::steady_clock::now();
+    if (const u32 queued = PipelineManifest::Background(batch, job_names, damaged == 0, guard, guard_path, guard_size)) { std::scoped_lock lock{progress_mutex}; precache_progress.loaded += queued; }
     u32 threads = std::clamp<u32>(BbThreads::Available() > 1 ? BbThreads::Available() - 1 : 1, 1, 8);
     if (const char* env = std::getenv("BB_WARMUP_THREADS"); env && env[0]) {
         threads = std::clamp(std::atoi(env), 1, 32);
@@ -809,6 +817,7 @@ void PipelineCache::WarmUp() {
         // A failed reconstruction may have inserted earlier stages of the damaged record.
         // 0.4 discards those too, while retaining the fork's preload progress reporting.
         graphics_pipelines.clear();
+        pipeline_id_table.ForgetAll();
         compute_pipelines.clear();
         std::unordered_set<VkShaderModule> modules;
         for (const auto& [_, program] : program_cache) {
@@ -852,6 +861,7 @@ void PipelineCache::WarmUp() {
 }
 
 void PipelineCache::Sync() {
+    PipelineManifest::Save();
     driver_cache_shutdown.store(true, std::memory_order_release);
     StopDriverCacheSaver();
     std::scoped_lock save_lock{DriverCacheSaveMutex()};
@@ -870,6 +880,8 @@ namespace Shader {
 
 // "TCX1": the module uses the tone curve extension's push data.
 static constexpr u32 ToneCurveTag = 0x31584354;
+static constexpr u32 DiscardKindTag = 0x314B5344;
+static constexpr u32 ContainerTag = 0x31525443;
 
 void Info::Serialize(Serialization::Archive& ar) const {
     Serialization::Writer info{ar};
@@ -882,6 +894,15 @@ void Info::Serialize(Serialization::Archive& ar) const {
     if (uses_tone_curve) {
         Serialization::Writer tail{ar};
         tail.Write(ToneCurveTag);
+    }
+    if (discard_kind != DiscardKind::None) {
+        Serialization::Writer tail{ar};
+        tail.Write(DiscardKindTag);
+        tail.Write(u32(discard_kind));
+    }
+    if (from_container) {
+        Serialization::Writer tail{ar};
+        tail.Write(ContainerTag);
     }
 }
 
@@ -898,6 +919,8 @@ bool Info::Deserialize(Serialization::Archive& ar) {
     // parts: the table plan, the tone curve extension (native/tone_curve.h).
     table_plan = {};
     uses_tone_curve = false;
+    discard_kind = DiscardKind::Unknown;
+    from_container = false;
     while (!ar.IsEoS()) {
         // bbport: zero bytes to the end are room the writer left after a vertex shader's fetch
         // shader data (up to 0.9.37 beta 5): not a part. Taken for one, they left every such shader
@@ -914,6 +937,20 @@ bool Info::Deserialize(Serialization::Archive& ar) {
         if (tag == ToneCurveTag) {
             ar.Advance(sizeof(tag));
             uses_tone_curve = true;
+        } else if (tag == DiscardKindTag) {
+            if (ar.Remaining() < 2 * sizeof(u32)) {
+                return false;
+            }
+            u32 kind{};
+            std::memcpy(&kind, ar.CurrPtr() + sizeof(tag), sizeof(kind));
+            if (kind > u32(DiscardKind::Texture)) {
+                return false;
+            }
+            ar.Advance(2 * sizeof(u32));
+            discard_kind = DiscardKind(kind);
+        } else if (tag == ContainerTag) {
+            ar.Advance(sizeof(tag));
+            from_container = true;
         } else if (!table_plan.Deserialize(ar)) {
             return false;
         }

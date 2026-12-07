@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "engine/gx_texture_views.h"
 #include "common/enum.h"
 #include "common/incremental_id.h"
 #include "common/types.h"
@@ -119,6 +120,7 @@ struct Image {
     }
 
     void AssociateDepth(ImageId depth_image_id, u64 depth_image_uid) {
+        BbEngine::GxTextureViews::Moved(view_entry);
         depth_id = depth_image_id;
         depth_uid = depth_image_uid;
     }
@@ -154,6 +156,8 @@ public:
         u32 vo_surface : 1;
     } usage{};
     bool scene_proxy = false; ///< bbport: SceneTargets holds a reduced-size proxy of it
+    u8 view_entry = 0;
+    u32 layout_version = 0;
     VAddr track_addr = 0;
     VAddr track_addr_end = 0;
     VAddr guest_begin = 0; ///< info.guest_address
@@ -172,6 +176,7 @@ public:
     u32 gc_seen_recent = 0;
     u32 gc_seen_tiled = 0;
     u32 gc_seen_refused = 0;
+    u32 gc_seen_thrash = 0;
     ImageId depth_id{};
     u64 depth_uid{};
     u64 image_uid{};

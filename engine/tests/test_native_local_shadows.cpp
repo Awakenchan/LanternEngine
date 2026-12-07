@@ -34,11 +34,13 @@ void Stock(bool enabled) {
     BbSettings::Get().graphics_local_shadow_resolution = enabled ? 0 : 2;
 }
 void Directional(bool enabled) {
-    BbSettings::Get().startup_effects[BbSettings::EffectPcss] = enabled;
+    BbSettings::Get().effects[BbSettings::EffectPcss] = enabled;
 }
 }
 
 #ifndef _WIN32
+extern "C" int runtime_memory_vma_info(std::uintptr_t, int*, int*, std::uintptr_t*) { return 0; }
+
 void WritableAgain(int, siginfo_t* info, void*) {
     const auto page = reinterpret_cast<std::uintptr_t>(info->si_addr) & ~std::uintptr_t(4095);
     if (mprotect(reinterpret_cast<void*>(page), 4096, PROT_READ | PROT_WRITE | PROT_EXEC)) _exit(2);
@@ -265,11 +267,9 @@ int main() {
         image[at] ^= 1;
     }
     Directional(false);
-    Check(!BbEngine::Graphics::InstallDirectionalShadows(image.data(), image.size()),
-          "overlap stays off unless an effect asks for it");
-    Directional(true);
-    Check(BbEngine::Graphics::InstallDirectionalShadows(image.data(), image.size()) &&
-          BbEngine::Graphics::DirectionalShadowBlend() == 0.1f, "guarded overlap enables matching blend band");
+    Check(BbEngine::Graphics::InstallDirectionalShadows(image.data(), image.size()),
+          "the overlap hook installs on matching cascade code whatever the effects are");
+    Check(BbEngine::Graphics::DirectionalShadowBlend() == 0, "blending stays off until an effect asks for it");
     auto* tail_page = reinterpret_cast<void*>(
         reinterpret_cast<std::uintptr_t>(image.data() + tail) & ~std::uintptr_t(4095));
 #ifdef _WIN32
@@ -293,12 +293,25 @@ int main() {
         const std::array<float, 4> expected_near{0.05f, 18, 38, 139};
         for (unsigned c = 0; c < 4; ++c) {
             run(owner.data(), output.data(), camera.data(), nullptr, c, starts[c], 800);
+            Check(output[0x54 / 4] == starts[c] && BbEngine::Graphics::DirectionalShadowBlend() == 0,
+                  "overlap stays off unless an effect asks for it");
+        }
+        Directional(true);
+        run(owner.data(), output.data(), camera.data(), nullptr, 2, starts[2], 800);
+        Check(BbEngine::Graphics::DirectionalShadowBlend() == 0.1f, "guarded overlap enables matching blend band");
+        for (unsigned c = 0; c < 4; ++c) {
+            run(owner.data(), output.data(), camera.data(), nullptr, c, starts[c], 800);
             Check(output[0x54 / 4] == expected_near[c], "executed hook expands exactly the shader blend interval");
             Check(output[0x58 / 4] == 600, "native far-camera clamp is preserved");
         }
         camera[0x54 / 4] = 19;
         run(owner.data(), output.data(), camera.data(), nullptr, 1, 20, 40);
         Check(output[0x54 / 4] == 19, "overlap cannot extend behind camera near plane");
+        camera[0x54 / 4] = 0.05f;
+        Directional(false);
+        run(owner.data(), output.data(), camera.data(), nullptr, 2, starts[2], 800);
+        Check(output[0x54 / 4] == starts[2] && BbEngine::Graphics::DirectionalShadowBlend() == 0,
+              "turning the effect off stops the overlap and its blend at the next cascade build");
 #ifdef _WIN32
         DWORD ignored = 0;
         VirtualProtect(tail_page, 4096, old_protection, &ignored);

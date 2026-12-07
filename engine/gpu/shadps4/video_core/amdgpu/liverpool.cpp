@@ -11,6 +11,7 @@
 #include <unistd.h>
 #endif
 #include <time.h>
+#include "engine/stage_a_split.h"
 #include "bbport_threads.h"
 #include "bbport_ce_stats.h"
 #include "bbport_timeline.h"
@@ -39,6 +40,11 @@
 #include "engine/gx_records.h"
 #include "engine/gx_draws.h"
 #include "engine/gx_trace.h"
+#include "engine/gx_body_hooks.h"
+#include "engine/gx_tokens_hooks.h"
+#include "engine/gx_dispatch_tokens_hooks.h"
+#include "engine/gx_copy_tokens_hooks.h"
+#include "engine/gx_skip_hooks.h"
 #include "engine/gx_whole_census_stage.h"
 #include "engine/gx_owed_check.h"
 #include "engine/pipe_census.h"
@@ -1352,9 +1358,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     // calls' records; BB_FRAME_STATS times the packets on this thread (us/draw, any mode).
     static const bool native_verify = BbNativeCalls::GetMode() == BbNativeCalls::Mode::Verify;
     static const bool native_timing = BbNativeCalls::TimingEnabled();
+    static const bool native_census = BbEngine::GxWholeCensus::Wanted();
+    static const bool gx_skip = BbEngine::GxSkip::StageAWanted();
     static const bool native_report =
         native_timing || BbNativeCalls::GetMode() != BbNativeCalls::Mode::Off;
-    if (native_timing) BbEngine::GxWholeCensus::OnConstantEngine(ccb.size());
+    if (native_census) BbEngine::GxWholeCensus::OnConstantEngine(ccb.size());
     const bool owed_check = BbEngine::GxWhole::OwedCheck::Attach(pipe_dirty.on_mark, regs.reg_array);
     // Records are noted by guest address; a top-level buffer is decoded from its copy.
     const auto guest_address = [&](const PM4Header* at) -> u64 {
@@ -1380,7 +1388,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     const auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
     const std::size_t dcb_dwords = dcb.size();
     while (!dcb.empty()) {
+        const bool timed_packet = native_timing && BbNativeCalls::SamplePacket();
+        BbEngine::StageASplit::Stamps split{};
+        if (timed_packet) split.start = BbNativeCalls::Ticks();
         ProcessCommands();
+        if (timed_packet) split.commands = BbNativeCalls::Ticks();
 
         const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
         const u32 type = header->type;
@@ -1413,16 +1425,21 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             const PM4ItOpcode opcode = header->type3.opcode;
             // bbport BB_NATIVE_CALLS: a draw call's record NOP (mode 1), the checksum before the
             // packet (verify), the packet's start (BB_FRAME_STATS).
-            const bool timed_packet = native_timing && BbNativeCalls::SamplePacket();
-            const u64 packet_start = timed_packet ? BbNativeCalls::Ticks() : 0;
+            const u64 packet_start = split.commands;
             const u64 checksum_before = gfx_reg_checksum;
             BbNativeCalls::DrawRecord native_record;
             const bool native_draw =
                 opcode == PM4ItOpcode::Nop &&
                 BbNativeCalls::ReadRecord(reinterpret_cast<const u32*>(header), native_record);
-            if (native_timing) BbEngine::GxWholeCensus::OnPacket(reinterpret_cast<const u32*>(header), native_draw);
+            if (native_census) BbEngine::GxWholeCensus::OnPacket(reinterpret_cast<const u32*>(header), native_draw);
             if (owed_check && native_draw) BbEngine::GxWhole::OwedCheck::TokenStart();
+            if (gx_skip) {
+                BbEngine::GxSkip::StageAPacket(reinterpret_cast<const u32*>(header), regs.reg_array,
+                                               static_cast<u32>(sizeof(ComputeProgram) / 4), native_draw);
+            }
+            if (timed_packet) split.checks = BbNativeCalls::Ticks();
             ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum, &pipe_dirty);
+            if (timed_packet) split.apply = BbNativeCalls::Ticks();
             u64 owed_check_record = 0;
             // DmaData to 0x3022C does nothing here (skipped below): no need to wait.
             if (rasterizer && !PipelinedOpcode(opcode) &&
@@ -1432,6 +1449,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // They may write guest memory: not before fences deferred earlier.
                 rasterizer->WaitDeferredSignals();
             }
+            if (timed_packet) split.drain = BbNativeCalls::Ticks();
             switch (opcode) {
             case PM4ItOpcode::Nop: {
                 if (native_draw) {
@@ -1483,26 +1501,43 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                  : 0;
                     const auto cmd_address = reinterpret_cast<const void*>(header);
                     const auto* prepared = draw_prep ? draw_prep->NextDraw() : nullptr;
-                    const u64 gx_record =
+                    const bool gx_asked =
                         BbEngine::GxRecords::On() &&
-                                regs.primitive_type != AmdGpu::PrimitiveType::RectList
-                            ? BbEngine::GxRecords::Take(reinterpret_cast<u64>(header))
-                            : 0;
+                        BbEngine::GxBody::TakesRecord(
+                            regs.primitive_type == AmdGpu::PrimitiveType::RectList,
+                            native_census && BbEngine::GxBody::SkippedRecord());
+                    const u64 gx_record =
+                        gx_asked ? BbEngine::GxRecords::Take(reinterpret_cast<u64>(header)) : 0;
+                    static const bool gx_tokens = BbEngine::GxTokens::StageAWanted();
+                    if (gx_tokens) {
+                        BbEngine::GxTokens::AtRecord(gx_asked, gx_record,
+                                                     BbEngine::GxRecords::LastTakeSequence(),
+                                                     native_record);
+                    }
+                    if (gx_skip) BbEngine::GxSkip::AtDraw(regs.reg_array, native_record);
                     owed_check_record = gx_record;
                     rasterizer->ScopeMarker(
                         "gfx:{}:NativeDraw", fmt::make_format_args(cmd_address),
                         [&] { rasterizer->Draw(is_indexed, index_offset, prepared, gx_record); });
-                    if (native_timing) BbEngine::GxWholeCensus::OnTokenDraw(regs, native_record.predicate, gx_record, *rasterizer);
+                    if (native_census) BbEngine::GxWholeCensus::OnTokenDraw(regs, native_record.predicate, gx_record, *rasterizer);
                     break;
                 }
                 const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
                 if (nop->header.count.Value() == 0) {
                     break;
                 }
+                if (nop->header.count.Value() + 2 == BbEngine::GxDispatchTokens::kTokenWords) {
+                    if (BbEngine::GxDispatchTokens::Comparing()) [[unlikely]] {
+                        BbEngine::GxDispatchTokens::AtPacket(reinterpret_cast<const u32*>(header));
+                    }
+                    if (BbEngine::GxCopyTokens::Comparing()) [[unlikely]] {
+                        BbEngine::GxCopyTokens::AtPacket(reinterpret_cast<const u32*>(header));
+                    }
+                }
 
                 switch (nop->data_block[0]) {
                 case PM4CmdNop::PayloadType::PatchedFlip: {
-                    if (native_timing) BbEngine::GxWholeCensus::OnFlip();
+                    if (native_census) BbEngine::GxWholeCensus::OnFlip();
                     // There is no evidence that GPU CP drives flip events by parsing
                     // special NOP packets. For convenience lets assume that it does.
                     // bbport: after the writes before it (the buffer label: WriteData, which
@@ -1831,11 +1866,28 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                    cs_program);
                 }
                 if (!rasterizer || (cs_program.dispatch_initiator & 1) == 0) {
+                    if (BbEngine::GxDispatchTokens::Comparing()) [[unlikely]] {
+                        BbEngine::GxDispatchTokens::AtDispatch(reinterpret_cast<const u32*>(&cs_program), 0, 0xffffu);
+                    }
+                    if (BbEngine::GxCopyTokens::Comparing()) [[unlikely]] {
+                        BbEngine::GxCopyTokens::Partner partner;
+                        BbEngine::GxCopyTokens::AtDispatch(partner);
+                    }
                     break;
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker("gfx:{}:DispatchDirect", fmt::make_format_args(cmd_address),
                                         [&] { rasterizer->DispatchDirect(); });
+                if (BbEngine::GxDispatchTokens::Comparing()) [[unlikely]] {
+                    BbEngine::GxDispatchTokens::AtDispatch(reinterpret_cast<const u32*>(&cs_program), 0,
+                                                           rasterizer->DispatchReads());
+                }
+                if (BbEngine::GxCopyTokens::Comparing()) [[unlikely]] {
+                    auto partner = rasterizer->CopyPartner();
+                    partner.ran = true;
+                    partner.dims = {cs_program.dim_x, cs_program.dim_y, cs_program.dim_z};
+                    BbEngine::GxCopyTokens::AtDispatch(partner);
+                }
                 break;
             }
             case PM4ItOpcode::DispatchIndirect: {
@@ -1849,12 +1901,30 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                    cs_program);
                 }
                 if (!rasterizer || (cs_program.dispatch_initiator & 1) == 0) {
+                    if (BbEngine::GxDispatchTokens::Comparing()) [[unlikely]] {
+                        BbEngine::GxDispatchTokens::AtDispatch(reinterpret_cast<const u32*>(&cs_program),
+                                                               indirect_args_addr + offset, 0xffffu);
+                    }
+                    if (BbEngine::GxCopyTokens::Comparing()) [[unlikely]] {
+                        BbEngine::GxCopyTokens::Partner partner;
+                        BbEngine::GxCopyTokens::AtDispatch(partner);
+                    }
                     break;
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
                 rasterizer->ScopeMarker(
                     "gfx:{}:DispatchIndirect", fmt::make_format_args(cmd_address),
                     [&] { rasterizer->DispatchIndirect(indirect_args_addr, offset, size); });
+                if (BbEngine::GxDispatchTokens::Comparing()) [[unlikely]] {
+                    BbEngine::GxDispatchTokens::AtDispatch(reinterpret_cast<const u32*>(&cs_program),
+                                                           indirect_args_addr + offset,
+                                                           rasterizer->DispatchReads());
+                }
+                if (BbEngine::GxCopyTokens::Comparing()) [[unlikely]] {
+                    auto partner = rasterizer->CopyPartner();
+                    partner.ran = true;
+                    BbEngine::GxCopyTokens::AtDispatch(partner);
+                }
                 break;
             }
             case PM4ItOpcode::NumInstances:
@@ -2154,6 +2224,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 UNREACHABLE_MSG("Unknown PM4 type 3 opcode {:#x} with count {}",
                                 static_cast<u32>(opcode), count);
             }
+            if (timed_packet) split.handler = BbNativeCalls::Ticks();
             if (owed_check) BbEngine::GxWhole::OwedCheck::Note(static_cast<u32>(opcode), reinterpret_cast<const u32*>(header), native_draw, native_draw && native_record.kind != BbNativeCalls::DrawAuto, owed_check_record, regs.reg_array, guest_address(header));
             if (native_report) {
                 // bbport BB_FRAME_STATS: this thread's time per packet (nested IBs count their
@@ -2164,7 +2235,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         timed_packet ? (BbNativeCalls::Ticks() - packet_start) * BbNativeCalls::PacketSampling
                                      : 0,
                         is_draw);
-                    BbEngine::GxWholeCensus::OnPacketTicks(timed_packet ? (BbNativeCalls::Ticks() - packet_start) * BbNativeCalls::PacketSampling : 0, is_draw);
+                    if (native_census) BbEngine::GxWholeCensus::OnPacketTicks(timed_packet ? (BbNativeCalls::Ticks() - packet_start) * BbNativeCalls::PacketSampling : 0, is_draw);
+                    BbEngine::StageASplit::Count(BbEngine::StageASplit::g_tally, is_draw);
+                    if (timed_packet) {
+                        split.end = BbNativeCalls::Ticks();
+                        BbEngine::StageASplit::Add(BbEngine::StageASplit::g_tally, split, is_draw);
+                    }
                 }
                 if (is_draw) {
                     BbNativeCalls::MaybeReport();
@@ -2183,7 +2259,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         ce_task.handle.destroy();
     }
 
-    if (native_timing && dcb_depth == 0) BbEngine::GxWholeCensus::OnSubmissionEnd();
+    if (native_census && dcb_depth == 0) BbEngine::GxWholeCensus::OnSubmissionEnd();
+    if (gx_skip && dcb_depth == 0) BbEngine::GxSkip::StageAEnd();
     if (rasterizer && seq != NoSeq) {
         rasterizer->RetireSubmission(); // prepared draws live until the recording thread is past
     }

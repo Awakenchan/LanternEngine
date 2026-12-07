@@ -858,6 +858,7 @@ static unsigned __stdcall loader_thread(void *unused) {
     return (unsigned)loader_main(main_argc, main_argv);
 }
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "--crash-summary")) return bbgpu_crash_summary(argc, argv);
     timeBeginPeriod(1);
     PROCESS_POWER_THROTTLING_STATE throttling = {PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                                                  PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0};
@@ -886,6 +887,7 @@ int main(int argc, char **argv) {
     mallopt(M_MMAP_THRESHOLD,32*1024*1024);
 #endif
     if (argc == 2 && !strcmp(argv[1], "--vulkan-only")) return vulkan_smoke();
+    if (argc >= 2 && !strcmp(argv[1], "--crash-summary")) return bbgpu_crash_summary(argc, argv);
     check_cpu();
     int cpu_only = 0, strict_imports = 0;
     unsigned timeout_seconds = 10;

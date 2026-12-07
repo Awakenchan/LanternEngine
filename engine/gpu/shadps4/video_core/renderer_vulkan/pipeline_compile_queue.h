@@ -104,6 +104,10 @@ struct PipelineCompileStats {
     std::atomic<std::uint64_t> waits{0};             ///< threads that waited for a compile
     std::atomic<std::uint64_t> wait_ns{0};
     std::atomic<std::uint64_t> longest_wait_ns{0};
+    std::atomic<std::uint64_t> draws_ready{0};
+    std::atomic<std::uint64_t> draws_missed{0};
+    std::atomic<std::uint64_t> new_pipeline_stages{0};
+    std::atomic<std::uint64_t> stages_translated{0};
 
     void NoteWait(std::uint64_t ns) noexcept {
         waits.fetch_add(1, std::memory_order_relaxed);
@@ -116,5 +120,6 @@ struct PipelineCompileStats {
 };
 
 inline PipelineCompileStats pipeline_compile_stats;
+inline bool pipeline_ready_counts = false;
 
 } // namespace Vulkan

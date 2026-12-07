@@ -791,6 +791,7 @@ Loading: begins
           <summary>In-game menu (Insert or L3 + R3)</summary>
           <div class="answer">
             <p>Press <b>Insert</b> on the keyboard, or <b>L3 + R3</b> on a controller, to change graphics settings while you play: upscaler, sharpening, the FPS counter and more. Most changes apply at once.</p>
+            <p><span class="bt">Beta</span> From 0.9.44 beta 1 you can pick another key: <span class="k">Interface › Menu key</span> in the menu, or <span class="k">Controls › In-game menu key</span> in the launcher. If the key is taken or can't be used, Insert keeps working.</p>
           </div>
         </details>
       </div>
@@ -967,7 +968,7 @@ Loading: begins
               <li><b>Guest:</b> start a summon, ask the host to bring you, or return to your own world. The host sees "asks to come to you" and accepts with <b>Bring</b>.</li>
               <li>The list shows each hunter's ping and connection: <b>reconnecting</b> means their connection dropped for a moment.</li>
               <li><b>Voice chat:</b> turn it on or off, mute yourself or one hunter, pick push to talk (<b>V</b> by default, or any key or mouse button) or open mic, and set the volume up to 500%. It is encrypted like the rest and only sent while you speak.</li>
-              <li>The <b>Co-op</b> tab of the in-game menu (<b>Insert</b>) can hide connection status, join and leave lines, ping on the party HUD, and requests.</li>
+              <li>The <b>Co-op</b> tab of the in-game menu (<b>Insert</b> by default) can hide connection status, join and leave lines, ping on the party HUD, and requests.</li>
             </ul>
           </div>
         </details>
@@ -1111,6 +1112,12 @@ Loading: begins
           </div>
         </details>
         <details>
+          <summary>Black screen after Rom, the Vacuous Spider</summary>
+          <div class="answer">
+            <p>This happens when the game files come from a modded 1.09 update, such as a 60 FPS 1.09 patch, instead of the plain one. Lantern Engine sets the frame rate itself and needs the plain 1.09 files. Put the plain 1.09 update back (dump it again, or copy its files over the game folder), and choose the frame rate in <span class="k">Display › Frame rate</span>. The same files also turn Lamp2Lamp and the Dream mirror off; the log then says <code>is not the 1.09 file</code>.</p>
+          </div>
+        </details>
+        <details>
           <summary>Flickering, stretched or missing textures</summary>
           <div class="answer">
             <ul>
@@ -1164,6 +1171,26 @@ Loading: begins
       <p class="lead rv" style="--d:80ms">Recent questions and reports from the Discord, with the answer.</p>
     </div>
     <div class="bands">
+      <div class="band rv" data-find>
+        <div class="q"><q>Parts of the screen turn pink or magenta</q></div>
+        <div class="answer"><p>When the game made a picture again at the same place but smaller, the engine kept handing out the old, bigger one. It now serves the right part. <code>LANTERN_TEXTURE_REGIONS=0</code> in <span class="k">Settings › Extra variables</span> turns the fix off.</p></div>
+        <span class="st tip">Try 0.9.44 beta 1</span>
+      </div>
+      <div class="band rv" data-find>
+        <div class="q"><q>Buttons stay stuck after I close the in-game menu</q></div>
+        <div class="answer"><p>After the menu closes, only buttons held at that moment wait, for at most half a second until you let go. A toggled sprint no longer blocks every button.</p></div>
+        <span class="st tip">Try 0.9.44 beta 1</span>
+      </div>
+      <div class="band rv" data-find>
+        <div class="q"><q>Can I open the in-game menu with another key?</q></div>
+        <div class="answer"><p>Yes, from 0.9.44 beta 1: <span class="k">Interface › Menu key</span> in the menu, or <span class="k">Controls › In-game menu key</span> in the launcher. Insert always keeps working.</p></div>
+        <span class="st tip">Try 0.9.44 beta 1</span>
+      </div>
+      <div class="band rv" data-find>
+        <div class="q"><q>The game crashes at start in a folder with accented or Asian characters</q></div>
+        <div class="answer"><p>Fixed: the engine now reads its folders as wide text.</p></div>
+        <span class="st tip">Try 0.9.44 beta 1</span>
+      </div>
       <div class="band rv" data-find>
         <div class="q"><q>Characters and objects jitter when they move</q></div>
         <div class="answer"><p>When the game ran short of motion data, it picked different objects every frame. It now picks the same ones, characters first.</p></div>
@@ -1448,16 +1475,17 @@ Loading: begins
           <div data-ui class="upd" id="upd-ui">
             <p class="upd-label">Updates</p>
             <div class="upd-card">
-              <div class="upd-row"><div>Launcher updates<small>You have v0.9.43, the latest (v0.9.43)</small></div>
+              <div class="upd-row"><div>Launcher updates<small>You have v0.9.43. v0.9.44 beta 1 is available</small></div>
                 <span class="upd-ctl"><span class="ui-btn"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1M13.5 2.5v3h-3"/></svg>Check now</span></span></div>
               <div class="upd-row col"><div>Update channel</div>
                 <div class="upd-seg" data-on="beta" role="group" aria-label="Update channel"><button type="button" data-ch="stable" aria-pressed="false">Stable</button><button type="button" data-ch="beta" aria-pressed="true">Beta</button></div></div>
               <div class="upd-row"><div>Check for updates at start</div><button type="button" class="ui-tog" aria-pressed="true" aria-label="Check for updates at start"></button></div>
-              <div class="upd-row"><div>Version<small id="upd-say">You have v0.9.43. 100 versions to choose from</small></div>
+              <div class="upd-row"><div>Version<small id="upd-say">You have v0.9.43. 101 versions to choose from</small></div>
                 <span class="upd-ctl">
                   <button type="button" class="ui-btn upd-select" id="upd-pick" aria-haspopup="listbox" aria-expanded="false"><span id="upd-val">v0.9.43 (installed)</span><span aria-hidden="true">⌄</span></button>
                   <button type="button" class="ui-btn" id="upd-install" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M8 2v9M4.5 7.5 8 11l3.5-3.5M3 14h10"/></svg>Install</button>
                   <div class="upd-list" id="upd-list" role="listbox" aria-label="Version">
+                    <button type="button" role="option" aria-selected="false" data-v="v0.9.44 beta 1">v0.9.44 beta 1</button>
                     <button type="button" role="option" aria-selected="true" data-v="v0.9.43 (installed)">v0.9.43 (installed)</button>
                     <button type="button" role="option" aria-selected="false" data-v="v0.9.42 · stable">v0.9.42 · stable</button>
                     <button type="button" role="option" aria-selected="false" data-v="v0.9.41 · stable">v0.9.41 · stable</button>
@@ -1528,7 +1556,7 @@ Loading: begins
   </section>
 
   <section id="beta-current">
-    <div class="sec-head"><h2>Current beta: none newer than 0.9.43</h2><p class="lead">What 0.9.43 changes since 0.9.42 (<a href="https://github.com/Awakenchan/LanternEngine/releases/tag/v0.9.43">release notes</a>).</p></div>
+    <div class="sec-head"><h2>Current beta: 0.9.44 beta 1</h2><p class="lead">What 0.9.44 beta 1 changes since 0.9.43 (<a href="https://github.com/Awakenchan/LanternEngine/releases/tag/v0.9.44-beta.1">release notes</a>).</p></div>
     <div class="qa" id="beta-qa" hidden>
       <div class="qa-list" id="beta-notes"></div>
       <div class="pane" aria-live="polite"></div>

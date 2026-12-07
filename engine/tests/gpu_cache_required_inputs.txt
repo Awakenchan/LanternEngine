@@ -38,5 +38,16 @@ drop GxWhole::Owed
 drop owed_check
 drop on_mark
 drop GxWholeKey
+drop GxShaderStore::
+drop engine/gx_shader_store
+drop pipeline_ready_counts
+drop pipeline_compile_queue\.h
+drop PipelineManifest::
+drop pipeline_manifest\.h
+drop PipelineLibrary::
+drop pipeline_library\.h
+drop warmup->owners
 drop Lantern::Switches::(Get|Load)\(\)\.frame_stats
 drop "lantern_switches\.h"
+drop SavedMetaMemo::
+drop saved_meta_memo\.h

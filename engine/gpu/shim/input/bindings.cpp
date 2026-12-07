@@ -297,6 +297,17 @@ const BindingInfo& host_binding_info(int action) { return kActions[Valid(action)
 
 std::uint64_t host_bindings_serial() { return g_serial.load(std::memory_order_relaxed); }
 
+bool host_bindings_use_key(int scancode) {
+    if (scancode <= 0) return false;
+    std::scoped_lock lock(g_lock);
+    for (int a = 0; a < kBindDebugMenu; ++a) {
+        for (const Input& in : g_bindings[a].slot) {
+            if (!in.mouse && in.code == scancode) return true;
+        }
+    }
+    return false;
+}
+
 void host_bindings_load_defaults() {
     {
         std::scoped_lock lock(g_lock);

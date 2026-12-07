@@ -456,14 +456,31 @@ namespace BloodborneLauncher.Views
             }
             var slot = _session!.Slot;
             Group(L.T("Lamps"), _section);
+            var all = SmallButton(L.T("Light all"), SymbolRegular.Lightbulb24, (_, _) => { Edit(s => SaveWorld.LightAll(s, Shows(false), Shows(true))); Draw(); });
+            Add(Card(SymbolRegular.Lightbulb24, L.T("Every lamp shown here"), L.T("Lamps that appear after a boss stay unlit until that boss is defeated."), all, out _), _section);
             foreach (var lamp in _catalog.Lamps.Where(l => Shows(l.Dlc)))
             {
-                var which = lamp;
-                var toggle = new ToggleSwitch { IsChecked = slot.Flag(lamp.Flag) };
-                toggle.Click += (_, _) => Edit(s => s.SetFlag(which.Flag, toggle.IsChecked == true));
-                Add(Card(SymbolRegular.Lightbulb24, lamp.Name, Tagged(lamp.Area, lamp.Dlc), toggle, out _), _section);
+                var which = lamp.Lamp;
+                var lit = SaveWorld.IsLit(slot, which);
+                var toggle = new ToggleSwitch { IsChecked = lit, IsEnabled = lit || SaveWorld.CanLight(slot, which) };
+                toggle.Click += (_, _) => { Edit(s => { if (toggle.IsChecked == true) SaveWorld.Light(s, which); else SaveWorld.PutOut(s, which); }); Draw(); };
+                var hint = toggle.IsEnabled ? lamp.Area : LampWaits(which);
+                Add(Card(SymbolRegular.Lightbulb24, lamp.Name, Tagged(hint, lamp.Dlc), toggle, out _), _section);
             }
-            _section.Children.Add(Text(L.T("A lit lamp lets you travel to it from the Hunter's Dream. Chalice Dungeon lamps are not offered."), "Faint"));
+            _section.Children.Add(Text(L.T("A lit lamp is listed on its headstone in the Hunter's Dream, so you can travel to it. Chalice Dungeon lamps are not offered."), "Faint"));
+        }
+
+        private string LampWaits(SaveLamp lamp)
+        {
+            switch (SaveWorld.Waits(lamp))
+            {
+                case LampWait.BloodMoon: return L.T("Appears after the blood moon event (after Rom)");
+                case LampWait.FirstDream: return L.T("Appears after your first visit to the Hunter's Dream");
+                case LampWait.FirstLoad: return L.T("Appears once this hunter has been loaded in the game");
+            }
+            var boss = SaveWorld.RequiredBoss(lamp)!;
+            var name = _catalog?.NpcName(boss.NameId, boss.Name) ?? boss.Name;
+            return L.F($"Appears after {name} is defeated");
         }
 
         private void DrawRevert()

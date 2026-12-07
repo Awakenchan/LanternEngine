@@ -98,6 +98,8 @@ struct Carried {
     u64 objects_epoch;
     u32 ps_bound;
     u32 cb_shader_mask;
+    u32 body_skipped;
+    u32 pad;
 };
 static_assert(std::is_trivially_copyable_v<Carried>);
 static_assert(sizeof(Carried) % alignof(u64) == 0);
@@ -118,6 +120,7 @@ inline Carried Carry(const Gx::State& state) {
     carried.objects_epoch = state.objects_epoch;
     carried.ps_bound = state.whole.ps_bound;
     carried.cb_shader_mask = state.whole.ps_registers[11];
+    carried.body_skipped = state.body_skipped;
 #ifdef LANTERN_GX_STAGEB_MUTANTS
     if (Mutated(Mutant::CarryDropsShaderMask)) carried.ps_bound = 0;
 #endif

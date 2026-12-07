@@ -71,7 +71,7 @@ std::string Refusal(std::string_view name, std::string_view value, std::string_v
     }
     const Row* row = Find(name);
     if (!LANTERN_MUTANT(3) && !row) return "not a switch this build reads";
-    if (!LANTERN_MUTANT(2) && (Lantern::Shown::SecretName(name) || (row && (row->flags & LANTERN_SW_SECRET)))) {
+    if (!LANTERN_MUTANT(2) && ((Lantern::Shown::SecretName(name) && (!row || row->text)) || (row && (row->flags & LANTERN_SW_SECRET)))) {
         return "secret-like, set it in the launcher";
     }
     if (!LANTERN_MUTANT(4) && OnlineName(name)) return "online, room or server switch, set it in the launcher";

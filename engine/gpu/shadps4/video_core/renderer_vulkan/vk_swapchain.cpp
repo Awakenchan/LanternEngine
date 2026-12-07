@@ -19,6 +19,7 @@
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#include "video_core/renderer_vulkan/vk_vram_owners.h"
 
 namespace Vulkan {
 
@@ -115,7 +116,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
     // bbport: HDR output while the display still offers the HDR format chosen at start
     // (switching Windows HDR off removes it; the swapchain is SDR until it is back).
     hdr_output = false;
-    if (!needs_hdr && hdr_format.format != vk::Format::eUndefined) {
+    if (!needs_hdr && hdr_wanted && hdr_format.format != vk::Format::eUndefined) {
         const auto formats = QuerySurfaceFormats();
         hdr_output = std::ranges::find(formats, hdr_format) != formats.end();
         if (!hdr_output && !hdr_unavailable_logged) {
@@ -316,7 +317,17 @@ PresentPolicy::SurfaceResult Swapchain::AcquireImage(u64 timeout_ns, u32& index)
 }
 
 bool Swapchain::HdrFormatWatched() const {
-    return !needs_hdr && hdr_format.format != vk::Format::eUndefined;
+    return !needs_hdr && hdr_wanted && hdr_format.format != vk::Format::eUndefined;
+}
+
+bool Swapchain::HdrChoiceChanged() const {
+    return BbSettings::Get().hdr.load(std::memory_order_relaxed) != hdr_wanted;
+}
+
+void Swapchain::FollowHdrChoice() {
+    hdr_wanted = BbSettings::Get().hdr.load(std::memory_order_relaxed);
+    hdr_unavailable_logged = false;
+    std::printf("HDR output: turned %s in the menu; the swapchain is made again\n", hdr_wanted ? "on" : "off");
 }
 
 PresentPolicy::SurfaceState Swapchain::BuiltSurface() const {
@@ -467,9 +478,7 @@ void Swapchain::FindPresentFormat() {
 
     // bbport: HDR output (hdr in lantern.ini, BB_HDR), chosen once.
     const auto& settings = BbSettings::Get();
-    if (!settings.startup_hdr) {
-        return;
-    }
+    hdr_wanted = settings.startup_hdr;
     for (const vk::SurfaceFormatKHR& candidate : HDR_OUTPUT_FORMATS) {
         if (std::ranges::find(formats, candidate) != formats.end()) {
             hdr_format = candidate;
@@ -477,7 +486,9 @@ void Swapchain::FindPresentFormat() {
         }
     }
     if (hdr_format.format == vk::Format::eUndefined) {
-        std::printf("HDR output: the display offers no HDR format (is Windows HDR on?)\n");
+        if (hdr_wanted) {
+            std::printf("HDR output: the display offers no HDR format (is Windows HDR on?)\n");
+        }
         return;
     }
     // The presenter letterboxes the frame into an SDR image of the swapchain's size, draws the
@@ -494,6 +505,9 @@ void Swapchain::FindPresentFormat() {
         hdr_format = {};
         return;
     }
+    if (!hdr_wanted) {
+        return;
+    }
     const float display_peak = settings.hdr_display_peak.load();
     std::printf("HDR output: %s, paper white %.0f nits, peak %.0f nits (%s), highlight boost %.2f\n",
                 hdr_format == SURFACE_FORMAT_HDR ? "HDR10 PQ (BT.2020)" : "scRGB (FP16, linear BT.709)",
@@ -504,8 +518,18 @@ void Swapchain::FindPresentFormat() {
                 settings.hdr_boost.load());
 }
 
+bool Swapchain::PresentChoiceChanged() const {
+    return BbSettings::Get().present_mode.load(std::memory_order_relaxed) != present_choice;
+}
+
+void Swapchain::FollowPresentChoice() {
+    FindPresentMode();
+}
+
 void Swapchain::FindPresentMode() {
-    const std::string requested_mode = EmulatorSettings.GetPresentMode();
+    present_choice = BbSettings::Get().present_mode.load(std::memory_order_relaxed);
+    const std::string launcher_mode = EmulatorSettings.GetPresentMode();
+    const std::string requested_mode = BbSettings::PresentModeName(present_choice, launcher_mode.c_str());
     const PresentPolicy::PresentMode requested_by_name =
         PresentPolicy::PresentModeFromName(requested_mode);
     const auto [modes_result, modes] = GetSurfacePresentModes(
@@ -531,8 +555,7 @@ void Swapchain::FindPresentMode() {
     } else if (requested_mode == "Immediate") {
         requested = vk::PresentModeKHR::eImmediate;
     } else {
-        LOG_ERROR(Render_Vulkan, "Unknown present mode {}, defaulting to Mailbox.",
-                  EmulatorSettings.GetPresentMode());
+        LOG_ERROR(Render_Vulkan, "Unknown present mode {}, defaulting to Mailbox.", requested_mode);
     }
 
     std::vector<PresentPolicy::PresentMode> supported;
@@ -727,6 +750,10 @@ void Swapchain::SetupImages() {
                vk::to_string(images_result));
     images = std::move(imgs);
     image_count = static_cast<u32>(images.size());
+    VramOwners::swapchain_bytes.store(BbEngine::VramOwners::SwapchainBytes(
+                                          extent.width, extent.height,
+                                          view_format == vk::Format::eR16G16B16A16Sfloat ? 8 : 4, image_count),
+                                      std::memory_order_relaxed);
     images_view.resize(image_count);
     for (u32 i = 0; i < image_count; ++i) {
         if (images_view[i]) {

@@ -17,11 +17,13 @@
 #include "bbport_toggles.h"
 #include "engine/engine_hooks.h"
 #include "engine/batch.h"
+#include "engine/ingame_jobs.h"
 #include "lantern_frame_report.h"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <fstream>
+#include <filesystem>
 #include <iterator>
 #include "common/polyfill_thread.h"
 #include "video_core/renderdoc.h"
@@ -339,6 +341,7 @@ static void StartProfileWriter() {
 
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
     BbSettings::Load();
+    BbEngine::InGameJobs::Start(config->user_dir);
     Shader::RegisterSrtFaultHandler();
 #ifdef BB_PGO_GENERATE
     StartProfileWriter();
@@ -351,7 +354,8 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     });
     g_sdk_version = config->sdk_version;
 #ifdef _WIN32
-    if (config->user_dir && !std::getenv("BB_GPU_USER_DIR")) _putenv_s("BB_GPU_USER_DIR", config->user_dir);
+    if (config->user_dir && !_wgetenv(L"BB_GPU_USER_DIR"))
+        _wputenv_s(L"BB_GPU_USER_DIR", std::filesystem::path(config->user_dir).c_str());
 #else
     if (config->user_dir) setenv("BB_GPU_USER_DIR", config->user_dir, 0);
 #endif

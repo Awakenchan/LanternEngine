@@ -22,6 +22,10 @@
 #include "core/emulator_settings.h"
 #include "core/libraries/videoout/driver.h"
 #include "core/platform.h"
+#include "engine/loading.h"
+#include "engine/loading_rules.h"
+#include "engine/frame_rate_rules.h"
+#include "engine/low_latency.h"
 #include "imgui/renderer/imgui_core.h"
 #include "lantern_frame_clock.h"
 #include "lantern_frame_gen_cap.h"
@@ -30,6 +34,7 @@
 #include "lantern_meter.h"
 #include "lantern_pacing_stats.h"
 #include "lantern_pacing.h"
+#include "lantern_switches.h"
 #include "lantern_vblank_watch.h"
 #include "sdl_window.h"
 #include "video_core/amdgpu/liverpool.h"
@@ -55,9 +60,10 @@ struct FlipRequest {
     s32 index = -1;
     bool from_gpu = false;
     std::size_t queued = 0;
+    bool unshown = false;
 
     explicit operator bool() const noexcept {
-        return frame != nullptr;
+        return frame != nullptr || unshown;
     }
 };
 
@@ -66,6 +72,12 @@ public:
     Presentation() {
         const char* separate = std::getenv("BB_PRESENT_THREAD");
         separate_swap = !(separate && separate[0] == '0');
+        loading_limit = Lantern::Switches::Get().loading_present_limit;
+        if (loading_limit) {
+            std::printf("VideoOut: loading screens present at most once a frame period while low latency is off; "
+                        "their other flips complete unshown (LANTERN_LOADING_PRESENT_LIMIT, on by default, =0 presents every one)\n");
+        }
+        requests.SetCounting(loading_limit);
         if (separate_swap) {
             swap_thread = std::jthread([this](std::stop_token token) { SwapLoop(token); });
         }
@@ -75,10 +87,20 @@ public:
     VideoOutPort port;
 
     void Prepare(s32 index, s64 argument, bool from_gpu) {
-        Vulkan::Frame* frame;
-        if (index == -1) {
+        bool unshown = false;
+        if (BbEngine::LowLatency::LoadingLimitNow(loading_limit, BbSettings::LowLatency(), done_order.Pending())) {
+            const auto now = std::chrono::steady_clock::now().time_since_epoch();
+            const u32 hz = BbEngine::LoadingRules::ShowHz(flip_cap.load(std::memory_order_relaxed),
+                                                          Frontend::DisplayRefreshHz());
+            std::scoped_lock lock{request_mutex};
+            unshown = BbEngine::LoadingRules::Unshown(
+                true, BbEngine::Loading::FastNow(), index == -1, show_gate,
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now).count(), hz);
+        }
+        Vulkan::Frame* frame = nullptr;
+        if (!unshown && index == -1) {
             frame = presenter->PrepareBlankFrame(false);
-        } else {
+        } else if (!unshown) {
             const SysVideoOutGroup* group = nullptr;
             u64 address = 0;
             ASSERT_MSG(sys_video_out_buffer(index, &group, &address), "Flip of an unregistered buffer");
@@ -87,27 +109,88 @@ public:
         {
             std::unique_lock lock{request_mutex};
             if (BbSettings::LowLatency()) {
+                const auto start = std::chrono::steady_clock::now();
                 request_taken.wait_for(lock, kLowLatencyQueueWait, [this] { return requests.empty(); });
+                BbEngine::LowLatency::g_cost.NoteQueueWait(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                                   std::chrono::steady_clock::now() - start)
+                                                                   .count()));
             }
-            requests.push({frame, argument, index, from_gpu});
+            FlipRequest request{frame, argument, index, from_gpu};
+            request.unshown = unshown;
+            if (!requests.Arrive(request)) {
+                CompleteUnshown(request);
+                return;
+            }
         }
         request_ready.notify_one();
     }
 
 private:
-    FlipRequest TakeRequest() {
+    static std::int64_t NowNs() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    std::int64_t LoadingPeriodNs() const {
+        if (!BbEngine::LowLatency::LoadingLimitNow(loading_limit, BbSettings::LowLatency(), done_order.Pending()) ||
+            !BbEngine::Loading::FastNow()) {
+            return 0;
+        }
+        return BbEngine::LoadingRules::PeriodNs(BbEngine::LoadingRules::ShowHz(
+            flip_cap.load(std::memory_order_relaxed), Frontend::DisplayRefreshHz()));
+    }
+
+    bool Takeable() const {
+        return requests.Takeable(NowNs(), LoadingPeriodNs());
+    }
+
+    static void CompleteMerged(const FlipRequest& request) {
+        if (request.frame) {
+            presenter->ReleaseFrame(request.frame);
+        }
+        CompleteUnshown(request);
+    }
+
+    FlipRequest TakeRequest(bool* held = nullptr) {
         FlipRequest request;
         {
             std::scoped_lock lock{request_mutex};
-            if (requests.empty()) {
+            const std::size_t queued = requests.size();
+            if (!requests.Take(request, NowNs(), LoadingPeriodNs(), CompleteMerged)) {
+                if (held) {
+                    *held = !requests.empty();
+                }
                 return {};
             }
-            request = requests.front();
-            request.queued = requests.size();
-            requests.pop();
+            request.queued = queued;
         }
         request_taken.notify_all();
         return request;
+    }
+
+    static void CompleteUnshown(const FlipRequest& request) {
+        BbFreeze::NoteFlip();
+        BbEngine::Loading::NoteUnshown();
+        sys_video_out_flip_done(request.index, request.argument, request.from_gpu);
+    }
+
+    void FlipDone(const FlipRequest& request) {
+        if (!loading_limit) {
+            sys_video_out_flip_done(request.index, request.argument, request.from_gpu);
+            return;
+        }
+        {
+            std::scoped_lock lock{request_mutex};
+            sys_video_out_flip_done(request.index, request.argument, request.from_gpu);
+            requests.Done(CompleteUnshown);
+        }
+        request_taken.notify_all();
+    }
+
+    void SetCap(u32 limit) {
+        flip_cap.store(limit, std::memory_order_relaxed);
+        Lantern::Meter::SetFlipCap(limit);
     }
 
     void RunOnSwapThread(std::function<void()> work, bool only_when_idle = false) {
@@ -144,18 +227,32 @@ private:
     }
 
     void Flip(const FlipRequest& request) {
+        if (request.unshown) {
+            BbFreeze::NoteFlip();
+            BbEngine::Loading::NoteUnshown();
+            done_order.Add(request, false, done_now);
+            return;
+        }
         LanternPacingStats::PresentTaken(request.queued);
         BbFreeze::NoteFlip();
         presenter->NoteFlipQueued(1);
-        const bool done_after_present = BbSettings::LowLatency();
-        RunOnSwapThread([frame = request.frame, done_after_present, index = request.index, argument = request.argument,
-                         from_gpu = request.from_gpu] {
+        const bool low_latency = BbSettings::LowLatency();
+        if (low_latency_watch.Changed(low_latency)) {
+            LogLowLatency(low_latency, false);
+        }
+        const bool done_after_present = low_latency;
+        const u64 order_id = done_after_present ? done_order.Add(request, true, done_now) : 0;
+        const auto queued_at = std::chrono::steady_clock::now();
+        RunOnSwapThread([this, request, done_after_present, order_id, queued_at] {
             presenter->NoteFlipQueued(-1);
             presenter->SetHDR(false);
-            presenter->Present(frame);
+            presenter->Present(request.frame);
             LanternPacingStats::Presented();
             if (done_after_present) {
-                sys_video_out_flip_done(index, argument, from_gpu);
+                done_order.Presented(order_id, done_now);
+                BbEngine::LowLatency::g_cost.NoteDoneDelay(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                                   std::chrono::steady_clock::now() - queued_at)
+                                                                   .count()));
             }
         });
         const SysVideoOutGroup* group = nullptr;
@@ -169,9 +266,10 @@ private:
             }
         }
         last_flip = std::chrono::steady_clock::now();
+        BbEngine::LowLatency::g_cost.EndFrame(low_latency);
         LanternFrameReport::OnFlip();
         if (!done_after_present) {
-            sys_video_out_flip_done(request.index, request.argument, request.from_gpu);
+            done_order.Add(request, false, done_now);
         }
     }
 
@@ -208,9 +306,10 @@ private:
         u32 limit = EmulatorSettings.GetFrameLimit();
         const PresentMode mode = PacingPresentMode();
         const u32 refresh = Frontend::DisplayRefreshHz();
-        if (EmulatorSettings.IsUncappedVblank() && mode != PresentMode::Immediate) {
+        if (EmulatorSettings.IsUncappedVblank()) {
             const char* keep = std::getenv("BB_CAP_TO_REFRESH");
-            if (!(keep && keep[0] == '0') && refresh >= 30 && (limit == 0 || limit > refresh)) {
+            if (BbEngine::FrameRateRules::CapsToRefresh(true, mode == PresentMode::Immediate, keep && keep[0] == '0',
+                                                        limit, refresh)) {
                 std::printf("VideoOut: frame limit %u FPS lowered to the display's %u Hz "
                             "(BB_CAP_TO_REFRESH=0 keeps it)\n",
                             limit, refresh);
@@ -378,7 +477,7 @@ private:
                                                    "rate or of the display's refresh)"
                                                  : "");
                 limit = wanted;
-                Lantern::Meter::SetFlipCap(limit);
+                SetCap(limit);
                 flips.SetPeriod(pace());
                 lock_outcome_owed = lock_allowed && limit != 0;
                 publish();
@@ -386,9 +485,10 @@ private:
             const Clock::time_point next_tick = ticks.Slot();
             const auto now = Clock::now();
             if (flips.Ready(now) && FlipSlotOpen()) {
-                if (const FlipRequest request = TakeRequest()) {
+                bool held = false;
+                if (const FlipRequest request = TakeRequest(&held)) {
                     take(request, now);
-                } else {
+                } else if (!held) {
                     DrawIdleFrame();
                 }
             }
@@ -396,7 +496,7 @@ private:
             while (sys_video_out_flip_rate() == 0 && !token.stop_requested()) {
                 {
                     std::unique_lock lock{request_mutex};
-                    if (!request_ready.wait_until(lock, next_tick - max_spin, [this] { return !requests.empty(); })) {
+                    if (!request_ready.wait_until(lock, next_tick - max_spin, [this] { return Takeable(); })) {
                         break;
                     }
                 }
@@ -424,18 +524,19 @@ private:
             const auto next_tick = std::chrono::steady_clock::now() + vblank_period;
             if (immediate) {
                 limit = LimitWithFrameGeneration(base_limit);
-                Lantern::Meter::SetFlipCap(limit);
+                SetCap(limit);
             }
             const auto period = PeriodOf(limit);
             const auto now = std::chrono::steady_clock::now();
             if ((!limit || now >= next_flip) && FlipSlotOpen()) {
-                const FlipRequest request = TakeRequest();
+                bool held = false;
+                const FlipRequest request = TakeRequest(&held);
                 if (request) {
                     if (limit) {
                         next_flip = std::max(next_flip + period, now - period);
                     }
                     Flip(request);
-                } else if (timer.GetTotalWait().count() < 0) {
+                } else if (!held && timer.GetTotalWait().count() < 0) {
                     DrawIdleFrame();
                 }
             }
@@ -448,7 +549,7 @@ private:
             while (!token.stop_requested()) {
                 {
                     std::unique_lock lock{request_mutex};
-                    if (!request_ready.wait_until(lock, next_tick, [this] { return !requests.empty(); })) {
+                    if (!request_ready.wait_until(lock, next_tick, [this] { return Takeable(); })) {
                         break;
                     }
                 }
@@ -473,6 +574,13 @@ private:
         }
     }
 
+    static void LogLowLatency(bool on, bool at_start) {
+        char line[512];
+        BbEngine::LowLatency::Describe(line, sizeof line, on, at_start);
+        std::printf("%s\n", line);
+        std::fflush(stdout);
+    }
+
     template <typename TimePoint> static void NoteHold(TimePoint until) {
         const auto now = std::chrono::steady_clock::now();
         if (until > now) {
@@ -486,13 +594,12 @@ private:
         Common::SetCurrentThreadName("bb:VideoOut");
         Common::SetCurrentThreadRealtime(vblank_period);
         const u32 limit = LimitFromSettings();
-        Lantern::Meter::SetFlipCap(limit);
+        SetCap(limit);
         std::printf("VideoOut: game vblank %u Hz, frame limit %u FPS, precise pacing %s\n", EmulatorSettings.GetVblankFrequency(),
                     limit, LanternPacing::Enabled() ? "on" : "off");
-        if (BbSettings::LowLatency()) {
-            std::printf("VideoOut: low latency on (BB_LOW_LATENCY): one flip queued at most, the flip is reported done "
-                        "after its present, no submissions ahead of the previous frame\n");
-        }
+        const bool low_latency = BbSettings::LowLatency();
+        low_latency_watch.Changed(low_latency);
+        LogLowLatency(low_latency, true);
         const bool immediate = limit != 0 || EmulatorSettings.IsUncappedVblank();
         if (immediate && LanternPacing::Enabled()) {
             PreciseLoop(token, limit, vblank_period);
@@ -510,7 +617,13 @@ private:
     std::mutex request_mutex;
     std::condition_variable request_ready;
     std::condition_variable request_taken;
-    std::queue<FlipRequest> requests;
+    BbEngine::LoadingRules::FlipQueue<FlipRequest> requests;
+    BbEngine::LoadingRules::ShowGate show_gate;
+    std::atomic<u32> flip_cap{0};
+    bool loading_limit = false;
+    BbEngine::LowLatency::Watch low_latency_watch;
+    BbEngine::LowLatency::DoneOrder<FlipRequest> done_order;
+    const std::function<void(const FlipRequest&)> done_now = [this](const FlipRequest& request) { FlipDone(request); };
     std::chrono::steady_clock::time_point last_flip = std::chrono::steady_clock::now();
     u64 vblanks = 0;
     std::jthread flip_thread;

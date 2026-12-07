@@ -10,6 +10,8 @@
 #include "engine/gx_trace.h"
 #include "engine/gx_records.h"
 #include "engine/gx_whole_route.h"
+#include "engine/proof_capture.h"
+#include "engine/proof_digest.h"
 #include "engine/const_census.h"
 #include "engine/ring_constants.h"
 #include "engine/gx_objects.h"
@@ -18,7 +20,12 @@
 #include "engine/vertex_census.h"
 #include "engine/pipe_census.h"
 #include "engine/dynamic_state_skip.h"
+#include "engine/gx_fill_runs.h"
+#include "inactive_switches.h"
+#include "lantern_steps.h"
 #include <bit>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <thread>
 #include <unordered_set>
@@ -35,6 +42,7 @@
 #include "bbport_guest_memory.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/hash.h"
+#include "common/path_util.h"
 #include "common/debug.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
@@ -93,6 +101,20 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     if (ring_constants == BbEngine::RingConstants::Compare) {
         ring_writes = std::make_unique<BbEngine::RingConstants::QueuedWrites<BbEngine::RingConstants::kQueuedWrites>>();
     }
+    const_skip = BbEngine::ConstSkip::Mode(BbEngine::Batch::Switch("LANTERN_CONST_SKIP"));
+    BbEngine::ConstSkip::g_mode = const_skip;
+    if (const_skip != BbEngine::ConstSkip::Off) {
+        const_skip_memos = std::make_unique<std::array<BbEngine::ConstSkip::Memo, BbEngine::ConstSkip::kMemos>>();
+        if (const_skip == BbEngine::ConstSkip::Compare) {
+            const_skip_step = BbEngine::Batch::Register(
+                "constant skip (unchanged GX constants: kept ring slot vs fresh copy)", BbEngine::Batch::Compare);
+            BbEngine::Batch::Box(const_skip_step);
+        }
+        std::printf("Constant skip: LANTERN_CONST_SKIP=%d, %s\n", int(const_skip),
+                    ring_constants == BbEngine::RingConstants::On
+                        ? "constants with a GX version reuse their ring slot while it lives"
+                        : "inactive: it serves the ring constants path, which LANTERN_RING_CONSTANTS=1 turns on");
+    }
     own_buffers_mode = BbEngine::Batch::Switch("LANTERN_GX_OWN_BUFFERS");
     if (own_buffers_mode != BbEngine::Batch::Off) {
         own_buffers_step = BbEngine::Batch::Register("vertex buffers from sealed GX buffers", own_buffers_mode);
@@ -101,10 +123,179 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         own_streams_share = BbEngine::Batch::Register(
             "vertex streams that are sealed GX buffers (differ = not sealed)", own_buffers_mode);
     }
-    stageb_counts = BbStats::enabled;
+    stageb_counts = Lantern::DrawDiag();
+    pipeline_ready_counts = Lantern::Switches::Load().frame_stats;
     readbacks_precise = EmulatorSettings.GetReadbacksMode() == GpuReadbacksMode::Precise;
     if (stageb_counts) {
         const_share_a = std::make_unique<BbEngine::StageBCounts::ShareTable>();
+    }
+    fill_runs_mode = BbEngine::Batch::Switch("LANTERN_GX_FILL_RUNS");
+    if (fill_runs_mode == BbEngine::Batch::Compare) {
+        fill_runs_step = BbEngine::Batch::Register("GX record flat fill as copy runs (gx-fill-runs)", fill_runs_mode);
+    }
+    texset_light = BbEngine::TexsetLight::Mode(BbEngine::Batch::Switch("LANTERN_TEXSET_LIGHT"));
+    if (texset_light == BbEngine::TexsetLight::Compare) {
+        texset_light_step = BbEngine::Batch::Register(
+            "texture-set hits: settled images without Transit (texset-light)", BbEngine::Batch::Compare);
+    }
+    if (texset_light != BbEngine::TexsetLight::Off) {
+        std::printf("Texture-set hits: LANTERN_TEXSET_LIGHT=%d, %s\n", int(texset_light),
+                    texset_light == BbEngine::TexsetLight::On
+                        ? "images already read-only for shaders skip Transit"
+                        : "every image judged settled still goes through Transit and is checked");
+    }
+    target_run = BbEngine::TargetRun::Mode(BbEngine::Batch::Switch("LANTERN_TARGET_RUN"));
+    if (target_run == BbEngine::TargetRun::Compare) {
+        target_run_step = BbEngine::Batch::Register(
+            "render targets shared in a run (target-run: shared answer vs lookup)", BbEngine::Batch::Compare);
+        BbEngine::Batch::Box(target_run_step);
+    }
+    if (target_run != BbEngine::TargetRun::Off) {
+        std::printf("Target runs: LANTERN_TARGET_RUN=%d, %s\n", int(target_run),
+                    target_run == BbEngine::TargetRun::On
+                        ? "a draw whose target inputs and image registry equal the draw before's takes its targets"
+                        : "every draw that would take the draw before's targets looks them up and compares");
+    }
+    const_submit = BbEngine::ConstSubmit::Mode(BbEngine::Batch::Switch("LANTERN_CONST_SUBMIT"));
+    if (const_submit != BbEngine::ConstSubmit::Off) {
+        const_submit_entries =
+            std::make_unique<std::array<BbEngine::ConstSubmit::Entry, BbEngine::ConstSubmit::kSlots>>();
+        if (const_submit == BbEngine::ConstSubmit::Compare) {
+            const_submit_step = BbEngine::Batch::Register(
+                "constants copied once per submission (const-submit: first copy vs copy again)", BbEngine::Batch::Compare);
+            BbEngine::Batch::Box(const_submit_step);
+        }
+        std::printf("Constants per submission: LANTERN_CONST_SUBMIT=%d, %s\n", int(const_submit),
+                    const_submit == BbEngine::ConstSubmit::On
+                        ? "a constant buffer copied for a draw is bound again from that copy for the rest of its submission"
+                        : "every constant buffer bound again in its submission is copied again and compared byte for byte");
+    }
+    if (const auto mode = (Lantern::Steps::StartOnce(), Lantern::Steps::Get(Lantern::StepId::gx_texture_bind));
+        mode != Lantern::Mode::Off) {
+        texture_objects = std::make_unique<TextureObjects>();
+        if (mode == Lantern::Mode::Compare) {
+            texture_bind_step = BbEngine::Batch::Register(
+                "texture binds by GX object (gx-texture-bind: object view vs old path)", BbEngine::Batch::Compare);
+            BbEngine::Batch::Box(texture_bind_step);
+        }
+        std::printf("GX texture binds: LANTERN_GX_TEXTURE_BIND=%d, %s%s\n", int(mode),
+                    mode == Lantern::Mode::On ? "covered stages bind from their GX texture objects"
+                                              : "covered stages are judged from their objects and still bound the old way, every binding compared",
+                    BbEngine::GxObjects::TexturesOwned() ? ""
+                                                         : "; inactive: needs LANTERN_GX_TEXTURES=1, every binding is refused as not held");
+    }
+    texture_views_mode = BbEngine::GxTextureViews::ModeOf(static_cast<int>(Lantern::Switches::Get().gx_texture_views));
+    if (texture_views_mode != BbEngine::GxTextureViews::Off) {
+        if (!texture_objects) {
+            std::printf("Texture view entries: LANTERN_GX_TEXTURE_VIEWS=%d inactive: needs LANTERN_GX_TEXTURE_BIND=1 or 2\n",
+                        int(texture_views_mode));
+            texture_views_mode = BbEngine::GxTextureViews::Off;
+        } else {
+            texture_views = std::make_unique<TextureViews>();
+            if (texture_views_mode == BbEngine::GxTextureViews::Compare) {
+                texture_view_proofs = std::make_unique<TextureViewProofs>();
+            }
+            std::printf("Texture view entries: LANTERN_GX_TEXTURE_VIEWS=%d, %s\n", int(texture_views_mode),
+                        texture_views_mode == BbEngine::GxTextureViews::On
+                            ? "a GX texture whose entry stands (no change moved the epoch, same GC period) binds from its entry "
+                              "without reading its image"
+                            : "every entry that would bind is checked against the object path, and one in 8 against a hash of "
+                              "its guest bytes");
+        }
+    }
+    range_by_object = BbEngine::RangeByObject::Mode(BbEngine::Batch::Switch("LANTERN_RANGE_BY_OBJECT"));
+    BbEngine::RangeByObject::g_mode = range_by_object;
+    if (range_by_object != BbEngine::RangeByObject::Off) {
+        range_by_object_entries =
+            std::make_unique<std::array<BbEngine::RangeByObject::Entry, BbEngine::RangeByObject::kSlots>>();
+        if (range_by_object == BbEngine::RangeByObject::Compare) {
+            range_by_object_step = BbEngine::Batch::Register(
+                "vertex and index ranges by GX version (range-by-object: kept buffer vs address path)",
+                BbEngine::Batch::Compare);
+            BbEngine::Batch::Box(range_by_object_step);
+        }
+        std::printf("Ranges by object: LANTERN_RANGE_BY_OBJECT=%d, %s\n", int(range_by_object),
+                    range_by_object == BbEngine::RangeByObject::On
+                        ? "ranges whose streams all carry a GX version keep their buffer while the versions and "
+                          "the buffer layout hold; only misses take the address path"
+                        : "every kept range is obtained again by address and compared");
+    }
+    dispatch_bind = BbEngine::GxDispatchBind::Mode(BbEngine::Batch::Switch("LANTERN_GX_DISPATCH_BIND"));
+    if (dispatch_bind != BbEngine::GxDispatchBind::Off) {
+        dispatch_bind_step = BbEngine::Batch::Register(
+            "dispatch images by GX object (gx-dispatch-bind: held image vs lookup)", BbEngine::Batch::Mode(dispatch_bind));
+        BbEngine::Batch::Box(dispatch_bind_step);
+        std::printf("Dispatch binds by GX object: LANTERN_GX_DISPATCH_BIND=%d, %s\n", int(dispatch_bind),
+                    dispatch_bind == BbEngine::GxDispatchBind::On
+                        ? "a dispatch image whose GX object still holds it is bound without the lookup (one in 64 checked)"
+                        : "every dispatch image its GX object holds is looked up as well and compared");
+    }
+    index_handle = BbEngine::GxIndexHandle::Mode(BbEngine::Batch::Switch("LANTERN_GX_INDEX_HANDLE"));
+    if (index_handle != BbEngine::GxIndexHandle::Off) {
+        index_handle_entries =
+            std::make_unique<std::array<BbEngine::GxIndexHandle::Entry, BbEngine::GxIndexHandle::kSlots>>();
+        index_handle_step = BbEngine::Batch::Register(
+            "index buffers by handle from sealed GX buffers (gx-index-handle: handle vs address path)",
+            BbEngine::Batch::Mode(index_handle));
+        BbEngine::Batch::Box(index_handle_step);
+        std::printf("Index by handle: LANTERN_GX_INDEX_HANDLE=%d, %s\n", int(index_handle),
+                    index_handle == BbEngine::GxIndexHandle::On
+                        ? "index ranges in a live sealed GX buffer bind the whole buffer's place by handle, without a "
+                          "stream copy (first use and one reuse in 64 checked against the address path)"
+                        : "index ranges bind by handle and every use is checked against the address path");
+    }
+    buffer_handles = BbEngine::GxBufferHandles::Mode(BbEngine::Batch::Switch("LANTERN_GX_BUFFER_HANDLES"));
+    if (buffer_handles != BbEngine::GxBufferHandles::Off && !BbEngine::GxObjects::BufferHandlesOn()) {
+        std::printf("Buffers by handle: LANTERN_GX_BUFFER_HANDLES=%d asked, but GX objects did not install the handles; the address path stays\n",
+                    int(buffer_handles));
+        buffer_handles = BbEngine::GxBufferHandles::Off;
+    }
+    if (buffer_handles != BbEngine::GxBufferHandles::Off) {
+        buffer_handle_table = std::make_unique<BbEngine::GxBufferHandles::Table>();
+        buffer_handles_step = BbEngine::Batch::Register(
+            "vertex and index buffers by GX object handle (gx-buffer-handles: seal bytes hashed at first sight vs now)",
+            BbEngine::Batch::Mode(buffer_handles));
+        BbEngine::Batch::Box(buffer_handles_step);
+        std::printf("Buffers by handle: LANTERN_GX_BUFFER_HANDLES=%d, %s\n", int(buffer_handles),
+                    buffer_handles == BbEngine::GxBufferHandles::On
+                        ? "vertex streams and index ranges whose GX record carries a live seal's handle bind its buffer by id "
+                          "(first reuse and one in 64 hashed against the seal's bytes at first sight)"
+                        : "vertex streams and index ranges bind by handle and every reuse hashes the seal's bytes");
+    }
+    constant_homes = BbEngine::GxConstantHomes::Mode(BbEngine::Batch::Switch("LANTERN_GX_CONSTANT_HOMES"));
+    homes = BbEngine::GxObjects::HomesTable();
+    if (constant_homes != BbEngine::GxConstantHomes::Off && !homes) {
+        std::printf("Constant homes: LANTERN_GX_CONSTANT_HOMES=%d asked, but GX objects did not make the homes; today's path stays\n",
+                    int(constant_homes));
+        constant_homes = BbEngine::GxConstantHomes::Off;
+    }
+    if (constant_homes != BbEngine::GxConstantHomes::Off) {
+        if (constant_homes == BbEngine::GxConstantHomes::Compare) {
+            home_mirrors = std::make_unique<BbEngine::GxConstantHomes::ByIndex<BbEngine::GxConstantHomes::Mirror>>();
+        } else {
+            home_uploads = std::make_unique<BbEngine::GxConstantHomes::ByIndex<BbEngine::GxConstantHomes::Upload>>();
+        }
+        constant_homes_step = BbEngine::Batch::Register(
+            "constant buffers in device-local homes by GX handle (gx-constant-homes: home bytes after the copy-backs vs today's bytes)",
+            BbEngine::Batch::Mode(constant_homes));
+        BbEngine::Batch::Box(constant_homes_step);
+        std::printf("Constant homes: LANTERN_GX_CONSTANT_HOMES=%d, %s\n", int(constant_homes),
+                    constant_homes == BbEngine::GxConstantHomes::On
+                        ? "a constant buffer whose GX record carries its home's handle binds its device-local home; copy-backs mark "
+                          "it written and it is filled again from its memory outside a render pass"
+                        : "today's path is bound; each home is mirrored through its copy-backs and the mirror's bytes are hashed "
+                          "against the bytes today's path binds");
+    }
+    const bool proof_window = BbEngine::GxRecords::WholeRequested() == BbEngine::GxWhole::Mode::Compare ||
+                              constant_homes == BbEngine::GxConstantHomes::Compare ||
+                              const_skip == BbEngine::ConstSkip::Compare || range_by_object == BbEngine::RangeByObject::Compare ||
+                              dispatch_bind == BbEngine::GxDispatchBind::Compare || index_handle == BbEngine::GxIndexHandle::Compare ||
+                              buffer_handles == BbEngine::GxBufferHandles::Compare;
+    if (Lantern::Switches::Get().proof_capture && BbEngine::ProofCapture::Begin(proof_window)) {
+        BbEngine::GxWholeRoute::DescribeCapture();
+    }
+    if (BbStats::enabled || proof_window) {
+        dispatch_census = std::make_unique<BbEngine::DispatchCensus::Table>();
     }
     vertex_memo_mode = BbEngine::Batch::Switch("LANTERN_VERTEX_MEMO");
     if (vertex_memo_mode != BbEngine::Batch::Off) {
@@ -124,13 +315,16 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     // bbport: native HDR output's passes run at points of the frame the upscaler finds.
     hdr_native = std::make_unique<HdrNative>(instance, scheduler, texture_cache, runtime);
     rt_shadow = std::make_unique<RtShadow>(instance, scheduler, *camera_motion, *object_motion);
-    pipeline_cache.SetPositionCapture(rt_shadow->Capturing());
+    FollowRayScene();
+    Lantern::Inactive::PrintAtStart({.ray_tracing = rt_shadow->Capturing(), .low_latency = BbSettings::LowLatency()});
     ssgi = std::make_unique<ScreenSpaceGI>(instance, scheduler, texture_cache, runtime,
                                            *scene_targets, *camera_motion, *rt_shadow);
     spatial_ao = std::make_unique<SpatialAo>(instance, scheduler, runtime, *scene_targets,
                                              texture_cache);
     ssr_temporal = std::make_unique<SsrTemporal>(instance, scheduler, texture_cache, runtime,
                                                  *scene_targets, *camera_motion);
+    rt_reflections = std::make_unique<RtReflections>(instance, scheduler, texture_cache, runtime, *scene_targets,
+                                                     *camera_motion, *rt_shadow);
     contact_shadow = std::make_unique<ContactShadow>(instance, scheduler, texture_cache, runtime,
                                                      *scene_targets, *camera_motion, *rt_shadow);
     point_shadow = std::make_unique<PointShadow>(instance, scheduler, texture_cache, runtime,
@@ -158,6 +352,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     occlusion = Occlusion::Create(instance, scheduler, *this);
     if (DrawPipeWanted()) {
         constant_ring = std::make_unique<ConstantRing>(instance, scheduler);
+        StartPresolve();
         draw_pipe = std::make_unique<DrawPipe>(&RunDrawPacket, this);
         Breadcrumbs::WatchStageB(&draw_pipe->busy_cycles);
         Lantern::Meter::WatchPipe(&draw_pipe->busy_cycles, &draw_pipe->waited_cycles);
@@ -167,6 +362,9 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
             std::printf("Draw pipe: lookahead thread prefetching for stage B, %u packets ahead "
                         "(BB_DRAWREC_WORKERS=1, BB_DRAWREC_LOOKAHEAD, BB_DRAWREC_IDLE)\n",
                         LookaheadWindow());
+        }
+        if (presolve_mode != BbEngine::Presolve::Off) {
+            presolve_thread = std::jthread([this](std::stop_token stop) { PresolveLoop(stop); });
         }
     }
     // bbport (docs/pipeline_compiles.md): which of the waits for compiles, drains and the texture
@@ -187,6 +385,11 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
 }
 
 Rasterizer::~Rasterizer() {
+    if (presolve_thread.joinable()) {
+        presolve_thread.request_stop();
+        presolve_thread.join();
+        PrintPresolve();
+    }
     Breadcrumbs::WatchStageB(nullptr);
     Lantern::Meter::Detach();
     GpuBusy::Shutdown();
@@ -489,11 +692,11 @@ void Rasterizer::GpuWatchdog(u64 tick) {
         // bbport: the PC memory model hung GPUs of every vendor in player logs, right after a
         // copy pass: the next start leaves it off on this PC (bbport_guest_memory_win.cpp).
         const char* in_place = std::getenv("BB_GUEST_IN_PLACE");
-        const char* user = std::getenv("BB_GPU_USER_DIR");
-        if (in_place && in_place[0] == '1' && user && *user) {
-            if (std::FILE* mark = std::fopen((std::string(user) + "/pc-model-hung").c_str(), "w")) {
-                std::fputs("[2] The GPU stopped answering with the PC memory model on. Delete this file to try it again.\n", mark);
-                std::fclose(mark);
+        const std::filesystem::path user = Common::FS::EnvPath("BB_GPU_USER_DIR");
+        if (in_place && in_place[0] == '1' && !user.empty()) {
+            if (std::ofstream mark(user / "pc-model-hung", std::ios::binary); mark) {
+                mark << "[2] The GPU stopped answering with the PC memory model on. Delete this file to try it again.\n";
+                mark.close();
                 std::printf("Guest memory: the next start leaves the PC memory model off on this PC "
                             "(delete user\\pc-model-hung to try it again)\n");
             }
@@ -510,6 +713,18 @@ void Rasterizer::GpuWatchdog(u64 tick) {
 
 const AmdGpu::Regs& Rasterizer::Regs() const {
     return stage_regs ? *stage_regs : liverpool->regs;
+}
+
+void Rasterizer::BuildDrawState() const {
+    static const bool on = BbEngine::GxDrawState::StartMode() != BbEngine::GxDrawState::Mode::Off;
+    if (on) BbEngine::GxDrawState::Build(Regs(), draw_state);
+}
+
+const BbEngine::GxDrawState::State* Rasterizer::DrawFields(BbEngine::GxDrawState::Reader reader) const {
+    static const auto mode = BbEngine::GxDrawState::StartMode();
+    if (mode == BbEngine::GxDrawState::Mode::Off) return nullptr;
+    if (mode == BbEngine::GxDrawState::Mode::Compare) BbEngine::GxDrawState::Note(reader, draw_state, Regs());
+    return &draw_state;
 }
 
 inline AmdGpu::CbDbExtent Rasterizer::CbExtent(u32 index) const {
@@ -566,7 +781,8 @@ bool Rasterizer::FilterDraw() {
         Resolve();
         return false;
     }
-    if (regs.primitive_type == AmdGpu::PrimitiveType::None) {
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::FilterDraw);
+    if ((fields ? fields->primitive_type : regs.primitive_type) == AmdGpu::PrimitiveType::None) {
         LOG_TRACE(Render_Vulkan, "Primitive type 'None' skipped");
         ScopedMarkerInsert("PrimitiveTypeNone");
         return false;
@@ -674,17 +890,142 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
     return image_id;
 }
 
+namespace {
+bool DepthTargetWanted(const AmdGpu::Regs& regs) {
+    return (regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
+           (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid());
+}
+
+template <typename T> u32 RawWord(const T& reg) {
+    static_assert(sizeof(T) == sizeof(u32) && std::is_trivially_copyable_v<T>);
+    return std::bit_cast<u32>(reg);
+}
+}
+
 void Rasterizer::FindTargets(const GraphicsPipeline* pipeline) {
+    BbEngine::GxWholeTargets::NotePrepare(whole_t.chain);
+    if (target_run == BbEngine::TargetRun::Off) [[likely]] {
+        LookUpTargets(pipeline);
+        return;
+    }
+    RunTargets(pipeline);
+}
+
+BbEngine::TargetRun::Answer Rasterizer::TargetAnswer(u32 colors) {
+    BbEngine::TargetRun::Answer answer;
+    const auto fill = [this](BbEngine::TargetRun::Slot& slot, VideoCore::ImageId id,
+                             const VideoCore::TextureCache::ImageDesc& desc) {
+        if (!id) return;
+        const auto& image = texture_cache.GetImage(id);
+        const auto& range = desc.view_info.range;
+        slot.present = true;
+        slot.uid = texture_cache.ImageUid(id);
+        slot.format = u32(image.info.pixel_format);
+        slot.width = image.info.size.width;
+        slot.height = image.info.size.height;
+        slot.depth = image.info.size.depth;
+        slot.base_level = range.base.level;
+        slot.levels = range.extent.levels;
+        slot.base_layer = range.base.layer;
+        slot.layers = range.extent.layers;
+    };
+    for (u32 cb = 0; cb < colors; ++cb) {
+        fill(answer.slots[cb], cb_descs[cb].first, cb_descs[cb].second);
+    }
+    fill(answer.slots[BbEngine::TargetRun::kDepthSlot], db_desc.first, db_desc.second);
+    return answer;
+}
+
+void Rasterizer::TakeRunTargets(u32 colors) {
+    auto& dc = Dc();
+    const auto take = [&](VideoCore::ImageId id) {
+        if (!id) return;
+        dc.bound_images.emplace_back(id);
+        texture_cache.MarkFound(id);
+        texture_cache.GetImage(id).binding.is_target = 1u;
+    };
+    for (u32 cb = 0; cb < colors; ++cb) {
+        take(cb_descs[cb].first);
+    }
+    take(db_desc.first);
+}
+
+void Rasterizer::RunTargets(const GraphicsPipeline* pipeline) {
+    namespace Run = BbEngine::TargetRun;
+    static_assert(sizeof(AmdGpu::ColorBuffer) % sizeof(u32) == 0);
+    const auto& key = pipeline->GetGraphicsKey();
+    const auto& regs = Regs();
+    const u32 colors = std::min<u32>(std::bit_width(u32(key.mrt_mask)), Run::kColorSlots);
+    const bool depth = DepthTargetWanted(regs);
+    Run::Header header;
+    header.mrt_mask = u32(key.mrt_mask);
+    header.color_control = RawWord(regs.color_control);
+    header.target_mask = RawWord(regs.color_target_mask);
+    header.depth_control = RawWord(regs.depth_control);
+    header.depth_used = depth;
+    for (u32 cb = 0; cb < colors; ++cb) {
+        header.extents[cb] = CbExtent(cb).raw;
+    }
+    if (depth) {
+        header.extents[Run::kDepthSlot] = DbExtent().raw;
+    }
+    std::array<Run::Part, 5> parts{};
+    u32 count = 0;
+    parts[count++] = {&header, u32(sizeof header)};
+    parts[count++] = {regs.color_buffers, u32(colors * sizeof(regs.color_buffers[0]))};
+    if (depth) {
+        parts[count++] = {&regs.depth_buffer, u32(sizeof regs.depth_buffer)};
+        parts[count++] = {&regs.depth_view, u32(sizeof regs.depth_view)};
+        parts[count++] = {&regs.depth_htile_data_base, u32(sizeof regs.depth_htile_data_base)};
+    }
+    const std::span<const Run::Part> inputs(parts.data(), count);
+    const bool memo_on = !BbToggle::Disabled(BbToggle::TextureBindingMemo);
+    const u64 generation = texture_cache.RegistryGeneration();
+    const Run::Miss miss = Run::Classify(target_run_saved, inputs, generation, memo_on);
+    const Run::Use use = Run::Judge(BbEngine::ProofBox::Live(target_run), miss);
+    target_run_tally.Note(miss, use);
+    if (use == Run::Use::Share) {
+        TakeRunTargets(colors);
+    } else {
+        Run::Answer shared;
+        if (use == Run::Use::LookupAndCheck) {
+            shared = TargetAnswer(colors);
+        }
+        LookUpTargets(pipeline);
+        if (use == Run::Use::LookupAndCheck) {
+            const Run::Answer fresh = TargetAnswer(colors);
+            const Run::Contrast contrast = Run::Differences(shared, fresh, colors);
+            target_run_tally.NoteCheck(contrast);
+            if (target_run_step) {
+                BbEngine::Batch::Note(target_run_step, contrast.slots == 0);
+            }
+            if (contrast.slots && !target_run_first_shown) {
+                target_run_first_shown = true;
+                char line[768];
+                Run::FormatDifference(line, sizeof line, shared, fresh, contrast);
+                std::printf("%s\n", line);
+            }
+        }
+        Run::Settle(target_run_saved, inputs, memo_on, generation, texture_cache.RegistryGeneration());
+    }
+    if (target_run_tally.Due()) {
+        Run::Publish(target_run_tally, Run::g_totals);
+    }
+}
+
+void Rasterizer::LookUpTargets(const GraphicsPipeline* pipeline) {
     auto& dc = Dc();
     const auto& key = pipeline->GetGraphicsKey();
     const auto& regs = Regs();
-    BbEngine::GxWholeTargets::NotePrepare(whole_t.chain);
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::FindTargets);
+    const auto& target_masks = fields ? fields->color_target_mask : regs.color_target_mask;
+    const auto& depth = fields ? fields->depth_control : regs.depth_control;
     const bool skip_cb_binding =
         regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
     for (s32 cb = 0; cb < std::bit_width(key.mrt_mask); ++cb) {
         auto& [image_id, desc] = cb_descs[cb];
         const auto& col_buf = regs.color_buffers[cb];
-        const u32 target_mask = regs.color_target_mask.GetMask(cb);
+        const u32 target_mask = target_masks.GetMask(cb);
         if (skip_cb_binding || !col_buf || !target_mask || (key.mrt_mask & (1 << cb)) == 0) {
             image_id = {};
             continue;
@@ -695,11 +1036,12 @@ void Rasterizer::FindTargets(const GraphicsPipeline* pipeline) {
             desc, last_targets[cb], [&] { std::construct_at(&desc, col_buf, hint); }, tag,
             col_buf, hint));
         auto& image = texture_cache.GetImage(image_id);
+        BbEngine::GxTextureViews::Moved(image.view_entry);
         image.binding.is_target = 1u;
     }
 
-    if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
-        (regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid())) {
+    if ((depth.depth_enable && regs.depth_buffer.DepthValid()) ||
+        (depth.stencil_enable && regs.depth_buffer.StencilValid())) {
         const auto htile_address = regs.depth_htile_data_base.GetAddress();
         const auto& hint = DbExtent();
         auto& [image_id, desc] = db_desc;
@@ -707,11 +1049,12 @@ void Rasterizer::FindTargets(const GraphicsPipeline* pipeline) {
         image_id = dc.bound_images.emplace_back(FindTargetMemoized(
             desc, last_targets[AmdGpu::NUM_COLOR_BUFFERS],
             [&] {
-                std::construct_at(&desc, regs.depth_buffer, regs.depth_view, regs.depth_control,
+                std::construct_at(&desc, regs.depth_buffer, regs.depth_view, depth,
                                   htile_address, hint);
             },
-            tag, regs.depth_buffer, regs.depth_view, regs.depth_control, htile_address, hint));
+            tag, regs.depth_buffer, regs.depth_view, depth, htile_address, hint));
         auto& image = texture_cache.GetImage(image_id);
+        BbEngine::GxTextureViews::Moved(image.view_entry);
         image.binding.is_target = 1u;
     } else {
         db_desc.first = {};
@@ -723,6 +1066,7 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
     const auto& key = pipeline->GetGraphicsKey();
     const auto& regs = Regs();
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::PrepareRenderState);
     EffectsBeforeTargets(pipeline);
     if (regs.color_control.degamma_enable) {
         LOG_WARNING(Render_Vulkan, "Color buffers require gamma correction");
@@ -737,7 +1081,7 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     // main camera (shadow passes bind the same layout with the light's camera).
     gbuffer_draw = camera_motion->Enabled() && std::popcount(key.mrt_mask) >= 5 && db_desc.first;
     if (gbuffer_draw) {
-        const auto& vp = regs.viewports[0];
+        const auto& vp = fields ? fields->viewports0 : regs.viewports[0];
         camera_motion->OnGBufferPass(db_desc.first, vp.xscale < 0.0f ? -1.0f : 1.0f,
                                      vp.yscale < 0.0f ? -1.0f : 1.0f);
     }
@@ -757,8 +1101,9 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
             // Blended geometry without depth writes (not full-screen passes): transparents and
             // effects start. Blended layers writing depth (decals, wet/blood ground) are
             // surfaces and stay in the history.
-            if (regs.blend_control[0].enable && !regs.color_buffers[0].info.blend_bypass &&
-                !regs.depth_control.depth_write_enable &&
+            const auto& blend0 = fields ? fields->blend_control[0] : regs.blend_control[0];
+            const auto& depth_ctl = fields ? fields->depth_control : regs.depth_control;
+            if (blend0.enable && !regs.color_buffers[0].info.blend_bypass && !depth_ctl.depth_write_enable &&
                 (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1)) {
                 EffectsBlendedScene();
                 upscaler->OnBlendedSceneDraw();
@@ -775,7 +1120,12 @@ void Rasterizer::NotifyUiDraw(const GraphicsPipeline* pipeline) {
     const auto& key = pipeline->GetGraphicsKey();
     const auto vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
     const auto& regs = Regs();
-    if (!UiComposition::ObserveDraw(key.mrt_mask, vs_hash, regs.depth_control.stencil_enable))
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::NotifyUiDraw);
+    const auto& depth = fields ? fields->depth_control : regs.depth_control;
+    if (key.mrt_mask != 0) {
+        upscaler->NoteProbeDraw(cb_descs[0].first, vs_hash, pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash);
+    }
+    if (!UiComposition::ObserveDraw(key.mrt_mask, vs_hash, depth.stencil_enable))
         return;
     auto color = cb_descs[0].first;
     // A stencil-only pipeline does not resolve colour bindings. Reuse a previous
@@ -785,7 +1135,7 @@ void Rasterizer::NotifyUiDraw(const GraphicsPipeline* pipeline) {
                                       regs.color_buffers[0].Address())) {
         color = {};
     }
-    const auto& viewport = regs.viewports[0];
+    const auto& viewport = fields ? fields->viewports0 : regs.viewports[0];
     upscaler->OnDraw(vs_hash, color, db_desc.first,
                      UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2),
                      UiComposition::WidenedUiViewport(viewport.xscale * 2, viewport.yscale * 2));
@@ -855,6 +1205,8 @@ struct DrawPacket {
     u32 num_vsharps; ///< V#s of the vertex streams, after the indirect arguments
     u32 num_gx_registers;
     u64 index_key;
+    u64 index_handle;
+    u32 num_vhandles;
     u32 num_view_keys;
     u8 whole_cover;
     u8 whole_carried;
@@ -940,6 +1292,7 @@ bool Rasterizer::IsGpuSideThreadId(u32 tid) const {
 }
 
 void Rasterizer::NotePendingGpuWrite(VAddr address, u64 size, u8 writer) {
+    NoteConstantsWritten();
     if (!draw_pipe || !size) {
         return;
     }
@@ -1009,6 +1362,7 @@ void Rasterizer::NotePendingRead(VAddr address, u64 size) {
 }
 
 void Rasterizer::WaitForPendingReads(VAddr address, u64 size) {
+    NoteConstantsWritten();
     static const bool enabled = [] {
         const char* env = std::getenv("BB_CONSTRAM_PIPE");
         return !env || env[0] != '0';
@@ -1108,6 +1462,29 @@ void Rasterizer::CompareRingCopy(VAddr address, u64 size) {
     }
 }
 
+namespace {
+template <class CopyFn>
+struct ConstSkipRing {
+    ConstantRing& ring;
+    const CopyFn& copy;
+    bool Live(u64 at) const {
+        return ring.Reusable(at);
+    }
+    void Hold(u64 at) {
+        ring.Hold(at);
+    }
+    bool Copy(u64 address, u64 size, u64& offset) {
+        return copy(address, size, offset);
+    }
+    u64 LastAt() const {
+        return ring.LastAbsolute();
+    }
+    const u8* Data(u64 offset) {
+        return ring.Data(offset);
+    }
+};
+}
+
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
                            boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out) {
     const PreparedStage* prepared_stage = nullptr;
@@ -1128,9 +1505,11 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                          : stage.sw_stage == Shader::SwStage::Fragment ? 1
                                                                        : 2;
     const bool tracked = gx && gx_stage < 2 && BbEngine::GxRecords::ConstantsTracked();
+    const bool skip_versions = const_skip != BbEngine::ConstSkip::Off && gx && gx_stage < 2 &&
+                               BbEngine::GxRecords::KeysCaptured();
     std::array<std::pair<VAddr, u32>, 16> versions{};
     u32 num_versions = 0;
-    if (tracked) {
+    if (tracked || skip_versions) {
         const auto& gs = gx->stages[gx_stage];
         for (u32 slot = 0; slot < 16; ++slot) {
             const u8 at = gs.constants[slot];
@@ -1143,6 +1522,19 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         }
         if (!BbEngine::GxRecords::Intact()) {
             num_versions = 0;
+        }
+    }
+    std::array<std::pair<VAddr, u32>, 16> home_slots{};
+    u32 num_homes = 0;
+    if (homes && constant_homes != BbEngine::GxConstantHomes::Off && gx && gx_stage < 2 && BbEngine::GxRecords::Intact()) {
+        const auto& gs = gx->stages[gx_stage];
+        for (u32 slot = 0; slot < 16; ++slot) {
+            const u8 at = gs.constants[slot];
+            if (!gs.constant_homes[slot] || at == BbEngine::GxBindings::kUnbound || at >= gx->descriptors) {
+                continue;
+            }
+            const u32* words = gx->words[at];
+            home_slots[num_homes++] = {VAddr(words[0]) | (VAddr(words[1] & 0xfff) << 32), gs.constant_homes[slot]};
         }
     }
     const auto version_of = [&](VAddr address, u32& version) {
@@ -1170,7 +1562,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     };
     const auto reuse = [&](u32 index, VAddr address, u64 size) {
         u32 version;
-        if (!num_versions || !version_of(address, version)) {
+        if (!tracked || !num_versions || !version_of(address, version)) {
             return false;
         }
         auto& memo = copy_slot(address, size);
@@ -1226,7 +1618,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                 BbEngine::ConstCensus::Classify(address, ring, BbEngine::GxObjects::BufferAt), size);
         }
         u32 version;
-        if (!source && num_versions && version_of(address, version)) {
+        if (!source && tracked && num_versions && version_of(address, version)) {
             const bool hashed = (BbEngine::GxRecords::Compared() || (++constant_checks & 63) == 0) &&
                                 memory->IsValidGpuMapping(address, size);
             copy_slot(address, size) = {
@@ -1245,6 +1637,52 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     // Compute stages may run as HLE copy shaders, which read their buffers on the recording
     // thread whether or not they were copied here.
     const bool hle_candidate = stage.sw_stage == Shader::SwStage::Compute;
+    if (hle_candidate) {
+        ++const_submission;
+    }
+    const auto copy_once = [&](u32 index, VAddr address, u64 size) {
+        namespace Sub = BbEngine::ConstSubmit;
+        if (const_submit == Sub::Off || hle_candidate) {
+            return copy(index, nullptr, address, size);
+        }
+        Sub::Entry& entry = (*const_submit_entries)[Sub::SlotOf(address, size)];
+        const Sub::Now now{const_submission, const_gpu_writes.load(std::memory_order_relaxed)};
+        const Sub::Miss miss =
+            Sub::Classify(entry, address, size, now, [this](u64 at) { return constant_ring->Reusable(at); });
+        const Sub::Use use = Sub::Judge(BbEngine::ProofBox::Live(const_submit), miss);
+        const_submit_tally.Note(miss, use);
+        if (const_submit_tally.Due()) {
+            Sub::Publish(const_submit_tally, Sub::g_totals);
+        }
+        if (use == Sub::Use::Share) {
+            constant_ring->Hold(entry.at);
+            out.push_back({index, static_cast<u32>(size), entry.offset, address});
+            return true;
+        }
+        if (!copy(index, nullptr, address, size)) {
+            return false;
+        }
+        const u64 fresh = out.back().offset;
+        if (use == Sub::Use::CopyAndCheck) {
+            const u8* first = constant_ring->Data(entry.offset);
+            const u8* now_bytes = constant_ring->Data(fresh);
+            const u64 at = Sub::FirstDiffering(first, now_bytes, size);
+            const_submit_tally.NoteCheck(size, at);
+            if (const_submit_step) {
+                BbEngine::Batch::Note(const_submit_step, at >= size);
+            }
+            if (at < size && !const_submit_first_shown) {
+                const_submit_first_shown = true;
+                char line[384];
+                Sub::FormatDifference(line, sizeof line,
+                                      Sub::Difference{address, size, const_submission, at, first[at], now_bytes[at]});
+                std::printf("%s\n", line);
+            }
+        } else {
+            Sub::Remember(entry, address, size, now, constant_ring->LastAbsolute(), fresh);
+        }
+        return true;
+    };
     for (u32 index = 0; index < stage.buffers.size(); ++index) {
         const auto& desc = stage.buffers[index];
         if (desc.IsSpecial()) {
@@ -1260,6 +1698,25 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         const VAddr address = vsharp.base_address;
         if (address == 0 || vsharp.GetSize() == 0) {
             continue;
+        }
+        if (num_homes) {
+            u32 home = 0;
+            for (u32 i = 0; i < num_homes && !home; ++i) {
+                home = home_slots[i].first == address ? home_slots[i].second : 0;
+            }
+            if (home) {
+                const u64 raw = vsharp.GetSize();
+                const bool plain = !desc.is_written && !hle_candidate && raw <= VideoCore::BufferCache::STREAM_THRESHOLD &&
+                                   !buffer_cache.IsRegionGpuModified(address, raw) && !PendingWriteOverlaps(address, raw);
+                if (constant_homes == BbEngine::GxConstantHomes::On && plain) {
+                    out.push_back({index, static_cast<u32>(raw), BbEngine::GxConstantHomes::RingOffset(home), address});
+                    NotePendingRead(address, raw);
+                    continue;
+                }
+                if (constant_homes == BbEngine::GxConstantHomes::Compare) {
+                    CheckHome(home, address, raw, plain);
+                }
+            }
         }
         if (ring_watch) {
             namespace Ring = BbEngine::RingConstants;
@@ -1278,7 +1735,48 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                     Ring::Publish(ring_tally, Ring::g_totals, Ring::Mode(ring_constants));
                 }
             };
-            if (route == Ring::Route::Fast) {
+            if (route == Ring::Route::Fast && const_skip != BbEngine::ConstSkip::Off) {
+                namespace Skip = BbEngine::ConstSkip;
+                const auto skip_copy = [&](u64 from, u64 bytes, u64& offset) {
+                    const auto body = [&] {
+                        const auto at = constant_ring->Allocate(bytes, alignment);
+                        if (!at) {
+                            return false;
+                        }
+                        Ring::Copy(constant_ring->Data(*at), from, bytes);
+                        constant_ring->Flush(*at, bytes);
+                        offset = *at;
+                        return true;
+                    };
+                    return !stageb_counts ? body() : timed_upload(body, GuestHashSource(from, bytes), bytes);
+                };
+                ConstSkipRing<decltype(skip_copy)> skip_ring{*constant_ring, skip_copy};
+                u32 version = 0;
+                const bool versioned = num_versions && version_of(address, version);
+                const Skip::Outcome got =
+                    Skip::Serve(BbEngine::ProofBox::Live(const_skip), (*const_skip_memos)[Skip::SlotOf(address, raw)], const_skip_tally, skip_ring,
+                                address, raw, versioned, version, versioned && written_by_gpu(address, raw));
+                if (got.served != Skip::Served::Full) {
+                    if (got.checked) {
+                        if (const_skip_step) {
+                            BbEngine::Batch::Note(const_skip_step, !got.differ);
+                        }
+                        if (got.differ) {
+                            Skip::RecordFirst(Skip::g_totals, got.difference);
+                        }
+                    }
+                    if (const_skip_tally.Due()) {
+                        Skip::Publish(const_skip_tally, Skip::g_totals);
+                    }
+                    out.push_back({index, static_cast<u32>(raw), got.offset, address});
+                    if (got.served == Skip::Served::Copied) {
+                        ring_tally.Add(Ring::Fast);
+                    }
+                    publish_due();
+                    continue;
+                }
+                ring_tally.Add(Ring::RingFull);
+            } else if (route == Ring::Route::Fast) {
                 const auto fast = [&] {
                     const auto offset = constant_ring->Allocate(raw, alignment);
                     if (!offset) {
@@ -1321,7 +1819,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         }
         if (size == 0 || size > VideoCore::BufferCache::STREAM_THRESHOLD ||
             buffer_cache.IsRegionGpuModified(address, size) || PendingWriteOverlaps(address, size) ||
-            !copy(index, nullptr, address, size) || hle_candidate) {
+            !copy_once(index, address, size) || hle_candidate) {
             NotePendingRead(address, size);
         }
     }
@@ -1471,6 +1969,10 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     vsharps.clear();
     thread_local boost::container::static_vector<u64, Shader::NUM_BUFFERS> vkeys;
     vkeys.clear();
+    thread_local boost::container::static_vector<u64, Shader::NUM_BUFFERS> vhandles;
+    vhandles.clear();
+    const bool handles = buffer_handles != BbEngine::GxBufferHandles::Off && gx_state;
+    u64 index_handle = 0;
     const bool by_object = BbEngine::GxRecords::BindsByObject() && gx_state;
     const bool keyed = BbEngine::GxRecords::KeysCaptured() && gx_state;
     u64 index_key = 0;
@@ -1512,6 +2014,12 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
                                           *static_cast<const BbEngine::GxBindings::State*>(gx_state),
                                           attrib.dword_offset)
                                     : 0);
+                if (handles) {
+                    vhandles.push_back(recorded ? BbEngine::GxBindings::VertexHandle(
+                                                      *static_cast<const BbEngine::GxBindings::State*>(gx_state),
+                                                      attrib.dword_offset)
+                                                : 0);
+                }
                 if (buffer.base_address != 0 && buffer.GetSize() > 0) {
                     if (BbCeStats::Enabled()) {
                         BbCeStats::Check(BbCeStats::Vertex, buffer.base_address, buffer.GetSize());
@@ -1536,10 +2044,13 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         }
         if (is_indexed) {
             const auto& regs = liverpool->regs;
+            const auto* fields = stage_regs ? nullptr : DrawFields(BbEngine::GxDrawState::Reader::PostDraw);
+            const auto& index_buffer_type = fields ? fields->index_buffer_type : regs.index_buffer_type;
+            const auto& index_base = fields ? fields->index_base_address : regs.index_base_address;
             const u32 index_size =
-                regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2 : 4;
+                index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2 : 4;
             const VAddr index_address =
-                regs.index_base_address.Address<VAddr>() + u64(index_offset) * index_size;
+                index_base.Address<VAddr>() + u64(index_offset) * index_size;
             const u64 index_bytes = u64(regs.num_indices) * index_size;
             if (BbCeStats::Enabled()) {
                 BbCeStats::Check(BbCeStats::Index, index_address, index_bytes);
@@ -1550,9 +2061,18 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     inputs_scope.End();
     size += AlignPacket(u32(vsharps.size() * sizeof(AmdGpu::Buffer)));
     size += AlignPacket(u32(vsharps.size() * sizeof(u64)));
-    if (keyed && is_indexed && !cs && !indirect) {
+    size += AlignPacket(u32(vhandles.size() * sizeof(u64)));
+    if (handles && is_indexed && !cs && !indirect) {
         const auto* gx = static_cast<const BbEngine::GxBindings::State*>(gx_state);
         if (gx->render.index_known && gx->render.index_base == liverpool->regs.index_base_address.Address<VAddr>()) {
+            index_handle = gx->index_handle;
+        }
+    }
+    if (keyed && is_indexed && !cs && !indirect) {
+        const auto* gx = static_cast<const BbEngine::GxBindings::State*>(gx_state);
+        const auto* fields = stage_regs ? nullptr : DrawFields(BbEngine::GxDrawState::Reader::PostDraw);
+        const auto& index_base = fields ? fields->index_base_address : liverpool->regs.index_base_address;
+        if (gx->render.index_known && gx->render.index_base == index_base.Address<VAddr>()) {
             index_key = gx->index_key;
         }
     }
@@ -1562,6 +2082,10 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         const auto* gx = static_cast<const BbEngine::GxBindings::State*>(gx_state);
         num_view_keys = std::min(gx->num_view_keys, BbEngine::GxBindings::kMaxViewKeys);
         std::memcpy(view_keys.data(), gx->view_keys, num_view_keys * 2 * sizeof(u64));
+    }
+    if (handles && !BbEngine::GxRecords::Intact()) {
+        std::fill(vhandles.begin(), vhandles.end(), 0);
+        index_handle = 0;
     }
     if (keyed && !BbEngine::GxRecords::Intact()) {
         std::fill(vkeys.begin(), vkeys.end(), 0);
@@ -1606,6 +2130,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     packet.ring_end = constant_ring ? constant_ring->Position() : 0;
     packet.num_vsharps = static_cast<u32>(vsharps.size());
     packet.index_key = index_key;
+    packet.index_handle = index_handle;
+    packet.num_vhandles = static_cast<u32>(vhandles.size());
     packet.num_view_keys = num_view_keys;
     packet.num_gx_registers = gx_count;
     packet.whole_cover = cover;
@@ -1654,6 +2180,8 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     out += AlignPacket(u32(vsharps.size() * sizeof(AmdGpu::Buffer)));
     std::memcpy(out, vkeys.data(), vkeys.size() * sizeof(u64));
     out += AlignPacket(u32(vsharps.size() * sizeof(u64)));
+    std::memcpy(out, vhandles.data(), vhandles.size() * sizeof(u64));
+    out += AlignPacket(u32(vhandles.size() * sizeof(u64)));
     std::memcpy(out, view_keys.data(), num_view_keys * 2 * sizeof(u64));
     out += AlignPacket(num_view_keys * 2 * u32(sizeof(u64)));
     std::memcpy(out, gx_registers.data(), gx_count * sizeof(GxRegister));
@@ -1847,6 +2375,25 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     auto& self = *static_cast<Rasterizer*>(context);
     auto& dc = self.Dc();
     const bool census_on = CensusWanted();
+    struct PresolveScope {
+        Rasterizer* noting = nullptr;
+        u64 position = 0;
+        ~PresolveScope() {
+            if (noting) noting->PresolveCompare(position);
+        }
+    } presolve_scope;
+    if (self.presolve_mode != BbEngine::Presolve::Off) [[unlikely]] {
+        const u64 position = self.draw_pipe->Consumed();
+        self.PresolveTake(position);
+        if (self.presolve_mode == BbEngine::Presolve::Compare &&
+            *reinterpret_cast<const PacketKind*>(data) == PacketKind::Draw &&
+            !self.presolve_off.load(std::memory_order_relaxed)) {
+            self.presolve_stage_b.Clear();
+            self.presolve_noting = true;
+            presolve_scope.noting = &self;
+            presolve_scope.position = position;
+        }
+    }
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
         BB_SECTION(Task);
         if (census_on) {
@@ -1916,6 +2463,9 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     in += AlignPacket(u32(packet.num_vsharps * sizeof(AmdGpu::Buffer)));
     dc.packet_vkeys = {reinterpret_cast<const u64*>(in), packet.num_vsharps};
     in += AlignPacket(u32(packet.num_vsharps * sizeof(u64)));
+    dc.packet_vhandles = {reinterpret_cast<const u64*>(in), packet.num_vhandles};
+    in += AlignPacket(u32(packet.num_vhandles * sizeof(u64)));
+    dc.packet_index_handle = packet.index_handle;
     dc.packet_view_keys = {reinterpret_cast<const u64*>(in), packet.num_view_keys * 2};
     in += AlignPacket(packet.num_view_keys * 2 * u32(sizeof(u64)));
     dc.packet_index_key = packet.index_key;
@@ -2022,6 +2572,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     }
     ASSERT(static_cast<u32>(in - data) == size);
     stage_regs = &regs;
+    self.BuildDrawState();
     dc.pipe_cb_extent = packet.cb_extent;
     dc.pipe_db_extent = packet.db_extent;
     if (census_on && (packet.kind == PacketKind::Special || cs || indirect)) {
@@ -2091,6 +2642,8 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     dc.num_ring_stages = 0;
     dc.packet_vsharps = {};
     dc.packet_vkeys = {};
+    dc.packet_vhandles = {};
+    dc.packet_index_handle = 0;
     dc.packet_view_keys = {};
     dc.packet_index_key = 0;
     if (self.constant_ring) {
@@ -2263,7 +2816,20 @@ u32 Rasterizer::PrefetchDraw(const u8* data, u32 size) {
         // Textures: the memoized set's slot (BindTexturesFromSet), then its images; a slot with
         // another key means the full lookup, which starts at the description cache's two ways.
         const u32 count = static_cast<u32>(info.images.size());
-        if (count != 0 && count <= TextureSet::MaxImages && ps->image_hashes) {
+        namespace Bind = BbEngine::GxTextureBind;
+        if (count != 0 && ps->image_hashes && Bind::PrefetchObjects(TextureObjectMode(info, ps, false))) {
+            for (u32 i = 0; i < count; ++i) {
+                const Bind::Object& object = (*texture_objects)[Bind::SlotOf(ps->image_hashes[i])];
+                touch(&object, sizeof(object));
+                if (__atomic_load_n(reinterpret_cast<const u8*>(&object.state), __ATOMIC_RELAXED) ==
+                    u8(Bind::State::Served)) {
+                    const VideoCore::ImageId id{__atomic_load_n(&object.image_index, __ATOMIC_RELAXED)};
+                    if (const void* image = texture_cache.ImageSlotAddress(id)) {
+                        touch(image, 192);
+                    }
+                }
+            }
+        } else if (count != 0 && count <= TextureSet::MaxImages && ps->image_hashes) {
             bool plain = true;
             for (const auto& image : info.images) {
                 plain &= !image.is_written &&
@@ -2330,6 +2896,162 @@ u32 Rasterizer::PrefetchDraw(const u8* data, u32 size) {
         }
     }
     return lines;
+}
+
+void Rasterizer::StartPresolve() {
+    namespace P = BbEngine::Presolve;
+    presolve_mode = P::Mode(BbEngine::Batch::Switch("LANTERN_PRESOLVE"));
+    if (presolve_mode == P::Off) {
+        return;
+    }
+    if (P::ReaderThreads(BbThreads::Available()) == 0) {
+        std::printf("Presolve: LANTERN_PRESOLVE=%d asked for, off: fewer than %u hardware threads\n",
+                    int(presolve_mode), P::kMinHardwareThreads);
+        presolve_mode = P::Off;
+        return;
+    }
+    presolve_records = std::make_unique<P::Record[]>(P::kSlots);
+    if (presolve_mode == P::Compare) {
+        presolve_step = BbEngine::Batch::Register("presolve (the reader's samplers vs stage B's)", BbEngine::Batch::Compare);
+        BbEngine::Batch::Box(presolve_step);
+    }
+    std::printf("Presolve: LANTERN_PRESOLVE=%d, a reader resolves each draw's samplers ahead of stage B%s\n",
+                int(presolve_mode), presolve_mode == P::Compare ? " and stage B compares its own" : ", committing nothing");
+}
+
+void Rasterizer::PresolveLoop(std::stop_token stop) {
+    namespace P = BbEngine::Presolve;
+    Common::SetCurrentThreadName("bb:DrawPresolve");
+    BbThreads::MakeCritical(true);
+    constexpr auto kFarWait = std::chrono::microseconds(100);
+    u64 at = 0;
+    bool synced = false;
+    while (!stop.stop_requested() && !presolve_off.load(std::memory_order_relaxed)) {
+        const u64 consumed = draw_pipe->Consumed();
+        if (!synced || at < consumed) {
+            if (synced) {
+                P::Bump(presolve_tally.behind);
+            }
+            at = consumed;
+            synced = true;
+        }
+        if (at >= draw_pipe->Published()) {
+            draw_pipe->WaitForCommit(at, stop, DrawPipe::Follower::Presolve);
+            continue;
+        }
+        if (!P::InWindow(at, consumed)) {
+            std::this_thread::sleep_for(kFarWait);
+            continue;
+        }
+        if (!presolve_gate.TryPin(at)) {
+            P::Bump(presolve_tally.late);
+            synced = false;
+            continue;
+        }
+        u32 payload = 0;
+        u64 next = at;
+        const u8* data = draw_pipe->PacketAt(at, payload, next);
+        if (data && *reinterpret_cast<const PacketKind*>(data) == PacketKind::Draw) {
+            P::Record& record = presolve_records[P::SlotOf(at)];
+            record.sink.Clear();
+            record.writes[P::Sampler] = texture_cache.SamplerWrites();
+            PresolveDraw(data, payload, record.sink);
+            record.id = P::IdOf(at);
+            P::Bump(presolve_tally.looked);
+            P::Bump(presolve_tally.entries, record.sink.n);
+            P::Bump(presolve_tally.lost, record.sink.lost);
+        }
+        presolve_gate.Unpin();
+        at = next;
+    }
+}
+
+void Rasterizer::PresolveDraw(const u8* data, u32 size, BbEngine::Presolve::Sink& sink) {
+    const auto& packet = *reinterpret_cast<const DrawPacket*>(data);
+    if (!packet.prepared || !packet.pipeline || packet.pipeline->IsCompute() ||
+        packet.num_stages > Shader::Info::MaxUdSnapshots) {
+        return;
+    }
+    const auto* graphics = static_cast<const GraphicsPipeline*>(packet.pipeline);
+    const bool scene = !BbToggle::Disabled(BbToggle::SceneMipBias) &&
+                       std::popcount(graphics->GetGraphicsKey().mrt_mask & 0xff) >= 5;
+    const float scene_bias =
+        scene ? std::bit_cast<float>(presolve_scene_bias.load(std::memory_order_relaxed)) : 0.0f;
+    const u8* in = data + sizeof(DrawPacket);
+    in += AlignPacket(packet.num_blocks * sizeof(u16));
+    in += packet.num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);
+    for (u32 s = 0; s < packet.num_stages; ++s) {
+        if (in + sizeof(PacketStage) > data + size) {
+            return;
+        }
+        const auto& stage = *reinterpret_cast<const PacketStage*>(in);
+        in += sizeof(PacketStage);
+        in += stage.num_ring * sizeof(RingBinding);
+        in += AlignPacket((stage.ud_size + stage.flat_size) * sizeof(u32));
+        if (!stage.info) {
+            continue;
+        }
+        const Shader::Info& info = *stage.info;
+        const PreparedStage* ps = FindPreparedStage(packet.prepared, info);
+        if (!ps || !ps->sampler_sharps) {
+            continue;
+        }
+        for (u32 i = 0; i < info.samplers.size(); ++i) {
+            const bool is_depth = info.samplers[i].is_depth;
+            AmdGpu::Sampler sharp = ps->sampler_sharps[i];
+            ApplyForcedAnisotropy(sharp, is_depth, false);
+            const u64 key = VideoCore::TextureCache::SamplerKey(sharp, is_depth, is_depth ? 0.0f : scene_bias);
+            sink.Add(BbEngine::Presolve::Sampler, key, texture_cache.PeekSampler(key).serial);
+        }
+    }
+}
+
+void Rasterizer::PresolveTake(u64 position) {
+    namespace P = BbEngine::Presolve;
+    if (presolve_gate.Take(position)) {
+        P::Bump(presolve_tally.takes_waited);
+    }
+    P::Bump(presolve_tally.taken);
+}
+
+void Rasterizer::NotePresolveSampler(const AmdGpu::Sampler& sharp, bool is_depth, float lod_bias, u64 serial) {
+    if (!DrawPipe::OnStageB()) {
+        return;
+    }
+    presolve_stage_b.Add(BbEngine::Presolve::Sampler, VideoCore::TextureCache::SamplerKey(sharp, is_depth, lod_bias),
+                         serial);
+}
+
+void Rasterizer::PresolveCompare(u64 position) {
+    namespace P = BbEngine::Presolve;
+    presolve_noting = false;
+    const P::Record& record = presolve_records[P::SlotOf(position)];
+    const auto written = [this](P::Kind kind, u64 writes) {
+        return kind == P::Sampler && texture_cache.SamplerWrites() != writes;
+    };
+    const P::DrawResult result =
+        P::CompareDraw(presolve_stage_b.Entries(), record, P::IdOf(position), written, presolve_tally);
+    if (!result.compared) {
+        return;
+    }
+    if (presolve_step) {
+        BbEngine::Batch::Note(presolve_step, !result.bad);
+    }
+    if (result.bad && !presolve_off.exchange(true, std::memory_order_relaxed)) {
+        char line[512];
+        P::FormatDifference(line, sizeof line, result, position);
+        std::printf("%s\n", line);
+        std::fflush(stdout);
+    }
+}
+
+void Rasterizer::PrintPresolve() const {
+    if (presolve_mode == BbEngine::Presolve::Off) {
+        return;
+    }
+    char line[1024];
+    BbEngine::Presolve::Format(line, sizeof line, BbEngine::Presolve::Read(presolve_tally), presolve_mode);
+    std::printf("%s\n", line);
 }
 
 namespace {
@@ -2436,6 +3158,7 @@ void Rasterizer::PrintPipeStats() {
                 100.0 * (draw_pipe->drain_cycles - last_drain_cycles) / cycles,
                 100.0 * (busy - last_busy) / cycles);
     last_sleeps = draw_pipe->sleeps;
+    PrintPresolve();
     if (whole_sent) {
         char owed_line[512];
         BbEngine::GxWholeOwedBlocks::FormatLine(owed_line, sizeof owed_line,
@@ -2562,6 +3285,127 @@ void Rasterizer::PrintPipeStats() {
         std::printf("%s\n", line);
         Counts::FormatBinds(line, sizeof(line), Counts::Take(Counts::g_totals.binds, report.binds), frames, tsc_hz);
         std::printf("%s\n", line);
+    }
+    if (texset_light != BbEngine::TexsetLight::Off) {
+        const auto& now_counts = texset_light_counts;
+        auto& shown = texset_light_shown;
+        std::printf("  texture-set images (LANTERN_TEXSET_LIGHT=%d): %.0f/s settled without Transit, %.0f/s "
+                    "through Transit; checked %llu, differ %llu\n",
+                    int(texset_light), (now_counts.skipped - shown.skipped) / seconds,
+                    (now_counts.transits - shown.transits) / seconds,
+                    static_cast<unsigned long long>(now_counts.checked - shown.checked),
+                    static_cast<unsigned long long>(now_counts.differ - shown.differ));
+        shown = now_counts;
+    }
+    if (target_run != BbEngine::TargetRun::Off) {
+        namespace Run = BbEngine::TargetRun;
+        const Run::Mode live = BbEngine::ProofBox::Live(target_run);
+        const Run::Counts w = Run::Take(Run::g_totals, target_run_shown);
+        char line[1024];
+        Run::Format(line, sizeof(line), live, w, seconds);
+        std::printf("  %s\n", line);
+        if (const char* why = Run::Suspect(live, w)) {
+            std::printf("  Target runs: INSTRUMENT SUSPECT (%s)\n", why);
+        }
+    }
+    if (const_submit != BbEngine::ConstSubmit::Off) {
+        namespace Sub = BbEngine::ConstSubmit;
+        const Sub::Mode live = BbEngine::ProofBox::Live(const_submit);
+        const Sub::Counts w = Sub::Take(Sub::g_totals, const_submit_shown);
+        char line[1024];
+        Sub::Format(line, sizeof(line), live, w, seconds);
+        std::printf("  %s\n", line);
+        if (const char* why = Sub::Suspect(live, w)) {
+            std::printf("  Constants per submission: INSTRUMENT SUSPECT (%s)\n", why);
+        }
+    }
+    if (texture_objects) {
+        namespace Bind = BbEngine::GxTextureBind;
+        const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+        const Bind::Tally window = Bind::Since(texture_object_counts, texture_object_shown);
+        char line[1536];
+        Bind::Format(line, sizeof(line), window,
+                     Bind::Mode(BbEngine::ProofBox::Live(Lantern::Steps::Get(Lantern::StepId::gx_texture_bind))),
+                     frame - texture_object_frame);
+        std::printf("%s\n", line);
+        texture_object_shown = texture_object_counts;
+        texture_object_frame = frame;
+    }
+    if (texture_views) {
+        namespace Views = BbEngine::GxTextureViews;
+        const u64 moves = Views::g_moves.load(std::memory_order_relaxed);
+        char line[1024];
+        Views::Format(line, sizeof(line), texture_views_mode, Views::Since(texture_view_counts, texture_view_shown),
+                      moves - texture_view_moves_shown);
+        std::printf("%s\n", line);
+        texture_view_shown = texture_view_counts;
+        texture_view_moves_shown = moves;
+    }
+    if (range_by_object != BbEngine::RangeByObject::Off) {
+        namespace Range = BbEngine::RangeByObject;
+        const Range::Counts w = Range::Take(Range::g_totals, range_by_object_shown);
+        char line[1024];
+        Range::Format(line, sizeof(line), BbEngine::ProofBox::Live(range_by_object), w, seconds);
+        std::printf("  %s\n", line);
+        if (const char* why = Range::Suspect(BbEngine::ProofBox::Live(range_by_object), w)) {
+            std::printf("  Ranges by object: INSTRUMENT SUSPECT (%s)\n", why);
+        }
+        Range::Difference first;
+        if (Range::TakeFirst(Range::g_totals, first)) {
+            Range::FormatDifference(line, sizeof(line), first);
+            std::printf("  %s\n", line);
+        }
+    }
+    if (buffer_handles != BbEngine::GxBufferHandles::Off) {
+        namespace Handles = BbEngine::GxBufferHandles;
+        const Handles::Counts w = Handles::Take(Handles::g_totals, buffer_handle_shown);
+        char line[1536];
+        Handles::Format(line, sizeof(line), BbEngine::ProofBox::Live(buffer_handles), w, seconds);
+        std::printf("  %s\n", line);
+        if (const char* why = Handles::Suspect(BbEngine::ProofBox::Live(buffer_handles), w)) {
+            std::printf("  Buffers by handle: INSTRUMENT SUSPECT (%s)\n", why);
+        }
+        Handles::Difference first;
+        if (Handles::TakeFirst(Handles::g_totals, first)) {
+            Handles::FormatDifference(line, sizeof(line), BbEngine::ProofBox::Live(buffer_handles), first);
+            std::printf("  %s\n", line);
+        }
+    }
+    if (constant_homes != BbEngine::GxConstantHomes::Off) {
+        namespace Homes = BbEngine::GxConstantHomes;
+        const Homes::Window w = Homes::Take(Homes::g_totals, homes_shown);
+        char line[2048];
+        Homes::Format(line, sizeof(line), constant_homes, w, seconds);
+        std::printf("  %s\n", line);
+        std::printf("  Constant homes: %u live, %llu KiB held (peak %llu KiB) in %u blocks; ended: released %llu, memory reused %llu, "
+                    "unmapped %llu, CPU write %llu, GPU access %llu; taken back %llu\n",
+                    homes->LiveCount(), (unsigned long long)(homes->Held() >> 10), (unsigned long long)(homes->HeldPeak() >> 10),
+                    homes->Blocks(), (unsigned long long)homes->Ends(Homes::Gone), (unsigned long long)homes->Ends(Homes::Replaced),
+                    (unsigned long long)homes->Ends(Homes::Unmapped), (unsigned long long)homes->Ends(Homes::CpuWrite),
+                    (unsigned long long)homes->Ends(Homes::Edge), (unsigned long long)homes->Reclaimed());
+        if (const char* why = Homes::Suspect(constant_homes, w)) {
+            std::printf("  Constant homes: INSTRUMENT SUSPECT (%s)\n", why);
+        }
+        Homes::Difference first;
+        if (Homes::TakeFirst(Homes::g_totals, first)) {
+            Homes::FormatDifference(line, sizeof(line), first);
+            std::printf("  %s\n", line);
+        }
+    }
+    if (index_handle != BbEngine::GxIndexHandle::Off) {
+        namespace Handle = BbEngine::GxIndexHandle;
+        const Handle::Counts w = Handle::Take(Handle::g_totals, index_handle_shown);
+        char line[1024];
+        Handle::Format(line, sizeof(line), BbEngine::ProofBox::Live(index_handle), w, BbEngine::GxObjects::SealsRefreshed(), seconds);
+        std::printf("  %s\n", line);
+        if (const char* why = Handle::Suspect(BbEngine::ProofBox::Live(index_handle), w)) {
+            std::printf("  Index by handle: INSTRUMENT SUSPECT (%s)\n", why);
+        }
+        Handle::Difference first;
+        if (Handle::TakeFirst(Handle::g_totals, first)) {
+            Handle::FormatDifference(line, sizeof(line), BbEngine::ProofBox::Live(index_handle), first);
+            std::printf("  %s\n", line);
+        }
     }
     if (lookahead_thread.joinable()) {
         // bbport: the lookahead thread (BB_DRAWREC_WORKERS); counters since the last window.
@@ -2701,8 +3545,10 @@ bool Rasterizer::FilterDrawPasses() const {
     const auto& regs = Regs();
     using Mode = AmdGpu::ColorControl::OperationMode;
     const auto mode = regs.color_control.mode;
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::FilterDrawPasses);
+    const auto primitive = fields ? fields->primitive_type : regs.primitive_type;
     if (mode == Mode::EliminateFastClear || mode == Mode::FmaskDecompress ||
-        mode == Mode::Resolve || regs.primitive_type == AmdGpu::PrimitiveType::None) {
+        mode == Mode::Resolve || primitive == AmdGpu::PrimitiveType::None) {
         return false;
     }
     const bool depth_copy =
@@ -2726,6 +3572,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         BbSections::a_draws.fetch_add(1, std::memory_order_relaxed);
     }
     BbStats::draws.fetch_add(1, std::memory_order_relaxed);
+    BuildDrawState();
     whole_cover = WholeNotCounted;
     if (BbEngine::GxRecords::WholeCounting()) {
         BbEngine::GxRecords::NoteWhole(gx_record, is_indexed, liverpool->regs.reg_array);
@@ -2733,6 +3580,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     }
     if (occlusion) {
         occlusion->NoteIssued(); // before anything may drop the draw (vk_occlusion.h)
+    }
+    static const bool body_tokens = BbEngine::GxBody::StageAWanted();
+    if (body_tokens &&
+        BbEngine::GxBody::DropSkippedDraw(gx_record != 0, whole_cover == u8(BbEngine::GxWholeStageB::Cover::Carried))) [[unlikely]] {
+        return;
     }
     // bbport debugging: BB_IMAGE_DUMP_TRIGGER=<file> holding hex guest addresses, one per line;
     // the images registered there are written to BB_CAPTURE_DIR (TextureCache::DumpImagesAt).
@@ -2929,10 +3781,11 @@ u32 Rasterizer::WholeBefore(AmdGpu::Regs& regs, u8 cover, const BbEngine::GxWhol
     namespace OB = BbEngine::GxWholeOwedBlocks;
     const bool blocks_left_out = withheld == u8(OB::Withheld::Blocks);
     const bool sample = withheld == u8(OB::Withheld::Sample);
-    const B::Action action = blocks_left_out && has_record ? B::Action::Take
+    const B::Action decided = blocks_left_out && has_record ? B::Action::Take
                              : sample && has_record && mode == W::Mode::Feed && !w.take_off
                                  ? B::Action::TakeAndCompare
                                  : B::Decide(mode, has_record, w.take_off, w.covered_index);
+    const B::Action action = BbEngine::GxBody::StageBAction(decided, has_record && carried->body_skipped != 0, mode == W::Mode::Off);
     w.covered_index += has_record && withheld == u8(OB::Withheld::None);
     if (blocks_left_out && w.take_off && draw_pipe && draw_pipe->Consumed() >= whole_takeoff_limit) [[unlikely]] {
         if (++whole_late_withheld == 2) {
@@ -3010,6 +3863,7 @@ void Rasterizer::WholeTakeOff(const char* what) {
         return;
     }
     whole_b.take_off = true;
+    BbEngine::GxBody::NoteTakeOff();
     whole_withhold_off.store(true, std::memory_order_seq_cst);
     whole_takeoff_limit = draw_pipe ? draw_pipe->Published() : 0;
     char line[256];
@@ -3065,12 +3919,14 @@ void Rasterizer::WholeTargets(const GraphicsPipeline* pipeline) {
             if (const auto id = cb_descs[cb].first; id) {
                 dc.bound_images.emplace_back(id);
                 texture_cache.MarkFound(id);
+                BbEngine::GxTextureViews::Moved(texture_cache.GetImage(id).view_entry);
                 texture_cache.GetImage(id).binding.is_target = 1u;
             }
         }
         if (const auto id = db_desc.first; id) {
             dc.bound_images.emplace_back(id);
             texture_cache.MarkFound(id);
+            BbEngine::GxTextureViews::Moved(texture_cache.GetImage(id).view_entry);
             texture_cache.GetImage(id).binding.is_target = 1u;
         }
     } else if (t.hit) {
@@ -3290,7 +4146,8 @@ bool Rasterizer::BeginScalarsSame(const GraphicsPipeline* pipeline) const {
     const auto& regs = Regs();
     const auto& m = begin_memo.signature;
     u32 depth_control = 0;
-    std::memcpy(&depth_control, &regs.depth_control, sizeof depth_control);
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::BeginScalarsSame);
+    std::memcpy(&depth_control, fields ? &fields->depth_control : &regs.depth_control, sizeof depth_control);
     for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
         const u8 samples = cb < u32(std::bit_width(key.mrt_mask)) ? u8(key.color_samples[cb]) : u8(0);
         if (m.color_samples[cb] != samples) {
@@ -3333,6 +4190,35 @@ bool Rasterizer::WholeBeginFast(const GraphicsPipeline* pipeline) {
     return false;
 }
 
+BbEngine::GxWholeProof::Totals Rasterizer::WholeProofTotals() const {
+    namespace P = BbEngine::GxWholeProof;
+    P::Totals t;
+    t.covered = whole_b.counts.covered;
+    t.turned_off = whole_b.take_off || BbEngine::GxWholeRoute::Disabled();
+    auto& a = t.parts[u32(P::Part::StageAPipeline)];
+    BbEngine::GxWholeRoute::Checks(a.checked, a.differ);
+    t.parts[u32(P::Part::StageBRegisters)] = {whole_b.counts.checked, whole_b.counts.differ};
+    t.parts[u32(P::Part::Targets)] = {whole_t.counts.compared, whole_t.counts.differ};
+    t.parts[u32(P::Part::RenderPass)] = {whole_t.counts.begin_compared, whole_t.counts.begin_differ};
+    t.parts[u32(P::Part::VertexBinds)] = {whole_v.counts.compared, whole_v.counts.differ};
+    t.parts[u32(P::Part::IndexBinds)] = {whole_v.counts.index_compared, whole_v.counts.index_differ};
+    return t;
+}
+
+void Rasterizer::WholeProofReport(BbEngine::GxWhole::Mode mode, char* line, std::size_t size) {
+    using BbEngine::GxWhole::Mode;
+    const bool boxed = BbEngine::GxRecords::WholeRequested() == Mode::Compare;
+    if (mode == Mode::Off || whole_proof_final) {
+        return;
+    }
+    const bool closed = boxed && BbEngine::ProofBox::Closed();
+    const std::size_t used = BbEngine::GxWholeProof::FormatLine(line, size - 1, boxed ? Mode::Compare : mode, WholeProofTotals(),
+                                                                closed ? "compare window" : "so far");
+    line[used] = '\n';
+    WriteWholeLine(line, used + 1);
+    whole_proof_final = closed;
+}
+
 void Rasterizer::WholeReport(BbEngine::GxWhole::Mode mode) {
     namespace B = BbEngine::GxWholeStageB;
     auto& w = whole_b;
@@ -3358,6 +4244,7 @@ void Rasterizer::WholeReport(BbEngine::GxWhole::Mode mode) {
         static constexpr char kSuspect[] = "GX whole stage B: INSTRUMENT SUSPECT\n";
         WriteWholeLine(kSuspect, sizeof kSuspect - 1);
     }
+    WholeProofReport(mode, line, sizeof line);
     if (!BbStats::enabled || mode == BbEngine::GxWhole::Mode::Off) {
         return;
     }
@@ -3466,10 +4353,14 @@ void Rasterizer::ApplyGxRecord(const GraphicsPipeline* pipeline, const PreparedD
         u32 size = 0;
         std::vector<FillOp> ops;
         Gx::Reason reason = Gx::Covered;
+        BbEngine::GxFillRuns::Program runs;
     };
     thread_local std::unordered_map<u64, FillPlan> plans;
     thread_local std::vector<Gx::Fill> fills;
     thread_local std::vector<u32> scratch;
+    thread_local std::vector<u32> runs_scratch;
+    thread_local std::vector<BbEngine::GxFillRuns::Op> runs_ops;
+    const bool use_runs = fill_runs_mode != BbEngine::Batch::Off && !compare;
     Gx::Reason bindings = Gx::Covered;
     bool not_checked = false;
     for (u32 s = 0; s < Gx::kStages; ++s) {
@@ -3508,6 +4399,14 @@ void Rasterizer::ApplyGxRecord(const GraphicsPipeline* pipeline, const PreparedD
                 const auto* entry = table ? &table_plan.entries[f - Shader::Native::TablePlan::FirstFlat] : nullptr;
                 plan.ops.push_back({u16(f), u8(entry && entry->expr_len), fills[f], entry ? entry->offset : 0});
             }
+            plan.runs = {};
+            if (use_runs) {
+                runs_ops.clear();
+                for (const FillOp& op : plan.ops) {
+                    runs_ops.push_back({op.flat, op.dynamic, op.fill, op.offset});
+                }
+                BbEngine::GxFillRuns::Build(runs_ops.data(), u32(runs_ops.size()), plan.runs);
+            }
         }
         Gx::Reason reason = state->reason != Gx::Covered ? static_cast<Gx::Reason>(state->reason) : plan.reason;
         u32* out = flat.data();
@@ -3515,14 +4414,42 @@ void Rasterizer::ApplyGxRecord(const GraphicsPipeline* pipeline, const PreparedD
             scratch.assign(flat.begin(), flat.end());
             out = scratch.data();
         }
-        for (const FillOp& op : plan.ops) {
-            if (reason != Gx::Covered) {
-                break;
+        const auto dynamic_offset = [&](const BbEngine::GxFillRuns::Op& op, const u32* values) {
+            return table_plan.Offset(table_plan.entries[op.flat - Shader::Native::TablePlan::FirstFlat], values);
+        };
+        const bool runs_ready = use_runs && plan.runs.ops.size() == plan.ops.size();
+        if (fill_runs_mode == BbEngine::Batch::On && reason == Gx::Covered &&
+            Lantern::Steps::Get(Lantern::StepId::gx_fill_runs) != Lantern::Mode::Off) {
+            auto& slot = Lantern::Steps::Slot();
+            Lantern::Steps::Covered(slot, Lantern::StepId::gx_fill_runs, runs_ready);
+            if (runs_ready) {
+                Lantern::Steps::Used(slot, Lantern::StepId::gx_fill_runs);
             }
-            const u32 offset =
-                op.dynamic ? table_plan.Offset(table_plan.entries[op.flat - Shader::Native::TablePlan::FirstFlat], out)
-                           : op.offset;
-            reason = Gx::Value(*state, s, op.fill, offset, out[op.flat]);
+        }
+        if (runs_ready && fill_runs_mode == BbEngine::Batch::On) {
+            if (reason == Gx::Covered) {
+                reason = BbEngine::GxFillRuns::Run(plan.runs, *state, s, out, dynamic_offset);
+            }
+        } else {
+            const bool checking = runs_ready && fill_runs_mode == BbEngine::Batch::Compare && reason == Gx::Covered;
+            Gx::Reason runs_reason = Gx::Covered;
+            if (checking) {
+                runs_scratch.assign(flat.begin(), flat.end());
+                runs_reason = BbEngine::GxFillRuns::Run(plan.runs, *state, s, runs_scratch.data(), dynamic_offset);
+            }
+            for (const FillOp& op : plan.ops) {
+                if (reason != Gx::Covered) {
+                    break;
+                }
+                const u32 offset =
+                    op.dynamic ? table_plan.Offset(table_plan.entries[op.flat - Shader::Native::TablePlan::FirstFlat], out)
+                               : op.offset;
+                reason = Gx::Value(*state, s, op.fill, offset, out[op.flat]);
+            }
+            if (checking && fill_runs_step) {
+                BbEngine::Batch::Note(fill_runs_step, runs_reason == reason &&
+                                                          std::equal(runs_scratch.begin(), runs_scratch.end(), flat.begin()));
+            }
         }
         if (reason != Gx::Covered) {
             bindings = bindings == Gx::Covered ? reason : bindings;
@@ -3675,6 +4602,26 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (!bound) {
         return;
     }
+    if (upscaler->ProbeNoting() && cb_descs[0].first) {
+        std::string sampled;
+        for (const auto& [image_id, desc] : dc.image_bindings) {
+            if (!image_id) {
+                continue;
+            }
+            const auto& image = texture_cache.GetImage(image_id);
+            sampled += fmt::format(" [texture {:#x}+{:#x} {}x{} fmt {} uid {}{}{} view level {}; asked {:#x} {}x{}; shares "
+                                   "memory with:{}]",
+                                   image.info.guest_address, image.info.guest_size, image.info.size.width,
+                                   image.info.size.height, u32(image.info.pixel_format), image.image_uid,
+                                   image.usage.render_target ? " RT" : "",
+                                   True(image.flags & VideoCore::ImageFlagBits::GpuModified) ? " gpu" : "",
+                                   desc ? desc->view_info.range.base.level : 0u,
+                                   desc ? desc->info.guest_address : 0ull, desc ? desc->info.size.width : 0u,
+                                   desc ? desc->info.size.height : 0u,
+                                   texture_cache.DescribeImagesIn(image.info.guest_address, image.info.guest_size));
+        }
+        upscaler->NoteProbeTextures(cb_descs[0].first, std::move(sampled));
+    }
     const auto state = BeginRendering(pipeline);
     if (ProxyTraceOn()) {
         const auto target = cb_descs[0].first ? cb_descs[0].first : db_desc.first;
@@ -3822,8 +4769,55 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         dc.bind_sample.cycles[BbEngine::StageBCounts::BindDescriptors] += __rdtsc() - start;
         dc.bind_sample.key[BbEngine::StageBCounts::BindDescriptors] = u64(VkPipelineLayout(pipeline->GetLayout()));
     }
+    if (BbEngine::ProofCapture::On()) [[unlikely]] {
+        namespace PD = BbEngine::ProofDigest;
+        const auto& key = pipeline->GetGraphicsKey();
+        static thread_local std::vector<PD::Image> digest_images;
+        static thread_local std::vector<u64> digest_ranges;
+        digest_images.clear();
+        digest_ranges.clear();
+        PD::Draw draw;
+        draw.stage_hashes = {reinterpret_cast<const u64*>(key.stage_hashes.data()), key.stage_hashes.size()};
+        draw.vs = key.stage_hashes[u32(Shader::SwStage::Vertex)];
+        draw.ps = key.stage_hashes[u32(Shader::SwStage::Fragment)];
+        draw.count = regs.num_indices;
+        draw.instances = regs.num_instances.NumInstances();
+        draw.indexed = is_indexed;
+        if (is_indexed) {
+            draw.index_size = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2u : 4u;
+            const VAddr index_address = regs.index_base_address.Address<VAddr>() + u64(index_offset) * draw.index_size;
+            const u64 index_bytes = u64(regs.num_indices) * draw.index_size;
+            draw.indices_readable = index_bytes && index_address && memory->IsValidGpuMapping(index_address, 0) &&
+                                    memory->ClampRangeSize(index_address, index_bytes) == index_bytes;
+            if (draw.indices_readable) draw.indices = {reinterpret_cast<const u8*>(index_address), std::size_t(index_bytes)};
+        }
+        draw.key = {reinterpret_cast<const u8*>(&key), sizeof(key)};
+        for (const auto& [image_id, desc] : dc.image_bindings) {
+            PD::Image entry;
+            if (image_id) {
+                const auto& image = texture_cache.GetImage(image_id);
+                entry.bound = true;
+                entry.format = u32(image.info.pixel_format);
+                entry.width = image.info.size.width;
+                entry.height = image.info.size.height;
+                if (desc) {
+                    entry.base_level = desc->view_info.range.base.level;
+                    entry.levels = desc->view_info.range.extent.levels;
+                }
+            }
+            digest_images.push_back(entry);
+        }
+        for (const auto& info : dc.buffer_infos) digest_ranges.push_back(u64(info.range));
+        draw.images = digest_images;
+        draw.buffer_ranges = digest_ranges;
+        const BbEngine::ProofCapture::DigestEvent event = PD::Make(draw);
+        BbEngine::ProofCapture::Note(BbEngine::ProofCapture::Kind::Digest, BbEngine::ProofCapture::Bytes(event));
+    }
     if (dc.capture_draw) {
-        rt_shadow->BindAddresses(pipeline->GetLayout(), pipeline->GetGraphicsKey().motion_vectors);
+        if (!BindCaptureAddresses(pipeline)) {
+            ResetBindings(false);
+            return;
+        }
     } else if (dc.motion_draw) {
         object_motion->BindAddresses(pipeline->GetLayout());
     }
@@ -3836,6 +4830,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
+    if (!home_queue.empty() && scheduler.WillBeginRendering(state)) {
+        FlushHomes();
+    }
     scheduler.BeginRendering(state);
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
@@ -3848,6 +4845,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // Everything above ran as for a draw (targets, barriers, render pass): only the draw itself
     // is missing for those frames.
     vk::Pipeline handle = pipeline->HandleIfReady();
+    if (pipeline_ready_counts) [[unlikely]] {
+        (handle ? pipeline_compile_stats.draws_ready : pipeline_compile_stats.draws_missed)
+            .fetch_add(1, std::memory_order_relaxed);
+    }
     if (!handle) [[unlikely]] {
         dc.census_other = true;
         if (SkipUncompiledDraw(pipeline)) {
@@ -3939,6 +4940,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                               u32 max_count, VAddr count_address, u16 vertex_sgpr_offset,
                               u16 instance_sgpr_offset) {
     RENDERER_TRACE;
+    BuildDrawState();
     if (occlusion) {
         occlusion->NoteIssued();
     }
@@ -4050,7 +5052,10 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     pipeline->BindResources(dc.set_writes, dc.push_data, {dc.image_infos.data(), dc.image_infos.size()},
                             {dc.buffer_infos.data(), dc.buffer_infos.size()});
     if (pipeline->GetGraphicsKey().motion_vectors & Shader::MotionVectors::VertexCapture) {
-        rt_shadow->BindAddresses(pipeline->GetLayout(), pipeline->GetGraphicsKey().motion_vectors);
+        if (!BindCaptureAddresses(pipeline)) {
+            ResetBindings(false);
+            return;
+        }
     } else if (pipeline->GetGraphicsKey().motion_vectors) {
         object_motion->BindAddresses(pipeline->GetLayout());
     }
@@ -4060,12 +5065,19 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
+    if (!home_queue.empty() && scheduler.WillBeginRendering(state)) {
+        FlushHomes();
+    }
     scheduler.BeginRendering(state);
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));
     // bbport: never left out (what it draws is decided in GPU memory), bound late instead.
     vk::Pipeline handle = pipeline->HandleIfReady();
+    if (pipeline_ready_counts) [[unlikely]] {
+        (handle ? pipeline_compile_stats.draws_ready : pipeline_compile_stats.draws_missed)
+            .fetch_add(1, std::memory_order_relaxed);
+    }
     if (!handle) [[unlikely]] {
         handle = BindWhenCompiled(pipeline, vk::PipelineBindPoint::eGraphics);
     }
@@ -4116,6 +5128,21 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     scheduler.KickRecording();
 }
 
+void Rasterizer::NoteDispatchReads(const ComputePipeline* pipeline) {
+    dispatch_reads = pipeline ? BbEngine::GxDispatchTokens::ReadsOf(pipeline->GetStage(Shader::SwStage::Compute)) : 0xffffu;
+}
+
+void Rasterizer::NoteCopyPartner(const ComputePipeline* pipeline) {
+    copy_partner = {};
+    if (!pipeline) return;
+    const auto& info = pipeline->GetStage(Shader::SwStage::Compute);
+    for (const auto& desc : info.buffers) {
+        if (desc.IsSpecial()) continue;
+        const auto sharp = desc.GetSharp(info);
+        copy_partner.Add(sharp.base_address, sharp.GetSize(), desc.is_written);
+    }
+}
+
 void Rasterizer::DispatchDirect() {
     RENDERER_TRACE;
     BbStats::dispatches.fetch_add(1, std::memory_order_relaxed);
@@ -4126,6 +5153,12 @@ void Rasterizer::DispatchDirect() {
     }
     const u32 srt_faults = Shader::Info::srt_walk_faults;
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+    if (BbEngine::GxDispatchTokens::Comparing()) [[unlikely]] {
+        NoteDispatchReads(pipeline);
+    }
+    if (BbEngine::GxCopyTokens::Comparing()) [[unlikely]] {
+        NoteCopyPartner(pipeline);
+    }
     if (!pipeline || Shader::Info::srt_walk_faults != srt_faults) {
         return;
     }
@@ -4134,6 +5167,151 @@ void Rasterizer::DispatchDirect() {
         return;
     }
     DispatchRecord(pipeline);
+}
+
+namespace {
+BbEngine::GxDispatchBind::Facts g_dispatch_facts;
+
+void CaptureDispatch(const BbEngine::GxDispatchBind::Facts& f, bool looked_up, u32 served_id, u64 served_uid, u32 looked_id,
+                     u64 looked_uid) {
+    BbEngine::ProofCapture::DispatchEvent e{};
+    e.held_uid = f.held_uid;
+    e.found_uid = f.found_uid;
+    e.served_uid = served_uid;
+    e.looked_uid = looked_uid;
+    e.served_id = served_id;
+    e.looked_id = looked_id;
+    e.mode = u8(f.mode);
+    e.taken_off = f.taken_off;
+    e.compute = f.compute;
+    e.memoizable = f.memoizable;
+    e.memo_served = f.memo_served;
+    e.first = f.first;
+    e.registered = f.registered;
+    e.looked_up = looked_up;
+    BbEngine::ProofCapture::Note(BbEngine::ProofCapture::Kind::Dispatch, BbEngine::ProofCapture::Bytes(e));
+}
+}
+
+BbEngine::GxDispatchBind::Action Rasterizer::DispatchByObject(const ImageDescCacheEntry& entry, bool memoizable, bool first) {
+    namespace D = BbEngine::GxDispatchBind;
+    D::Facts f;
+    f.mode = BbEngine::ProofBox::Live(dispatch_bind);
+    f.taken_off = dispatch_bind_off.load(std::memory_order_relaxed);
+    f.compute = true;
+    f.memoizable = memoizable;
+    f.first = first;
+    f.found_uid = entry.found_uid;
+    if (memoizable && !first && f.mode != D::Off && !f.taken_off) {
+        f.registered = texture_cache.IsRegisteredImage(entry.found_id, entry.found_uid);
+        if (f.registered) {
+            f.held_uid = BbEngine::GxObjects::HeldAt(texture_cache.GetImage(entry.found_id).info.guest_address).uid;
+        }
+    }
+    const D::Path path = D::Decide(f);
+    if (BbEngine::ProofCapture::On()) [[unlikely]] {
+        g_dispatch_facts = f;
+    }
+    ++dispatch_bind_counts.paths[u32(path)];
+    const D::Action action = D::ActionOf(path, f.mode, path == D::Path::ByObject ? dispatch_bind_index++ : 0);
+    dispatch_bind_counts.served += action == D::Action::Serve;
+    BbEngine::Batch::Explain(dispatch_bind_step, D::WhyUnchecked(dispatch_bind_counts));
+    return action;
+}
+
+void Rasterizer::DispatchBindChecked(VideoCore::ImageId served, u64 served_uid, VideoCore::ImageId found, u64 found_uid,
+                                     VAddr address) {
+    namespace D = BbEngine::GxDispatchBind;
+    const bool same = D::Same(served.index, served_uid, found.index, found_uid);
+    ++dispatch_bind_counts.checked;
+    if (dispatch_bind_step) {
+        BbEngine::Batch::Note(dispatch_bind_step, same);
+    }
+    if (same) {
+        return;
+    }
+    ++dispatch_bind_counts.differ;
+    if (dispatch_bind_off.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    std::printf("Dispatch binds by GX object: first difference at guest %#llx: the GX object's image %u (uid %llu), the lookup "
+                "found %u (uid %llu); turned off for this session, to keep it off at the next start set "
+                "LANTERN_GX_DISPATCH_BIND=0\n",
+                static_cast<unsigned long long>(address), served.index, static_cast<unsigned long long>(served_uid), found.index,
+                static_cast<unsigned long long>(found_uid));
+    std::fflush(stdout);
+}
+
+void Rasterizer::DispatchBindReport() {
+    namespace D = BbEngine::GxDispatchBind;
+    const u64 frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
+    if (frame < dispatch_bind_frame) {
+        return;
+    }
+    dispatch_bind_frame = frame + BbEngine::GxWholeStageB::kReportFrames;
+    D::Counts window = dispatch_bind_counts;
+    for (u32 p = 0; p < D::kPaths; ++p) {
+        window.paths[p] -= dispatch_bind_shown.paths[p];
+    }
+    window.served -= dispatch_bind_shown.served;
+    window.checked -= dispatch_bind_shown.checked;
+    window.differ -= dispatch_bind_shown.differ;
+    dispatch_bind_shown = dispatch_bind_counts;
+    BbEngine::Batch::Explain(dispatch_bind_step, D::WhyUnchecked(dispatch_bind_counts));
+    char line[1024];
+    const std::size_t used = D::FormatLine(line, sizeof line, int(BbEngine::ProofBox::Live(dispatch_bind)),
+                                           dispatch_bind_off.load(std::memory_order_relaxed), window);
+    std::printf("%.*s (%u frames)\n", int(used), line, BbEngine::GxWholeStageB::kReportFrames);
+}
+
+void Rasterizer::NoteDispatchHeld(BbEngine::DispatchCensus::Row& row, VideoCore::ImageId image_id) {
+    const auto& image = texture_cache.GetImage(image_id);
+    const u64 held = BbEngine::GxObjects::HeldAt(image.info.guest_address).uid;
+    ++row.held[BbEngine::DispatchCensus::HeldOf(held, texture_cache.ImageUid(image_id))];
+}
+
+void Rasterizer::DispatchCensusReport() {
+    namespace Census = BbEngine::DispatchCensus;
+    const bool boxed = !BbStats::enabled;
+    if (boxed && dispatch_census_tsc && !BbEngine::ProofBox::Closed()) {
+        return;
+    }
+    const u64 frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
+    if (!boxed && frame < dispatch_census_frame) {
+        return;
+    }
+    dispatch_census_frame = frame + BbEngine::GxWholeStageB::kReportFrames;
+    const u64 tsc = __rdtsc();
+    const auto now = std::chrono::steady_clock::now();
+    const double us = std::chrono::duration<double, std::micro>(now - dispatch_census_time).count();
+    const double cycles_per_us = dispatch_census_tsc && us > 0.0 ? double(tsc - dispatch_census_tsc) / us : 0.0;
+    dispatch_census_tsc = tsc;
+    dispatch_census_time = now;
+    if (cycles_per_us <= 0.0) {
+        dispatch_census->Clear();
+        return;
+    }
+    std::array<Census::Row, Census::kTop> top;
+    const std::size_t rows = dispatch_census->Top(top);
+    for (std::size_t i = 0; i < rows; ++i) {
+        char line[1024];
+        const std::size_t used = Census::FormatRow(line, sizeof line, top[i], cycles_per_us);
+        if (boxed) {
+            std::printf("%.*s (proof window, %.0f s)\n", int(used), line, us / 1e6);
+        } else {
+            std::printf("%.*s (%u frames)\n", int(used), line, BbEngine::GxWholeStageB::kReportFrames);
+        }
+    }
+    if (const u64 dropped = dispatch_census->Dropped()) {
+        std::printf("Dispatch census: %llu dispatches of shaders past the %u the table holds were not counted\n",
+                    static_cast<unsigned long long>(dropped), Census::kRows);
+    }
+    if (boxed) {
+        std::printf("Dispatch census: proof window closed, the census stops (BB_FRAME_STATS=1 keeps it on)\n");
+        dispatch_census.reset();
+        return;
+    }
+    dispatch_census->Clear();
 }
 
 void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
@@ -4171,7 +5349,24 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         return;
     }
 
-    if (!BindResources(pipeline)) {
+    u64 census_start = 0;
+    if (dispatch_census) [[unlikely]] {
+        dc.dispatch_row = dispatch_census->At(cs.pgm_hash);
+        census_start = __rdtsc();
+    }
+    const bool bound = BindResources(pipeline);
+    if (auto* row = dc.dispatch_row) [[unlikely]] {
+        ++row->dispatches;
+        row->cycles[BbEngine::DispatchCensus::Bind] += __rdtsc() - census_start;
+        dc.dispatch_row = nullptr;
+    }
+    if (dispatch_census) [[unlikely]] {
+        DispatchCensusReport();
+    }
+    if (dispatch_bind != BbEngine::GxDispatchBind::Off) [[unlikely]] {
+        DispatchBindReport();
+    }
+    if (!bound) {
         return;
     }
 
@@ -4222,6 +5417,12 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     }
     const u32 srt_faults = Shader::Info::srt_walk_faults;
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+    if (BbEngine::GxDispatchTokens::Comparing()) [[unlikely]] {
+        NoteDispatchReads(pipeline);
+    }
+    if (BbEngine::GxCopyTokens::Comparing()) [[unlikely]] {
+        NoteCopyPartner(pipeline);
+    }
     if (!pipeline || Shader::Info::srt_walk_faults != srt_faults) {
         return;
     }
@@ -4293,8 +5494,9 @@ std::pair<vk::Buffer, u64> Rasterizer::ClampDispatchArgs(const VideoCore::Buffer
     }
     const std::array<u32, 4> push{pipe.limit[0], pipe.limit[1], pipe.limit[2],
                                   static_cast<u32>((offset - src_offset) / sizeof(u32))};
-    scheduler.Record([src = buffer->Handle(), dst = stream.Handle(), src_offset, src_size,
-                      dst_offset = *slot, push](vk::CommandBuffer cmdbuf) {
+    scheduler.RecordCrumb({.name = "indirect clamp"}, [src = buffer->Handle(), dst = stream.Handle(),
+                                                       src_offset, src_size, dst_offset = *slot,
+                                                       push](vk::CommandBuffer cmdbuf) {
         const std::array<vk::DescriptorBufferInfo, 2> infos{{
             {src, src_offset, src_size},
             {dst, dst_offset, 4 * sizeof(u32)},
@@ -4337,10 +5539,17 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
 
     const auto [buffer, base] = buffer_cache.ObtainBuffer(address + offset, size, false);
     dc.needs_barrier |= runtime.IsBufferAccessed(buffer, base, size);
+    const auto step_crumb = [this](const char* name) {
+        if (Breadcrumbs::Enabled()) {
+            scheduler.RecordCrumb({.name = name}, [](vk::CommandBuffer) {});
+        }
+    };
+    step_crumb("indirect dispatch: its uploads and copies");
 
     if (dc.needs_barrier) {
         runtime.FlushBarriers();
     }
+    step_crumb("indirect dispatch: its barrier");
 
     scheduler.EndRendering();
     // bbport: the counts clamped before the game's pipeline and descriptors are bound (the clamp
@@ -4489,6 +5698,7 @@ bool Rasterizer::OcclusionUnsubmitted() const {
 }
 
 void Rasterizer::OcclusionSubmissionStart() {
+    ConstantsSubmissionStart();
     if (!occlusion || !occlusion->predication_open) {
         return;
     }
@@ -4674,7 +5884,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
                                                     ->GetStage(Shader::SwStage::Vertex)
                                                     .pgm_hash));
     if (dc.ui_movie_draw) {
-        const auto& blend = Regs().blend_control[0];
+        const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::BindResources);
+        const auto& blend = fields ? fields->blend_control[0] : Regs().blend_control[0];
         // Weighted by the texel's alpha, a transparent gap adds nothing.
         dc.ui_additive = blend.enable &&
                       blend.color_dst_factor == AmdGpu::BlendControl::BlendFactor::One &&
@@ -4684,6 +5895,9 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         std::popcount(static_cast<const GraphicsPipeline*>(pipeline)->GetGraphicsKey().mrt_mask &
                       0xff) >= 5) {
         dc.sampler_lod_bias = upscaler->SceneMipBias();
+        if (presolve_mode != BbEngine::Presolve::Off) {
+            presolve_scene_bias.store(std::bit_cast<u32>(dc.sampler_lod_bias), std::memory_order_relaxed);
+        }
         static float reported = 0.0f;
         if (dc.sampler_lod_bias != reported) {
             reported = dc.sampler_lod_bias;
@@ -5045,10 +6259,38 @@ void Rasterizer::ResolveVertexBuffersRegister(const GraphicsPipeline* pipeline,
 
     VertexInputs<std::pair<const VideoCore::Buffer*, u64>> sealed;
     VertexInputs<u8> stream_sealed;
-    const bool own_tried = own_buffers_mode != BbEngine::Batch::Off && BbEngine::GxObjects::SealingOn() &&
+    const bool by_handle = buffer_handles != BbEngine::GxBufferHandles::Off && !buffer_handles_stopped &&
+                           !dc.packet_vhandles.empty() && !FrameCapture::Active();
+    const bool own_tried = !by_handle && own_buffers_mode != BbEngine::Batch::Off && BbEngine::GxObjects::SealingOn() &&
                            !FrameCapture::Active() && buffer_cache.MemoAllowed();
-    bool all_sealed = own_tried;
+    bool all_sealed = own_tried || by_handle;
     u32 sealed_streams = 0, memory_streams = 0;
+    const auto handle_of = [&](const AmdGpu::Buffer& buffer) -> u64 {
+        for (u32 j = 0; j < dc.packet_vsharps.size() && j < dc.packet_vhandles.size(); ++j) {
+            if (dc.packet_vsharps[j].base_address == buffer.base_address) {
+                return dc.packet_vhandles[j];
+            }
+        }
+        return 0;
+    };
+    for (const auto& buffer : guest_buffers) {
+        if (!by_handle) {
+            break;
+        }
+        if (buffer.base_address == 0 || buffer.GetSize() == 0) {
+            sealed.emplace_back(nullptr, 0);
+            stream_sealed.push_back(0);
+            continue;
+        }
+        ++memory_streams;
+        const VideoCore::Buffer* found = nullptr;
+        u64 offset = 0;
+        const bool hit = BindByHandle(true, handle_of(buffer), buffer.base_address, buffer.GetSize(), found, offset);
+        sealed.emplace_back(hit ? found : nullptr, hit ? offset : 0);
+        stream_sealed.push_back(hit ? 1 : 0);
+        sealed_streams += hit ? 1u : 0u;
+        all_sealed = all_sealed && hit;
+    }
     if (census) {
         BbEngine::VertexCensus::Count(CensusMemo(), BbEngine::VertexCensus::Gates +
                                                         OwnBuffersGate(own_buffers_mode, buffer_cache));
@@ -5081,7 +6323,7 @@ void Rasterizer::ResolveVertexBuffersRegister(const GraphicsPipeline* pipeline,
         BbEngine::VertexCensus::Count(CensusMemo(), all_sealed ? BbEngine::VertexCensus::SealedDraws
                                                                : BbEngine::VertexCensus::UnsealedDraws);
     }
-    if (all_sealed && own_buffers_mode == BbEngine::Batch::On) {
+    if (all_sealed && (by_handle || own_buffers_mode == BbEngine::Batch::On)) {
         for (std::size_t i = 0; i < guest_buffers.size(); ++i) {
             const auto& buffer = guest_buffers[i];
             v.host_buffers.emplace_back(sealed[i].first ? sealed[i].first->Handle() : vk::Buffer{});
@@ -5099,7 +6341,8 @@ void Rasterizer::ResolveVertexBuffersRegister(const GraphicsPipeline* pipeline,
     namespace Plan = BbEngine::StreamPlan;
     static_assert(u8(Plan::Mode::Off) == BbEngine::Batch::Off && u8(Plan::Mode::On) == BbEngine::Batch::On &&
                   u8(Plan::Mode::Compare) == BbEngine::Batch::Compare);
-    const bool split = Plan::Split(Plan::Mode(own_buffers_mode), sealed_streams, memory_streams, whole_b.draw_carried);
+    const bool split = Plan::Split(by_handle ? Plan::Mode::On : Plan::Mode(own_buffers_mode), sealed_streams, memory_streams,
+                                   whole_b.draw_carried);
     const bool use_ready = Plan::UseReady(ready != nullptr, split);
     if (split) {
         ++sealed_split_draws;
@@ -5383,6 +6626,11 @@ std::pair<const VideoCore::Buffer*, u64> Rasterizer::BindVertexRange(u64 key, VA
         const char* env = std::getenv("LANTERN_RANGE_BINDS");
         return env && env[0] == '1';
     }();
+    if (range_by_object != BbEngine::RangeByObject::Off && !FrameCapture::Active()) {
+        if (const auto bound = BindRangeByObject(key, base, size); bound.first) {
+            return bound;
+        }
+    }
     if (BbEngine::GxWholeBinds::ObjectBind(key, BbEngine::GxRecords::BindsByObject())) {
         return BindByObject(key, base, size);
     }
@@ -5394,6 +6642,63 @@ std::pair<const VideoCore::Buffer*, u64> Rasterizer::BindVertexRange(u64 key, VA
         return BindVertexMemo(base, size);
     }
     return buffer_cache.ObtainBuffer(base, u32(size), false);
+}
+
+namespace {
+struct RangeCache {
+    VideoCore::BufferCache& cache;
+
+    bool Allowed() const {
+        return cache.MemoAllowed();
+    }
+    u64 Structure() const {
+        return cache.StructureGeneration();
+    }
+    u64 Uploads() const {
+        return VideoCore::BufferCache::obtain_paths[5];
+    }
+    std::pair<const void*, u64> Obtain(VAddr base, u64 size) {
+        const auto found = cache.ObtainBuffer(base, u32(size), false);
+        return {found.first, found.second};
+    }
+    bool CpuWritten(VAddr base, u64 size) const {
+        return !cache.StillClean(base, size, false);
+    }
+    bool CopiedWhenBound(VAddr base, u64 size) const {
+        return cache.CopiedWhenBound(base, size);
+    }
+    bool InPlace(VAddr base, u64 size) const {
+        return cache.InPlaceRange(base, size);
+    }
+    bool Persistent(const void* buffer) const {
+        return cache.Persistent(static_cast<const VideoCore::Buffer*>(buffer));
+    }
+    void NoteBound(VAddr base, u64 size) {
+        cache.NoteBound(base, size);
+    }
+};
+}
+
+std::pair<const VideoCore::Buffer*, u64> Rasterizer::BindRangeByObject(u64 key, VAddr base, u64 size) {
+    namespace Range = BbEngine::RangeByObject;
+    RangeCache cache{buffer_cache};
+    auto& entry = (*range_by_object_entries)[Range::SlotOf(base, size)];
+    const Range::Outcome got = Range::Resolve(BbEngine::ProofBox::Live(range_by_object), entry, range_by_object_tally, cache, key, base, size);
+    if (got.checked) {
+        if (range_by_object_step) {
+            BbEngine::Batch::Note(range_by_object_step, !got.differ);
+        }
+        if (got.differ) {
+            Range::RecordFirst(Range::g_totals, got.difference);
+        }
+    }
+    if (range_by_object_tally.Due()) {
+        Range::Publish(range_by_object_tally, Range::g_totals);
+    }
+    if (got.use == Range::Use::Fallback) {
+        return {nullptr, 0};
+    }
+    return {static_cast<const VideoCore::Buffer*>(got.buffer), got.offset};
 }
 
 std::pair<const VideoCore::Buffer*, u64> Rasterizer::BindVertexMemo(VAddr base, u64 size) {
@@ -5482,6 +6787,350 @@ void CountIndexData(VAddr address, u64 size, BbEngine::VertexCensus::Path path, 
 }
 } // namespace
 
+namespace {
+struct SealedIndexCache {
+    VideoCore::BufferCache& cache;
+
+    bool Allowed() const {
+        return cache.MemoAllowed();
+    }
+    u64 Structure() const {
+        return cache.StructureGeneration();
+    }
+    bool Valid(u32 id, u32 generation) const {
+        return BbEngine::GxObjects::SealedValid(id, generation);
+    }
+    bool Find(VAddr address, u64 size, BbEngine::GxIndexHandle::Seal& seal) const {
+        return BbEngine::GxObjects::SealedFind(address, size, &seal.id, &seal.generation, &seal.base, &seal.bytes);
+    }
+    std::pair<const void*, u64> ObtainPersistent(VAddr base, u64 bytes) {
+        const auto found = cache.ObtainPersistent(base, u32(bytes));
+        return {found.first, found.second};
+    }
+    std::pair<const void*, u64> Obtain(VAddr address, u64 size) {
+        const auto found = cache.ObtainBuffer(address, u32(size), false);
+        return {found.first, found.second};
+    }
+    u64 Uploads() const {
+        return VideoCore::BufferCache::obtain_paths[5];
+    }
+    bool CpuWritten(VAddr address, u64 size) const {
+        return !cache.StillClean(address, size, false);
+    }
+    u64 GuestHash(VAddr address, u64 size) const {
+        return XXH3_64bits(reinterpret_cast<const void*>(address), size);
+    }
+    bool Persistent(const void* buffer) const {
+        return cache.Persistent(static_cast<const VideoCore::Buffer*>(buffer));
+    }
+    u64 Room(const void* buffer, u64 offset) const {
+        const u64 bytes = static_cast<const VideoCore::Buffer*>(buffer)->SizeBytes();
+        return offset < bytes ? bytes - offset : 0;
+    }
+    void NoteBound(VAddr address, u64 size) {
+        cache.NoteBound(address, size);
+    }
+};
+} // namespace
+
+namespace {
+struct HandleBufferCache {
+    VideoCore::BufferCache& cache;
+
+    bool Allowed() const {
+        return cache.MemoAllowed();
+    }
+    u64 Structure() const {
+        return cache.StructureGeneration();
+    }
+    bool Valid(u32 id, u32 generation) const {
+        return BbEngine::GxObjects::SealedValid(id, generation);
+    }
+    bool Describe(u32 id, u32 generation, u64& base, u64& bytes) const {
+        return BbEngine::GxObjects::SealedDescribe(id, generation, &base, &bytes);
+    }
+    std::pair<const void*, u64> ObtainPersistent(VAddr base, u64 bytes) {
+        const auto found = cache.ObtainPersistent(base, u32(bytes));
+        return {found.first, found.second};
+    }
+    bool Persistent(const void* buffer) const {
+        return cache.Persistent(static_cast<const VideoCore::Buffer*>(buffer));
+    }
+    u64 Hash(VAddr base, u64 bytes) const {
+        return XXH3_64bits(reinterpret_cast<const void*>(base), bytes);
+    }
+};
+} // namespace
+
+bool Rasterizer::BindByHandle(bool vertex, u64 handle, VAddr address, u64 bytes, const VideoCore::Buffer*& buffer,
+                              u64& offset) {
+    namespace Handles = BbEngine::GxBufferHandles;
+    HandleBufferCache cache{buffer_cache};
+    const Handles::Mode mode = BbEngine::ProofBox::Live(buffer_handles);
+    const Handles::Outcome got =
+        Handles::Resolve(mode, *buffer_handle_table, buffer_handle_tally, cache, vertex, handle, address, bytes);
+    if (buffer_handle_tally.Due()) {
+        Handles::Publish(buffer_handle_tally, Handles::g_totals);
+    }
+    if (got.checked && buffer_handles_step) {
+        BbEngine::Batch::Note(buffer_handles_step, !got.differ);
+    }
+    if (got.differ) {
+        Handles::RecordFirst(Handles::g_totals, got.difference);
+        buffer_handles_stopped = mode == Handles::On;
+    }
+    if (got.use == Handles::Use::Fallback) {
+        return false;
+    }
+    buffer = static_cast<const VideoCore::Buffer*>(got.buffer);
+    offset = got.offset;
+    Dc().needs_barrier |= runtime.IsBufferAccessed(buffer, offset, bytes);
+    return true;
+}
+
+void Rasterizer::NoteHomes(BbEngine::GxConstantHomes::Tally& tally, BbEngine::GxConstantHomes::Counter counter) {
+    tally.Note(counter);
+    if (tally.Due()) {
+        BbEngine::GxConstantHomes::Publish(tally, BbEngine::GxConstantHomes::g_totals);
+    }
+}
+
+void Rasterizer::CheckHome(u32 handle, VAddr address, u64 size, bool plain) {
+    namespace Homes = BbEngine::GxConstantHomes;
+    const Homes::Home* home = homes->Bindable(handle);
+    if (!home) {
+        NoteHomes(homes_tally_a, Homes::CheckNoHome);
+        return;
+    }
+    const u64 memory_base = home->memory;
+    const u32 bytes = home->bytes;
+    if (!plain || !memory->IsValidGpuMapping(address, size) || !memory->IsValidGpuMapping(memory_base, bytes)) {
+        NoteHomes(homes_tally_a, Homes::CheckSkipped);
+        return;
+    }
+    const auto guest = [&](u64 from, u64 n, u8* to) { memory->CopySparseMemory(from, to, n); };
+    const auto hash = [](const void* data, u64 n) { return XXH3_64bits(data, n); };
+    Homes::Difference difference;
+    const Homes::Counter got = Homes::Check(*home_mirrors->At(Homes::HandleIndex(handle)), handle, memory_base, bytes, address, size,
+                                            reinterpret_cast<const void*>(address), guest, hash, &difference);
+    if ((got == Homes::CheckSame || got == Homes::CheckPast || got == Homes::CheckDiffer) && constant_homes_step) {
+        BbEngine::Batch::Note(constant_homes_step, got != Homes::CheckDiffer);
+    }
+    if (got == Homes::CheckDiffer) {
+        Homes::RecordFirst(Homes::g_totals, difference);
+    }
+    NoteHomes(homes_tally_a, got);
+}
+
+void Rasterizer::HomesCopyIn(VAddr dst, u32 num_bytes, const void* source, bool fill, u32 value) {
+    namespace Homes = BbEngine::GxConstantHomes;
+    u32 handle = 0;
+    const Homes::Meet meet = homes->Find(dst, num_bytes, &handle);
+    if (meet == Homes::Meet::None) {
+        return;
+    }
+    if (meet == Homes::Meet::Straddle) {
+        homes->EndOver(dst, num_bytes, Homes::Edge, Homes::g_frames.load(std::memory_order_relaxed));
+        NoteHomes(homes_tally_a, Homes::CopyStraddle);
+        return;
+    }
+    BbEngine::GxObjects::HomesCopyWindow(dst, num_bytes);
+    homes->NoteWritten(handle);
+    const Homes::Home* home = homes->Bindable(handle);
+    if (constant_homes != Homes::Compare || !home || !memory->IsValidGpuMapping(home->memory, home->bytes)) {
+        NoteHomes(homes_tally_a, Homes::CopyIn);
+        return;
+    }
+    const auto guest = [&](u64 from, u64 n, u8* to) { memory->CopySparseMemory(from, to, n); };
+    Homes::Mirror& mirror = *home_mirrors->At(Homes::HandleIndex(handle));
+    NoteHomes(homes_tally_a, fill ? Homes::FillInto(mirror, handle, home->memory, home->bytes, dst, num_bytes, value, guest)
+                                  : Homes::CopyInto(mirror, handle, home->memory, home->bytes, dst, num_bytes, source, guest));
+}
+
+void Rasterizer::HomesWrittenOnGpu(VAddr dst, u64 num_bytes) {
+    namespace Homes = BbEngine::GxConstantHomes;
+    if (homes->EndOver(dst, num_bytes, Homes::Edge, Homes::g_frames.load(std::memory_order_relaxed))) {
+        NoteHomes(homes_tally_a, Homes::CopyOnGpu);
+    }
+}
+
+const VideoCore::Buffer* Rasterizer::HomeBlock(u32 block) {
+    if (block >= BbEngine::GxConstantHomes::kMaxBlocks) {
+        return nullptr;
+    }
+    if (block >= home_blocks.size()) {
+        home_blocks.resize(block + 1);
+    }
+    if (!home_blocks[block]) {
+        home_blocks[block] = std::make_unique<VideoCore::Buffer>(instance, 0, BbEngine::GxConstantHomes::kBlockBytes,
+                                                                 VideoCore::MemoryType::DeviceLocal, "GX constant homes");
+    }
+    return home_blocks[block].get();
+}
+
+bool Rasterizer::UploadHome(const BbEngine::GxConstantHomes::Decision& decision) {
+    const VideoCore::Buffer* block = HomeBlock(decision.block);
+    if (!block || !memory->IsValidGpuMapping(decision.memory, decision.bytes)) {
+        return false;
+    }
+    auto& stream = buffer_cache.GetStreamBuffer();
+    const auto [data, at] = stream.Map(decision.bytes, 4);
+    if (!data) {
+        return false;
+    }
+    memory->CopySparseMemory(decision.memory, data, decision.bytes);
+    stream.Commit();
+    const vk::BufferCopy copy = {.srcOffset = at, .dstOffset = decision.home_offset, .size = decision.bytes};
+    runtime.CopyBuffer(&stream, block, std::span{&copy, 1});
+    return true;
+}
+
+std::pair<vk::Buffer, u64> Rasterizer::BindRingHome(const RingBinding& ring, u64 alignment) {
+    namespace Homes = BbEngine::GxConstantHomes;
+    auto& dc = Dc();
+    const u32 handle = Homes::RingHandle(ring.offset);
+    Homes::Upload& up = *home_uploads->At(Homes::HandleIndex(handle));
+    Homes::Decision decision = Homes::Decide(*homes, up, handle, ring.address, ring.size, alignment, scheduler.IsRendering());
+    const VideoCore::Buffer* block = decision.use != Homes::Use::Fallback ? HomeBlock(decision.block) : nullptr;
+    if (decision.use != Homes::Use::Fallback && !block) {
+        decision.use = Homes::Use::Fallback;
+        decision.why = Homes::FallUnmapped;
+    }
+    if (decision.use == Homes::Use::Upload) {
+        if (UploadHome(decision)) {
+            Homes::Uploaded(up, decision);
+        } else {
+            decision.use = Homes::Use::Fallback;
+            decision.why = Homes::FallUnmapped;
+        }
+    }
+    if (decision.queue) {
+        home_queue.push_back(handle);
+    }
+    NoteHomes(homes_tally_b, decision.why);
+    if (decision.use != Homes::Use::Fallback) {
+        dc.bound_buffers.emplace_back(block, decision.offset, ring.size, false);
+        dc.needs_barrier |= runtime.IsBufferAccessed(block, decision.offset, ring.size);
+        return {block->Handle(), decision.offset};
+    }
+    auto& stream = buffer_cache.GetStreamBuffer();
+    const auto [data, at] = stream.Map(ring.size, alignment);
+    ASSERT_MSG(data, "no stream buffer space for a constant buffer's home fallback");
+    memory->CopySparseMemory(ring.address, data, ring.size);
+    stream.Commit();
+    return {stream.Handle(), at};
+}
+
+void Rasterizer::FlushHomes() {
+    namespace Homes = BbEngine::GxConstantHomes;
+    if (home_queue.empty() || !home_uploads) {
+        home_queue.clear();
+        return;
+    }
+    scheduler.EndRendering();
+    for (const u32 handle : home_queue) {
+        Homes::Upload& up = *home_uploads->At(Homes::HandleIndex(handle));
+        if (up.handle != handle || !up.queued) {
+            continue;
+        }
+        up.queued = false;
+        const Homes::Home* home = homes->Bindable(handle);
+        if (!home) {
+            continue;
+        }
+        const Homes::Decision decision = Homes::Decide(*homes, up, handle, home->memory, home->bytes, 0, false);
+        if (decision.use == Homes::Use::Upload && UploadHome(decision)) {
+            Homes::Uploaded(up, decision);
+        }
+    }
+    home_queue.clear();
+    NoteHomes(homes_tally_b, Homes::Flushes);
+}
+
+void Rasterizer::IndexCoverageAtClose() {
+    namespace Handle = BbEngine::GxIndexHandle;
+    const auto now = std::chrono::steady_clock::now();
+    if (index_coverage_start == std::chrono::steady_clock::time_point{}) {
+        index_coverage_start = now;
+    }
+    if (!BbEngine::ProofBox::Closed()) {
+        return;
+    }
+    index_coverage_written = true;
+    Handle::Publish(index_handle_tally, Handle::g_totals);
+    Handle::Counts since_start{};
+    const Handle::Counts all = Handle::Take(Handle::g_totals, since_start);
+    char line[1024];
+    Handle::Format(line, sizeof(line), Handle::Compare, all, BbEngine::GxObjects::SealsRefreshed(),
+                   std::chrono::duration<double>(now - index_coverage_start).count());
+    std::printf("%s (proof window)\n", line);
+    std::fflush(stdout);
+}
+
+namespace {
+void CaptureIndex(const BbEngine::GxIndexHandle::Outcome& got) {
+    const auto& d = got.difference;
+    BbEngine::ProofCapture::IndexEvent e{};
+    e.address = d.address;
+    e.size = d.size;
+    e.seal_base = d.seal.base;
+    e.seal_bytes = d.seal.bytes;
+    e.bound = reinterpret_cast<u64>(d.bound);
+    e.bound_offset = d.bound_offset;
+    e.bound_room = d.bound_room;
+    e.old_buffer = d.old_path.persistent ? reinterpret_cast<u64>(d.old_path.buffer) : 0;
+    e.old_offset = d.old_path.persistent ? d.old_path.offset : 0;
+    e.hashed_address = got.hashed.address;
+    e.hashed_size = got.hashed.size;
+    e.prior_hash = got.hashed.prior;
+    e.hash = got.hashed.now;
+    e.seal_id = d.seal.id;
+    e.seal_generation = d.seal.generation;
+    e.use = u8(got.use);
+    e.why = u8(got.why);
+    e.persistent = d.old_path.persistent;
+    e.uploaded = d.old_path.uploaded;
+    e.stale = d.old_path.stale;
+    e.game_differ = got.differ;
+    BbEngine::ProofCapture::Note(BbEngine::ProofCapture::Kind::Index, BbEngine::ProofCapture::Bytes(e));
+}
+}
+
+bool Rasterizer::IndexByHandle(VAddr address, u32 bytes, vk::IndexType type) {
+    namespace Handle = BbEngine::GxIndexHandle;
+    static const bool census = BbEngine::VertexCensus::On();
+    SealedIndexCache cache{buffer_cache};
+    auto& entry = (*index_handle_entries)[Handle::SlotOf(address)];
+    const Handle::Outcome got = Handle::Resolve(BbEngine::ProofBox::Live(index_handle), entry, index_handle_tally, cache, address, bytes);
+    if (got.checked && BbEngine::ProofCapture::On()) [[unlikely]] {
+        CaptureIndex(got);
+    }
+    if (index_handle_tally.Due()) {
+        Handle::Publish(index_handle_tally, Handle::g_totals);
+    }
+    if (index_handle == Handle::Compare && !BbStats::enabled && !index_coverage_written) [[unlikely]] {
+        IndexCoverageAtClose();
+    }
+    if (got.checked && index_handle_step) {
+        BbEngine::Batch::Note(index_handle_step, !got.differ);
+    }
+    if (got.differ) {
+        Handle::RecordFirst(Handle::g_totals, got.difference);
+        index_handle_stopped = BbEngine::ProofBox::Live(index_handle) == Handle::On;
+    }
+    if (got.use == Handle::Use::Fallback) {
+        return false;
+    }
+    const auto* buffer = static_cast<const VideoCore::Buffer*>(got.buffer);
+    auto& dc = Dc();
+    dc.needs_barrier |= runtime.IsBufferAccessed(buffer, got.offset, bytes);
+    dc.index_bind = {buffer->Handle(), got.offset, type};
+    if (census) {
+        CountIndexData(address, bytes, CensusPath(buffer_cache, buffer), buffer_cache.StructureGeneration(), true);
+    }
+    return true;
+}
+
 void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
     static const bool census = BbEngine::VertexCensus::On();
     auto& dc = Dc();
@@ -5489,14 +7138,34 @@ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
     const auto& regs = Regs();
 
     // Figure out index type and size.
-    const bool is_index16 = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16;
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::ResolveIndexBuffer);
+    const auto& index_buffer_type = fields ? fields->index_buffer_type : regs.index_buffer_type;
+    const auto& index_base = fields ? fields->index_base_address : regs.index_base_address;
+    const bool is_index16 = index_buffer_type.index_type == AmdGpu::IndexType::Index16;
     const vk::IndexType index_type = is_index16 ? vk::IndexType::eUint16 : vk::IndexType::eUint32;
     const u32 index_size = is_index16 ? sizeof(u16) : sizeof(u32);
     const VAddr index_address =
-        regs.index_base_address.Address<VAddr>() + index_offset * index_size;
+        index_base.Address<VAddr>() + index_offset * index_size;
 
     // Bind index buffer.
     const u32 index_buffer_size = regs.num_indices * index_size;
+    if (buffer_handles != BbEngine::GxBufferHandles::Off && !buffer_handles_stopped && index_buffer_size &&
+        !FrameCapture::Active()) {
+        const VideoCore::Buffer* bound = nullptr;
+        u64 bound_offset = 0;
+        if (BindByHandle(false, dc.packet_index_handle, index_address, index_buffer_size, bound, bound_offset)) {
+            dc.index_bind = {bound->Handle(), bound_offset, index_type};
+            if (census) {
+                CountIndexData(index_address, index_buffer_size, CensusPath(buffer_cache, bound),
+                               buffer_cache.StructureGeneration(), true);
+            }
+            return;
+        }
+    }
+    if (index_handle != BbEngine::GxIndexHandle::Off && !index_handle_stopped && index_buffer_size &&
+        !FrameCapture::Active() && IndexByHandle(index_address, index_buffer_size, index_type)) {
+        return;
+    }
     if (whole_b.draw_carried && dc.packet_index_key && index_buffer_size && !census &&
         own_buffers_mode != BbEngine::Batch::On && !FrameCapture::Active()) [[unlikely]] {
         WholeIndexBind(index_address, index_buffer_size, index_type);
@@ -5699,7 +7368,7 @@ namespace {
 // size, written or read, where the data is (in place: the game's memory over PCIe on a discrete
 // GPU; VRAM; partly), how often; printed every 5 s.
 void TraceShaderBinding(const Shader::Info& stage, VAddr addr, u64 size, bool written,
-                        bool in_place, bool any_in_place) {
+                        const VideoCore::BufferCache& cache) {
     static const std::vector<u64> hashes = [] {
         std::vector<u64> out;
         const char* env = std::getenv("BB_TRACE_SHADER");
@@ -5713,6 +7382,8 @@ void TraceShaderBinding(const Shader::Info& stage, VAddr addr, u64 size, bool wr
     if (hashes.empty() || std::ranges::find(hashes, stage.pgm_hash) == hashes.end()) {
         return;
     }
+    const bool in_place = cache.IsInPlace(addr, size);
+    const bool any_in_place = cache.IsAnyInPlace(addr, size);
     struct Key {
         u64 hash, addr, size;
         bool written;
@@ -5767,9 +7438,13 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 dc.push_data.AddOffset(binding.buffer, 0);
             }
             ubo_stats.ring += desc.is_uniform ? 1 : 0;
-            dc.buffer_infos.emplace_back(constant_ring->Handle(), ring->offset,
-                                      desc.is_uniform ? std::min<u64>(ring->size, max_uniform_range)
-                                                      : u64(ring->size));
+            const u64 ring_range = desc.is_uniform ? std::min<u64>(ring->size, max_uniform_range) : u64(ring->size);
+            if (BbEngine::GxConstantHomes::IsRingHome(ring->offset)) {
+                const auto [home_buffer, home_offset] = BindRingHome(*ring, desc.is_uniform ? uniform_alignment : alignment);
+                dc.buffer_infos.emplace_back(home_buffer, home_offset, ring_range);
+            } else {
+                dc.buffer_infos.emplace_back(constant_ring->Handle(), ring->offset, ring_range);
+            }
         } else if (desc.IsSpecial()) {
             if (desc.buffer_type == Shader::BufferType::GdsBuffer) {
                 const auto* gds_buf = buffer_cache.GetGdsBuffer();
@@ -5793,7 +7468,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             } else if (desc.buffer_type == Shader::BufferType::ClipPlanes) {
                 // Permutations compiled without enabled planes never read the buffer, so the
                 // declared binding is satisfied with a null descriptor instead of a copy.
-                if (Regs().clipper_control.user_clip_plane_enable == 0) {
+                const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::BindBuffers);
+                const auto& clipper = fields ? fields->clipper_control : Regs().clipper_control;
+                if (clipper.user_clip_plane_enable == 0) {
                     dc.buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
                 } else {
                     auto& vk_buffer = buffer_cache.GetStreamBuffer();
@@ -5901,9 +7578,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     : memo_read ? BindVertexMemo(vsharp.base_address, size)
                                 : buffer_cache.ObtainBuffer(vsharp.base_address, size, desc.is_written,
                                                             desc.is_formatted);
-                TraceShaderBinding(stage, vsharp.base_address, size, desc.is_written,
-                                   buffer_cache.IsInPlace(vsharp.base_address, size),
-                                   buffer_cache.IsAnyInPlace(vsharp.base_address, size));
+                TraceShaderBinding(stage, vsharp.base_address, size, desc.is_written, buffer_cache);
                 // bbport: a uniform buffer's offset follows the uniform alignment (64 on NVIDIA);
                 // the shader adds the remainder (push data, at most 255 bytes).
                 const u64 offset_aligned =
@@ -6191,7 +7866,46 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         local.num_images = static_cast<u32>(stage.images.size());
         images = &local;
     }
+    namespace Bind = BbEngine::GxTextureBind;
+    const Bind::Mode object_mode = TextureObjectMode(stage, images, on_helper);
+    bool objects_judged = false;
+    if (object_mode != Bind::Off) {
+        auto& judged = texture_object_judged;
+        judged.start = object_mode == Bind::Compare ? __rdtsc() : 0;
+        objects_judged = JudgeTextureObjects(stage, *images, judged);
+        if (objects_judged && object_mode == Bind::On) {
+            ApplyTextureObjects(stage, judged);
+            CompareTextureViews(stage, first_image_idx);
+            for (u32 i = 0; i < stage.images.size(); ++i) {
+                auto& set_write = dc.set_writes[write_index++];
+                set_write.dstSet = VK_NULL_HANDLE;
+                set_write.dstBinding = binding.unified++;
+                set_write.dstArrayElement = 0;
+                set_write.descriptorCount = 1;
+                set_write.descriptorType = vk::DescriptorType::eSampledImage;
+                set_write.pImageInfo = &dc.image_infos[first_image_idx + i];
+            }
+            BindSamplers(stage, prepared, binding, write_index, false);
+            return;
+        }
+        texture_object_collect = true;
+        for (u32 i = 0; i < stage.images.size(); ++i) {
+            texture_object_facts[i].filled = false;
+        }
+    }
+    const auto finish_objects = [&] {
+        if (object_mode == Bind::Off) {
+            return;
+        }
+        texture_object_collect = false;
+        CompareTextureViews(stage, first_image_idx);
+        if (objects_judged) {
+            CompareTextureObjects(stage, *images, first_image_idx, texture_object_judged);
+        }
+        SettleTextureObjects(stage, *images);
+    };
     if (!on_helper && BindTexturesFromSet(stage, images, first_image_idx, barrier, set_slot)) {
+        finish_objects();
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
             auto& set_write = dc.set_writes[write_index++];
@@ -6206,6 +7920,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         return;
     }
     BB_SECTION(TexFull);
+    BbEngine::DispatchCensus::Row* const census_row = on_helper ? nullptr : dc.dispatch_row;
     BbSections::Scope empty_scope{stage.images.empty() ? BbSections::TexFullEmpty : BbSections::Count};
     BbSections::KeyScope full_by_shader{BbSections::tex_full_by_shader, stage.pgm_hash};
     if (!stage.images.empty()) {
@@ -6234,6 +7949,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         if (binding_index < resolved.size()) {
             resolved[binding_index].found = found;
             resolved_uids[binding_index] = uid;
+        }
+        if (texture_object_collect && binding_index < texture_object_facts.size()) {
+            texture_object_facts[binding_index].exact = exact;
         }
         set_exact &= exact;
     };
@@ -6312,12 +8030,47 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         image.info.size.height, int(image_desc.needs_native),
                         int(image_desc.is_written), num_bindings, int(mip_fallback_mode));
         };
+        if (census_row) [[unlikely]] {
+            ++census_row->images;
+            census_row->storage += image_desc.is_written;
+        }
         for (auto i = 0; i < num_bindings; i++) {
             // bbport: a plain binding (no mip override) of the same T# resolves to the same image
             // while no image was registered or unregistered.
-            if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
-                !BbToggle::Disabled(BbToggle::TextureBindingMemo) &&
-                LookupMemoized(desc_entry, texture_cache.RegistryGeneration())) {
+            const bool memoizable = mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
+                                    !BbToggle::Disabled(BbToggle::TextureBindingMemo);
+            const u64 memo_generation = texture_cache.RegistryGeneration();
+            const bool memo_same = desc_entry.found_generation == memo_generation;
+            const bool memo_first = desc_entry.found_generation == ~0ULL;
+            const bool memo_served = memoizable && LookupMemoized(desc_entry, memo_generation);
+            if (census_row) [[unlikely]] {
+                namespace Census = BbEngine::DispatchCensus;
+                const bool registered = memoizable && !memo_served && !memo_first &&
+                                        texture_cache.IsRegisteredImage(desc_entry.found_id, desc_entry.found_uid);
+                ++census_row->memo[Census::MemoOf({memoizable, memo_same, memo_served, memo_first, registered})];
+            }
+            namespace DispatchBind = BbEngine::GxDispatchBind;
+            DispatchBind::Action by_object = DispatchBind::Action::Lookup;
+            bool dispatch_captured = false;
+            if (dispatch_bind != DispatchBind::Off && !on_helper && stage.sw_stage == Shader::SwStage::Compute) [[unlikely]] {
+                if (memo_served) {
+                    ++dispatch_bind_counts.paths[u32(DispatchBind::Path::Memo)];
+                    if (BbEngine::ProofCapture::On()) [[unlikely]] {
+                        DispatchBind::Facts memo;
+                        memo.mode = BbEngine::ProofBox::Live(dispatch_bind);
+                        memo.compute = true;
+                        memo.memoizable = memoizable;
+                        memo.memo_served = true;
+                        CaptureDispatch(memo, false, 0, 0, 0, 0);
+                    }
+                } else {
+                    by_object = DispatchByObject(desc_entry, memoizable, memo_first);
+                    dispatch_captured = BbEngine::ProofCapture::On();
+                }
+            }
+            const VideoCore::ImageId check_id = desc_entry.found_id;
+            const u64 check_uid = desc_entry.found_uid;
+            if (memo_served || by_object == DispatchBind::Action::Serve) {
                 desc_entry.pinned = bind_epoch;
                 note_found(static_cast<u32>(dc.image_bindings.size()), desc_entry.found_id,
                            desc_entry.found_uid, desc_entry.found_exact);
@@ -6326,6 +8079,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 dc.image_binding_entries.push_back(&desc_entry);
                 binding_proxy_ok.push_back(proxy_candidate);
                 texture_cache.MarkFound(image_id);
+                if (census_row) [[unlikely]] {
+                    NoteDispatchHeld(*census_row, image_id);
+                }
                 auto* image = &texture_cache.GetImage(image_id);
                 if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
                     image_id = depth_image_id;
@@ -6335,6 +8091,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 debug_native(*image);
                 if (image->binding.is_bound) {
                     image->binding.force_general |= image_desc.is_written;
+                    if (image_desc.is_written) BbEngine::GxTextureViews::Moved(image->view_entry);
                 }
                 image->binding.is_bound = 1u;
                 continue;
@@ -6355,13 +8112,24 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 
             const u64 generation = texture_cache.RegistryGeneration();
             const u32 binding_index = static_cast<u32>(dc.image_bindings.size() - 1);
+            const u64 find_start = census_row ? __rdtsc() : 0;
             image_id = texture_cache.FindImage(desc);
+            if (census_row) [[unlikely]] {
+                census_row->cycles[BbEngine::DispatchCensus::FindImage] += __rdtsc() - find_start;
+                NoteDispatchHeld(*census_row, image_id);
+            }
             // FindImage moved no view into another image's mips or layers, and found the
             // registered image of exactly this description.
             const bool exact = mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
                                desc.view_info.range == desc_entry.desc.view_info.range &&
                                texture_cache.IsExactMatch(image_id, desc.info);
             const u64 uid = texture_cache.ImageUid(image_id);
+            if (by_object == DispatchBind::Action::Check) [[unlikely]] {
+                DispatchBindChecked(check_id, check_uid, image_id, uid, tsharp.Address());
+            }
+            if (dispatch_captured) [[unlikely]] {
+                CaptureDispatch(g_dispatch_facts, true, check_id.index, check_uid, image_id.index, uid);
+            }
             if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
                 generation == texture_cache.RegistryGeneration() &&
                 desc_entry.pinned != bind_epoch) {
@@ -6386,6 +8154,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 // The image is already bound. In case if it is about to be used as storage we
                 // need to force general layout on it.
                 image->binding.force_general |= image_desc.is_written;
+                if (image_desc.is_written) BbEngine::GxTextureViews::Moved(image->view_entry);
             }
             image->binding.is_bound = 1u;
         }
@@ -6405,9 +8174,17 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         auto* memo_entry = dc.image_binding_entries[binding_index];
         const auto& desc = *desc_ptr;
         bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
+        TextureObjectFacts* facts = texture_object_collect && binding_index < texture_object_facts.size()
+                                        ? &texture_object_facts[binding_index]
+                                        : nullptr;
+        if (facts) {
+            facts->filled = true;
+            facts->id = {};
+        }
         if (!image_id) {
             dc.image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         } else {
+            bool rebound = false;
             if (auto& old_image = texture_cache.GetImage(image_id);
                 old_image.binding.needs_rebind) {
                 old_image.binding = {};
@@ -6416,14 +8193,32 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 image_id = texture_cache.FindImage(rebind_desc);
                 memo_entry = nullptr;
                 set_ok = false;
+                rebound = true;
             }
 
             dc.bound_images.emplace_back(image_id);
 
             auto& image = texture_cache.GetImage(image_id);
+            const u64 view_start = census_row ? __rdtsc() : 0;
             auto& image_view = texture_cache.FindTexture(
                 image_id, desc, memo_entry ? &memo_entry->view_memo : nullptr, !on_helper);
+            if (census_row) [[unlikely]] {
+                census_row->cycles[BbEngine::DispatchCensus::FindView] += __rdtsc() - view_start;
+            }
             const auto binding = image.binding;
+            if (facts) {
+                facts->id = image_id;
+                facts->exact = facts->exact && !rebound;
+                facts->depth_redirect = binding_index < resolved.size() && resolved[binding_index].found != image_id;
+                facts->storage = is_storage;
+                facts->target = binding.is_target;
+                facts->force_general = binding.force_general;
+                facts->proxy = false;
+                facts->ui = false;
+                facts->range = desc.view_info.range;
+                facts->view = vk::ImageView{};
+                facts->own_view = vk::ImageView{};
+            }
 
             // bbport: a proxied scene image sampled with normalized coordinates reads the proxy:
             // no resample to the native size (the native image is not touched).
@@ -6440,6 +8235,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                                                    desc.view_info.range, true};
                     }
                     ++proxy_samples;
+                    if (facts) {
+                        facts->proxy = true;
+                    }
                     continue;
                 }
             }
@@ -6458,12 +8256,38 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                     dc.image_infos.emplace_back(VK_NULL_HANDLE, *view.image_view, ui->backing->state.layout);
                     set_ok = false;
                     ui_replaced = true;
+                    if (facts) {
+                        facts->ui = true;
+                    }
+                    continue;
+                }
+            }
+            if (!is_storage && !binding.force_general && !binding.is_target) {
+                if (VideoCore::Image* region = texture_cache.RegionReplacement(image_id, desc)) {
+                    barrier |= runtime.Transit(region, vk::ImageLayout::eShaderReadOnlyOptimal,
+                                               vk::PipelineStageFlagBits2::eAllCommands,
+                                               vk::AccessFlagBits2::eShaderRead);
+                    VideoCore::ImageViewInfo region_view = desc.view_info;
+                    region_view.range = {};
+                    region_view.range.extent.levels = 1;
+                    region_view.range.extent.layers = 1;
+                    auto& view = region->FindView(region_view, false);
+                    image.usage.texture = 1u;
+                    ui_other = true;
+                    dc.image_infos.emplace_back(VK_NULL_HANDLE, *view.image_view, region->backing->state.layout);
+                    set_ok = false;
+                    if (facts) {
+                        facts->own_view = *view.image_view;
+                        facts->view = *view.image_view;
+                        facts->layout = region->backing->state.layout;
+                    }
                     continue;
                 }
             }
             // The image is either bound as storage in a separate descriptor or bound as render
             // target in feedback loop. Depth images are excluded because they can't be bound as
             // storage and feedback loop doesn't make sense for them
+            const u64 transit_start = census_row ? __rdtsc() : 0;
             if ((binding.force_general || binding.is_target) && !image.info.props.is_depth) {
                 if (instance.IsAttachmentFeedbackLoopLayoutSupported() && image.binding.is_target) {
                     barrier |= runtime.Transit(
@@ -6489,6 +8313,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
                 }
             }
+            if (census_row) [[unlikely]] {
+                census_row->cycles[BbEngine::DispatchCensus::Transit] += __rdtsc() - transit_start;
+            }
             image.usage.storage |= is_storage;
             image.usage.texture |= !is_storage;
             ui_other |= !is_storage;
@@ -6503,6 +8330,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 upscaler->RedirectSampled(image_id, image_view.info, view, layout);
             }
             dc.image_infos.emplace_back(VK_NULL_HANDLE, view, layout);
+            if (facts) {
+                facts->own_view = *image_view.image_view;
+                facts->view = view;
+                facts->layout = layout;
+            }
             if (set_ok && binding_index < resolved.size()) {
                 resolved[binding_index] = {image_id, resolved[binding_index].found,
                                            *image_view.image_view, image.backing,
@@ -6525,7 +8357,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         set_slot->exact = set_exact;
         std::copy_n(resolved.begin(), set_slot->count, set_slot->entries.begin());
         std::copy_n(resolved_uids.begin(), set_slot->count, set_slot->found_uids.begin());
-        set_slot->held_mask = BbStats::enabled ? HeldMask(*set_slot) : 0;
+        set_slot->held_mask = stageb_counts ? HeldMask(*set_slot) : 0;
     } else if (set_slot) {
         set_slot->key = 0;
     }
@@ -6549,6 +8381,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         binding.unified += array_size;
     }
 
+    finish_objects();
     // The samplers aren't tied to the images here: with another image bound, its sampler may be
     // the one changed, so the replacement is then sampled as the game's own textures are.
     BindSamplers(stage, prepared, binding, write_index, ui_replaced && !ui_other);
@@ -6560,10 +8393,6 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 // Mipmapped linear samplers of graphics draws get BB_ANISO (16; 0 = the game's) times.
 void Rasterizer::ForceAnisotropy(AmdGpu::Sampler& sharp, bool is_depth) const {
     auto& dc = Dc();
-    static const int forced = [] {
-        const char* value = std::getenv("BB_ANISO");
-        return value ? std::atoi(value) : 16;
-    }();
     if (!is_depth && !dc.pipeline_is_compute) {
         // The game's filters, once per kind: min filter, mip filter, ratio.
         static std::atomic<u64> seen{0};
@@ -6577,7 +8406,12 @@ void Rasterizer::ForceAnisotropy(AmdGpu::Sampler& sharp, bool is_depth) const {
                         sharp.MaxAniso());
         }
     }
-    if (forced <= 1 || is_depth || dc.pipeline_is_compute || BbToggle::Disabled(BbToggle::ForcedAniso) ||
+    ApplyForcedAnisotropy(sharp, is_depth, dc.pipeline_is_compute);
+}
+
+void Rasterizer::ApplyForcedAnisotropy(AmdGpu::Sampler& sharp, bool is_depth, bool compute) {
+    const int forced = BbSettings::Get().aniso.load(std::memory_order_relaxed);
+    if (!BbSettings::AnisoForced(forced) || is_depth || compute || BbToggle::Disabled(BbToggle::ForcedAniso) ||
         sharp.mip_filter == AmdGpu::MipFilter::None ||
         (sharp.xy_min_filter != AmdGpu::Filter::Bilinear &&
          sharp.xy_min_filter != AmdGpu::Filter::AnisoLinear)) {
@@ -6646,7 +8480,13 @@ vk::Sampler Rasterizer::CachedSampler(const AmdGpu::Sampler& sharp, bool is_dept
         return !(env && env[0] == '0');
     }();
     if (!enabled) {
-        return texture_cache.GetSampler(sharp, Regs().ta_bc_base, is_depth, lod_bias);
+        u64 serial = 0;
+        const vk::Sampler handle =
+            texture_cache.GetSampler(sharp, Regs().ta_bc_base, is_depth, lod_bias, nullptr, &serial);
+        if (DrawPipe::OnStageB() && presolve_noting) [[unlikely]] {
+            NotePresolveSampler(sharp, is_depth, lod_bias, serial);
+        }
+        return handle;
     }
     static_assert(sizeof(AmdGpu::Sampler) == sizeof(SamplerMemoEntry::sharp));
     std::array<u64, 2> words;
@@ -6664,13 +8504,20 @@ vk::Sampler Rasterizer::CachedSampler(const AmdGpu::Sampler& sharp, bool is_dept
             entry.touched_tick = tick;
         }
         ++sampler_memo_hits;
+        if (DrawPipe::OnStageB() && presolve_noting) [[unlikely]] {
+            NotePresolveSampler(sharp, is_depth, lod_bias, entry.serial);
+        }
         return entry.handle;
     }
     ++sampler_memo_misses;
     size_t lru_id = 0;
+    u64 serial = 0;
     const vk::Sampler handle =
-        texture_cache.GetSampler(sharp, Regs().ta_bc_base, is_depth, lod_bias, &lru_id);
-    entry = {words, variant, handle, lru_id, generation, tick};
+        texture_cache.GetSampler(sharp, Regs().ta_bc_base, is_depth, lod_bias, &lru_id, &serial);
+    entry = {words, variant, handle, lru_id, generation, tick, serial};
+    if (DrawPipe::OnStageB() && presolve_noting) [[unlikely]] {
+        NotePresolveSampler(sharp, is_depth, lod_bias, serial);
+    }
     return handle;
 }
 
@@ -6750,7 +8597,8 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
     sig.raster_scaling = upscaler->RasterScaling();
     sig.upscaler_state = upscaler->RedirectState();
     sig.generation = texture_cache.RegistryGeneration();
-    std::memcpy(&sig.depth_control, &regs.depth_control, sizeof(u32));
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::MakeBeginSignature);
+    std::memcpy(&sig.depth_control, fields ? &fields->depth_control : &regs.depth_control, sizeof(u32));
     sig.depth_valid = regs.depth_buffer.DepthValid();
     sig.stencil_valid = regs.depth_buffer.StencilValid();
     return sig;
@@ -7018,6 +8866,19 @@ bool Rasterizer::BindTexturesFromSetGeneral(const Shader::Info& stage,
         image.binding.is_bound = 1u;
         dc.bound_images.emplace_back(entry.id);
         image.usage.texture = 1u;
+        if (texture_object_collect && i < texture_object_facts.size()) {
+            texture_object_facts[i] = {.id = entry.id,
+                                       .view = entry.view,
+                                       .own_view = entry.view,
+                                       .layout = image.backing->state.layout,
+                                       .range = entry.range,
+                                       .filled = true,
+                                       .exact = set.exact && entry.found == entry.id,
+                                       .force_general = image.binding.force_general,
+                                       .proxy = entry.proxy,
+                                       .ui = image.ui_key != 0,
+                                       .depth_redirect = entry.found != entry.id};
+        }
         if (entry.proxy) {
             dc.image_infos.emplace_back(VK_NULL_HANDLE, entry.view,
                                      scene_targets->PrepareSample(image, entry.range.base.level));
@@ -7027,17 +8888,421 @@ bool Rasterizer::BindTexturesFromSetGeneral(const Shader::Info& stage,
         const auto new_layout = image.info.props.is_depth
                                     ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                     : vk::ImageLayout::eShaderReadOnlyOptimal;
-        const bool moved = runtime.Transit(&image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
-                                           vk::AccessFlagBits2::eShaderRead, entry.range);
+        const bool moved =
+            texset_light == BbEngine::TexsetLight::Off
+                ? runtime.Transit(&image, new_layout, vk::PipelineStageFlagBits2::eAllCommands,
+                                  vk::AccessFlagBits2::eShaderRead, entry.range)
+                : TransitSetImage(image, new_layout, entry.range);
         barrier |= moved;
         moved_mask |= u32(moved) << i;
         dc.image_infos.emplace_back(VK_NULL_HANDLE, entry.view, image.backing->state.layout);
+        if (texture_object_collect && i < texture_object_facts.size()) {
+            texture_object_facts[i].layout = image.backing->state.layout;
+        }
     }
-    if (BbStats::enabled) [[unlikely]] {
+    if (stageb_counts) [[unlikely]] {
         CountStaticSet(set, moved_mask);
     }
     (void)first_image_idx;
     return true;
+}
+
+BbEngine::GxTextureBind::Mode Rasterizer::TextureObjectMode(const Shader::Info& stage,
+                                                            const PreparedStage* images,
+                                                            bool on_helper) const {
+    namespace Bind = BbEngine::GxTextureBind;
+    if (!texture_objects || !BbEngine::GxObjects::TexturesOwned()) {
+        return Bind::Off;
+    }
+    const auto mode = BbEngine::ProofBox::Live(Lantern::Steps::Get(Lantern::StepId::gx_texture_bind));
+    if (mode == Lantern::Mode::Off) {
+        return Bind::Off;
+    }
+    Bind::StageFacts facts{.images = static_cast<u32>(stage.images.size()),
+                           .sharps_known = images != nullptr,
+                           .on_helper = on_helper,
+                           .capture = FrameCapture::Active(),
+                           .revalidation = MemoRevalidation()};
+    for (const auto& image : stage.images) {
+        facts.any_written |= image.is_written;
+        facts.any_mip_override |= image.mip_fallback_mode != Shader::MipStorageFallbackMode::None;
+    }
+    return Bind::StageEligible(facts) ? Bind::Mode(mode) : Bind::Off;
+}
+
+u64 Rasterizer::TextureViewGuestHash(const VideoCore::Image& image) const {
+    const VAddr address = image.info.guest_address;
+    const u64 bytes = image.info.guest_size;
+    if (!address || !bytes || !memory->IsValidGpuMapping(address, 0) || memory->ClampRangeSize(address, bytes) != bytes) {
+        return 0;
+    }
+    return BbEngine::GxTextureViews::GuestHash(reinterpret_cast<const u8*>(address), bytes);
+}
+
+bool Rasterizer::JudgeTextureObjects(const Shader::Info& stage, const PreparedStage& images,
+                                     TextureObjectJudged& judged) {
+    namespace Bind = BbEngine::GxTextureBind;
+    namespace Views = BbEngine::GxTextureViews;
+    auto& counts = texture_object_counts;
+    auto& slot = Lantern::Steps::Slot();
+    const auto& objects = *texture_objects;
+    const bool redirects = upscaler->Enabled();
+    const u32 count = static_cast<u32>(stage.images.size());
+    const bool views = texture_views_mode != Views::Off;
+    const u32 epoch = views ? Views::Epoch() : 0;
+    const u32 tick = views ? u32(texture_cache.GcTick()) : 0;
+    texture_view_check_count = 0;
+    ++counts.stages;
+    const auto facts_of = [&](const Bind::Object& object, Bind::Now& now, VideoCore::ImageId id) -> const VideoCore::Image* {
+        if (now.key_same && object.state == Bind::State::Served) {
+            now.registered = texture_cache.IsRegisteredImage(id, object.image_uid);
+        }
+        if (!now.registered) {
+            return nullptr;
+        }
+        const VideoCore::Image* image = &texture_cache.GetImage(id);
+        now.same_backing = image->backing == object.backing;
+        now.same_layout = image->layout_version == object.layout_version;
+        now.up_to_date = texture_cache.IsUpToDate(id);
+        now.target = image->binding.is_target;
+        now.force_general = image->binding.force_general;
+        now.rebind = image->binding.needs_rebind;
+        now.proxy = image->scene_proxy;
+        now.depth = bool(image->depth_id);
+        now.redirected = redirects && upscaler->RedirectsSampled(id);
+        return image;
+    };
+    for (u32 i = 0; i < count; ++i) {
+        const auto& sharp = images.image_sharps[i];
+        if (Bind::NullBinding(sharp.Address(), sharp.GetDataFmt() == AmdGpu::DataFormat::FormatInvalid)) {
+            judged.infos[i] = vk::DescriptorImageInfo{VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral};
+            judged.ids[i] = {};
+            judged.versions[i] = 0;
+            continue;
+        }
+        const u32 object_slot = Bind::SlotOf(images.image_hashes[i]);
+        const Bind::Object& object = objects[object_slot];
+        Bind::Sharp key;
+        std::memcpy(key.data(), &sharp, sizeof(key));
+        const auto& res = stage.images[i];
+        const u8 view_flags = Bind::ViewFlags(res.is_depth, res.is_array);
+        Views::Entry* entry = views ? &(*texture_views)[object_slot] : nullptr;
+        Views::Answer answer = Views::Empty;
+        if (entry) {
+            answer = Views::Look(*entry, key, view_flags, epoch, tick);
+            ++texture_view_counts.looked;
+            ++texture_view_counts.answers[answer];
+            if (answer == Views::Hit && texture_views_mode == Views::On &&
+                !(redirects && upscaler->RedirectsSampled(VideoCore::ImageId{entry->image_index}))) {
+                judged.infos[i] = vk::DescriptorImageInfo{VK_NULL_HANDLE, vk::ImageView{std::bit_cast<VkImageView>(entry->view)},
+                                                          vk::ImageLayout(entry->layout)};
+                judged.ids[i] = VideoCore::ImageId{entry->image_index};
+                judged.versions[i] = entry->layout_version;
+                continue;
+            }
+        }
+        Bind::Now now;
+        now.key_same = Bind::SameKey(object, key, view_flags);
+        now.state = object.state;
+        const VideoCore::ImageId id{object.image_index};
+        const VideoCore::Image* image = facts_of(object, now, id);
+        const Bind::Miss miss = Bind::Judge(now);
+        if (entry && answer == Views::Hit && texture_views_mode == Views::Compare) {
+            Views::Old old;
+            old.other_key = !now.key_same;
+            old.served = miss == Bind::Served && image;
+            texture_view_checks[texture_view_check_count++] = {i, Views::DescriptorHash(0, entry->view, entry->layout)};
+            if (image) {
+                old.s = {object.view, object.layout, object.image_index, image->layout_version};
+            }
+            auto& proof = (*texture_view_proofs)[object_slot];
+            bool guest_checked = false, guest_changed = false;
+            if (proof.hash && (++texture_view_hash_turn % Views::kHashEvery) == 0) {
+                const VideoCore::Image& held = texture_cache.GetImage(VideoCore::ImageId{entry->image_index});
+                const u64 hash = TextureViewGuestHash(held);
+                if (hash) {
+                    guest_checked = true;
+                    guest_changed = hash != proof.hash;
+                    ++texture_view_counts.guest_checked;
+                    if (guest_changed && old.served) {
+                        ++texture_view_counts.guest_unseen;
+                        proof.hash = hash;
+                    }
+                }
+            }
+            const Views::Difference d = Views::Contrast(*entry, old, guest_checked, guest_changed);
+            Views::Count(texture_view_counts, d);
+            if (d != Views::Same && !texture_view_first_logged) {
+                texture_view_first_logged = true;
+                std::printf("Texture view entries (LANTERN_GX_TEXTURE_VIEWS=2): first difference, %s: shader %016llx binding %u at "
+                            "%#llx, entry view %#llx layout %u image %u, object path %s view %#llx layout %u image %u (%s)\n",
+                            Views::kDifferenceNames[d], static_cast<unsigned long long>(stage.pgm_hash), i,
+                            static_cast<unsigned long long>(sharp.Address()), static_cast<unsigned long long>(entry->view),
+                            entry->layout, entry->image_index, old.served ? "served" : "refused",
+                            static_cast<unsigned long long>(old.s.view), old.s.layout, old.s.image_index, Bind::kMissNames[miss]);
+            }
+        }
+        if (miss != Bind::Served || !image) {
+            ++counts.misses[miss];
+            Lantern::Steps::Covered(slot, Lantern::StepId::gx_texture_bind, false);
+            Lantern::Steps::FellBack(slot, Lantern::StepId::gx_texture_bind, Bind::kStepReason[miss]);
+            return false;
+        }
+        judged.infos[i] = vk::DescriptorImageInfo{VK_NULL_HANDLE, vk::ImageView{std::bit_cast<VkImageView>(object.view)},
+                                                  vk::ImageLayout(object.layout)};
+        judged.ids[i] = id;
+        judged.versions[i] = image->layout_version;
+        if (entry && answer != Views::Hit) {
+            auto& held = texture_cache.GetImage(id);
+            Views::Hold(held.view_entry);
+            const u32 filled_epoch = Views::Epoch();
+            Bind::Now again;
+            again.key_same = now.key_same;
+            again.state = object.state;
+            if (facts_of(object, again, id) && Bind::Judge(again) == Bind::Served) {
+                Views::Fill(*entry, key, view_flags, {object.view, object.layout, object.image_index, held.layout_version},
+                            filled_epoch, tick);
+                ++texture_view_counts.fills;
+                if (texture_view_proofs) {
+                    auto& proof = (*texture_view_proofs)[object_slot];
+                    proof.address = held.info.guest_address;
+                    proof.bytes = held.info.guest_size;
+                    proof.hash = TextureViewGuestHash(held);
+                }
+            } else {
+                ++texture_view_counts.fill_refused;
+            }
+        }
+    }
+    ++counts.served;
+    Lantern::Steps::Covered(slot, Lantern::StepId::gx_texture_bind, true);
+    return true;
+}
+
+void Rasterizer::ApplyTextureObjects(const Shader::Info& stage, const TextureObjectJudged& judged) {
+    auto& dc = Dc();
+    const u32 count = static_cast<u32>(stage.images.size());
+    for (u32 i = 0; i < count; ++i) {
+        if (const auto id = judged.ids[i]) {
+            texture_cache.MarkFound(id);
+            auto& image = texture_cache.GetImage(id);
+            image.binding.is_bound = 1u;
+            image.usage.texture = 1u;
+            dc.bound_images.emplace_back(id);
+        }
+        dc.image_infos.emplace_back(judged.infos[i]);
+    }
+    texture_object_counts.bindings_served += count;
+    Lantern::Steps::Used(Lantern::Steps::Slot(), Lantern::StepId::gx_texture_bind);
+}
+
+void Rasterizer::CompareTextureViews(const Shader::Info& stage, u32 first_image_idx) {
+    namespace Views = BbEngine::GxTextureViews;
+    const u32 checks = texture_view_check_count;
+    texture_view_check_count = 0;
+    const auto& infos = Dc().image_infos;
+    for (u32 c = 0; c < checks; ++c) {
+        const auto [binding, entry_hash] = texture_view_checks[c];
+        if (first_image_idx + binding >= infos.size()) {
+            continue;
+        }
+        const auto& bound = infos[first_image_idx + binding];
+        const u64 view = std::bit_cast<u64>(static_cast<VkImageView>(bound.imageView));
+        const u64 bound_hash =
+            Views::DescriptorHash(std::bit_cast<u64>(static_cast<VkSampler>(bound.sampler)), view, u32(bound.imageLayout));
+        const bool same = Views::SameBytes(entry_hash, bound_hash);
+        Views::CountBytes(texture_view_counts, same);
+        if (!same && !texture_view_bytes_logged) {
+            texture_view_bytes_logged = true;
+            std::printf("Texture view entries (LANTERN_GX_TEXTURE_VIEWS=2): first descriptor bytes difference: shader %016llx binding %u, "
+                        "entry hash %016llx, bound view %#llx layout %u hash %016llx\n",
+                        static_cast<unsigned long long>(stage.pgm_hash), binding, static_cast<unsigned long long>(entry_hash),
+                        static_cast<unsigned long long>(view), u32(bound.imageLayout), static_cast<unsigned long long>(bound_hash));
+        }
+    }
+}
+
+void Rasterizer::CompareTextureObjects(const Shader::Info& stage, const PreparedStage& images,
+                                       u32 first_image_idx, const TextureObjectJudged& judged) {
+    namespace Bind = BbEngine::GxTextureBind;
+    auto& dc = Dc();
+    const u32 count = static_cast<u32>(stage.images.size());
+    const auto bits = [](vk::ImageView view) { return std::bit_cast<u64>(static_cast<VkImageView>(view)); };
+    bool same = dc.image_infos.size() >= first_image_idx + count;
+    u32 bad = 0;
+    bool bad_moved = false;
+    for (u32 i = 0; same && i < count; ++i) {
+        const auto& old = dc.image_infos[first_image_idx + i];
+        const auto& mine = judged.infos[i];
+        const auto id = judged.ids[i];
+        const bool moved = id && texture_cache.GetImage(id).layout_version != judged.versions[i];
+        if (!Bind::SameBinding({bits(mine.imageView), u32(mine.imageLayout)},
+                               {bits(old.imageView), u32(old.imageLayout)}, moved)) {
+            same = false;
+            bad = i;
+            bad_moved = moved;
+        }
+    }
+    ++texture_object_counts.checked;
+    texture_object_counts.differ += !same;
+    Lantern::Evidence evidence;
+    evidence.what = "texture binding from its GX texture object (view, layout) vs the old path";
+    if (count) {
+        evidence.address = images.image_sharps[bad].Address();
+        evidence.size = bad;
+        evidence.new_value[0] = bits(judged.infos[bad].imageView);
+        evidence.new_value[1] = u32(judged.infos[bad].imageLayout);
+    }
+    if (count && dc.image_infos.size() > first_image_idx + bad) {
+        const auto& old = dc.image_infos[first_image_idx + bad];
+        evidence.old_value[0] = bits(old.imageView);
+        evidence.old_value[1] = u32(old.imageLayout);
+    }
+    evidence.extra = bad_moved;
+    Lantern::Steps::Checked(Lantern::Steps::Slot(), Lantern::StepId::gx_texture_bind, same, evidence,
+                            __rdtsc() - judged.start);
+    if (texture_bind_step) {
+        BbEngine::Batch::Note(texture_bind_step, same);
+    }
+    if (!same && !texture_object_first_logged) {
+        texture_object_first_logged = true;
+        std::printf("GX texture binds (LANTERN_GX_TEXTURE_BIND=2): shader %016llx binding %u at %#llx: object view "
+                    "%#llx layout %u, old path view %#llx layout %u%s\n",
+                    static_cast<unsigned long long>(stage.pgm_hash), bad,
+                    static_cast<unsigned long long>(evidence.address),
+                    static_cast<unsigned long long>(evidence.new_value[0]), u32(evidence.new_value[1]),
+                    static_cast<unsigned long long>(evidence.old_value[0]), u32(evidence.old_value[1]),
+                    bad_moved ? "; the old path changed the image's layout state although it was judged settled" : "");
+    }
+}
+
+void Rasterizer::SettleTextureObjects(const Shader::Info& stage, const PreparedStage& images) {
+    namespace Bind = BbEngine::GxTextureBind;
+    namespace Light = BbEngine::TexsetLight;
+    using State = VideoCore::Image::State;
+    constexpr vk::AccessFlags2 transit_writes = vk::AccessFlagBits2::eTransferWrite |
+                                                vk::AccessFlagBits2::eShaderWrite |
+                                                vk::AccessFlagBits2::eMemoryWrite;
+    auto& objects = *texture_objects;
+    auto& counts = texture_object_counts;
+    const u32 count = static_cast<u32>(stage.images.size());
+    for (u32 i = 0; i < count && i < texture_object_facts.size(); ++i) {
+        const auto& facts = texture_object_facts[i];
+        if (!facts.filled || !facts.id) {
+            continue;
+        }
+        auto& image = texture_cache.GetImage(facts.id);
+        Bind::Object& object = objects[Bind::SlotOf(images.image_hashes[i])];
+        Bind::Sharp key;
+        std::memcpy(key.data(), &images.image_sharps[i], sizeof(key));
+        const u8 view_flags = Bind::ViewFlags(stage.images[i].is_depth, stage.images[i].is_array);
+        if (Bind::SameKey(object, key, view_flags) && object.image_index == facts.id.index &&
+            Bind::Unchanged(object, image.image_uid, image.backing, image.layout_version)) {
+            continue;
+        }
+        const vk::ImageLayout read_layout = image.info.props.is_depth
+                                                ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                                : vk::ImageLayout::eShaderReadOnlyOptimal;
+        const State target{.pl_stage = vk::PipelineStageFlagBits2::eAllCommands,
+                           .access_mask = vk::AccessFlagBits2::eShaderRead,
+                           .layout = read_layout};
+        Bind::Settle settle{
+            .exact = facts.exact,
+            .storage = facts.storage,
+            .target = facts.target,
+            .force_general = facts.force_general,
+            .proxy = facts.proxy || image.scene_proxy,
+            .ui = facts.ui || image.ui_key != 0,
+            .depth_redirect = facts.depth_redirect,
+            .own_view = facts.view == facts.own_view && bool(facts.view) && facts.layout == read_layout,
+            .redirected = upscaler->Enabled() && upscaler->RedirectsSampled(facts.id),
+            .settled = Light::NothingToDo<State>(
+                image.backing->state, std::span<const State>(image.backing->subresource_states),
+                Light::Extent{image.info.resources.levels, image.info.resources.layers},
+                Light::Range{facts.range.base.level, facts.range.extent.levels, facts.range.base.layer,
+                             facts.range.extent.layers},
+                target, transit_writes, image.scene_proxy),
+            .held = true};
+        Bind::Refusal refusal = Bind::Admit(settle);
+        if (refusal == Bind::Admitted) {
+            const auto held = BbEngine::GxObjects::TexturesOwned()
+                                  ? BbEngine::GxObjects::HeldAt(image.info.guest_address)
+                                  : BbEngine::GxObjects::HeldImage{};
+            settle.held = held.object && held.uid == image.image_uid;
+            refusal = Bind::Admit(settle);
+        }
+        if (texture_views) {
+            (*texture_views)[Bind::SlotOf(images.image_hashes[i])].filled = 0;
+        }
+        object = Bind::Object{.sharp = key,
+                              .image_uid = image.image_uid,
+                              .backing = image.backing,
+                              .view = std::bit_cast<u64>(static_cast<VkImageView>(facts.view)),
+                              .image_index = facts.id.index,
+                              .layout_version = image.layout_version,
+                              .layout = u32(facts.layout),
+                              .view_flags = view_flags,
+                              .state = refusal == Bind::Admitted ? Bind::State::Served : Bind::State::Refused};
+        if (refusal == Bind::Admitted) {
+            ++counts.settled;
+        } else {
+            ++counts.refusals[refusal];
+        }
+    }
+}
+
+bool Rasterizer::TransitSetImage(VideoCore::Image& image, vk::ImageLayout layout,
+                                 const VideoCore::SubresourceRange& range) {
+    namespace Light = BbEngine::TexsetLight;
+    using State = VideoCore::Image::State;
+    constexpr vk::AccessFlags2 transit_writes = vk::AccessFlagBits2::eTransferWrite |
+                                                vk::AccessFlagBits2::eShaderWrite |
+                                                vk::AccessFlagBits2::eMemoryWrite;
+    const State target{.pl_stage = vk::PipelineStageFlagBits2::eAllCommands,
+                       .access_mask = vk::AccessFlagBits2::eShaderRead,
+                       .layout = layout};
+    const auto states = [&image] {
+        return std::span<const State>(image.backing->subresource_states);
+    };
+    runtime.BeforeImageAccess();
+    const bool nothing_to_do = Light::NothingToDo<State>(
+        image.backing->state, states(),
+        Light::Extent{image.info.resources.levels, image.info.resources.layers},
+        Light::Range{range.base.level, range.extent.levels, range.base.layer, range.extent.layers},
+        target, transit_writes, image.scene_proxy);
+    const Light::Use use = Light::Judge(texset_light, nothing_to_do);
+    if (use == Light::Use::Skip) {
+        ++texset_light_counts.skipped;
+        return false;
+    }
+    const u64 before =
+        use == Light::Use::TransitAndCheck ? Light::Fingerprint<State>(image.backing->state, states()) : 0;
+    const bool moved = runtime.Transit(&image, layout, target.pl_stage, target.access_mask, range);
+    ++texset_light_counts.transits;
+    if (use != Light::Use::TransitAndCheck) {
+        return moved;
+    }
+    const u64 after = Light::Fingerprint<State>(image.backing->state, states());
+    const bool differ = Light::Differs(moved, before, after);
+    ++texset_light_counts.checked;
+    texset_light_counts.differ += differ;
+    if (texset_light_step) {
+        BbEngine::Batch::Note(texset_light_step, !differ);
+    }
+    if (differ && !texset_light_counts.first_reported) {
+        texset_light_counts.first_reported = true;
+        std::printf("Texture-set hits (LANTERN_TEXSET_LIGHT=2): image uid %llu %ux%u (%u mips, %u layers), mips %u+%u "
+                    "layers %u+%u, layout %s: judged settled but Transit %s (state print %016llx -> %016llx, "
+                    "%zu per-mip states). Transit stays on in this mode; set LANTERN_TEXSET_LIGHT=0 to keep "
+                    "1 from skipping it\n",
+                    static_cast<unsigned long long>(image.image_uid), image.info.size.width,
+                    image.info.size.height, image.info.resources.levels, image.info.resources.layers,
+                    range.base.level, range.extent.levels, range.base.layer, range.extent.layers,
+                    vk::to_string(layout).c_str(), moved ? "made a barrier" : "changed the state",
+                    static_cast<unsigned long long>(before), static_cast<unsigned long long>(after),
+                    image.backing->subresource_states.size());
+    }
+    return moved;
 }
 
 std::uint16_t Rasterizer::HeldMask(const TextureSet& set) {
@@ -7136,10 +9401,12 @@ void Rasterizer::UpdateUiTransform(const GraphicsPipeline* pipeline) {
     // The UI movie viewport is now 1920x1080 even when the scene is 960x540.
     // A native viewport (or native window-space UI vertices) must not be doubled
     // again. The final display copy still uses the guest render-size coordinates.
-    const auto& viewport = regs.viewports[0];
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::UpdateUiTransform);
+    const auto& viewport = fields ? fields->viewports0 : regs.viewports[0];
+    const auto& vp_ctl = fields ? fields->viewport_control : regs.viewport_control;
+    const bool clip_disabled = fields ? fields->IsClipDisabled() : regs.IsClipDisabled();
     const float vw = viewport.xscale * 2, vh = viewport.yscale * 2;
-    const bool window_space = regs.IsClipDisabled() && !regs.viewport_control.xscale_enable &&
-                              !regs.viewport_control.yscale_enable;
+    const bool window_space = clip_disabled && !vp_ctl.xscale_enable && !vp_ctl.yscale_enable;
     const bool sharp_ui = UiComposition::StageScale(UiComposition::UiSize()) > 1.0f;
     const bool movie_viewport = UiComposition::NativeViewport(vw, vh);
     // Sharp UI: a viewport of its own inside the UI viewport (an item icon's rectangle, which the
@@ -7236,7 +9503,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                     (unsigned long long)texture_set_skip[2], (unsigned long long)texture_set_skip[3],
                     (unsigned long long)texture_set_skip[4]);
         texture_set_skip = {};
-        {
+        if (stageb_counts) {
             const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
             char line[640];
             BbEngine::TexsetStatic::Format(line, sizeof line, texset_static, frame - texset_static_frame);
@@ -7401,6 +9668,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         if (image->binding.needs_rebind) {
             last_targets[cb].generation = ~0ULL; // FindImage may rewrite the description
             BbEngine::GxWholeTargets::Rebound(whole_t.chain);
+            BbEngine::TargetRun::Drop(target_run_saved, BbEngine::TargetRun::Rebound);
             image_id = dc.bound_images.emplace_back(texture_cache.FindImage(desc));
             image = &texture_cache.GetImage(image_id);
         }
@@ -7471,14 +9739,16 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
 
     if (auto image_id = db_desc.first; image_id) {
         auto& desc = db_desc.second;
+        const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::BeginRenderingFull);
+        const auto& depth_ctl = fields ? fields->depth_control : regs.depth_control;
         const auto htile_address = regs.depth_htile_data_base.GetAddress();
         const auto& image_view = texture_cache.FindDepthTarget(image_id, desc);
         auto& image = texture_cache.GetImage(image_id);
 
         const auto slice = image_view.info.range.base.layer;
         const bool is_depth_clear =
-            (regs.depth_render_control.depth_clear_enable && regs.depth_control.depth_enable &&
-             regs.depth_control.depth_write_enable) ||
+            (regs.depth_render_control.depth_clear_enable && depth_ctl.depth_enable &&
+             depth_ctl.depth_write_enable) ||
             texture_cache.IsMetaCleared(htile_address, slice);
         const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
         texture_cache.TouchMeta(htile_address, slice, false);
@@ -7487,7 +9757,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         const bool has_stencil = image.info.props.has_stencil;
         // Stencil writes can be enabled while depth writes are off.
         const bool stencil_write =
-            has_stencil && regs.depth_control.stencil_enable && !desc.view_info.is_storage;
+            has_stencil && depth_ctl.stencil_enable && !desc.view_info.is_storage;
         const auto new_layout = desc.view_info.is_storage
                                     ? has_stencil ? vk::ImageLayout::eDepthStencilAttachmentOptimal
                                                   : vk::ImageLayout::eDepthAttachmentOptimal
@@ -7644,12 +9914,14 @@ void Rasterizer::Resolve() {
 
 void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
     auto& regs = Regs();
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::DepthStencilCopy);
+    const auto& depth_ctl = fields ? fields->depth_control : regs.depth_control;
 
     auto read_desc = VideoCore::TextureCache::ImageDesc(
-        regs.depth_buffer, regs.depth_view, regs.depth_control,
+        regs.depth_buffer, regs.depth_view, depth_ctl,
         regs.depth_htile_data_base.GetAddress(), DbExtent(), false);
     auto write_desc = VideoCore::TextureCache::ImageDesc(
-        regs.depth_buffer, regs.depth_view, regs.depth_control,
+        regs.depth_buffer, regs.depth_view, depth_ctl,
         regs.depth_htile_data_base.GetAddress(), DbExtent(), true);
 
     auto& read_image = texture_cache.GetImage(texture_cache.FindImage(read_desc));
@@ -7670,6 +9942,7 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
 }
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds, bool waited) {
+    NoteConstantsWritten();
     DrainDrawPipe();
     ASSERT_MSG(address % 4 == 0 && num_bytes % 4 == 0,
                "FillBuffer address and size must be a multiple of 4 bytes");
@@ -7685,13 +9958,22 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
                 WaitBeforeDmaStore(address, num_bytes, 0, 0);
             }
             BbFreeCheck::Check(address, num_bytes, &value, BbFreeCheck::DmaFill);
+            if (homes && constant_homes != BbEngine::GxConstantHomes::Off) {
+                HomesCopyIn(address, num_bytes, nullptr, true, value);
+            }
             u32* buffer = std::bit_cast<u32*>(address);
             std::fill(buffer, buffer + (num_bytes / sizeof(u32)), value);
             BbWriteLog::Note(address, buffer, num_bytes, BbWriteLog::Dma);
             if (!VideoCore::WriteTracking()) {
                 NoteAssetWrite(address, num_bytes);
             }
+            if (homes && constant_homes != BbEngine::GxConstantHomes::Off) {
+                BbEngine::GxObjects::HomesCopyWindow(0, 0);
+            }
             return;
+        }
+        if (homes && constant_homes != BbEngine::GxConstantHomes::Off) {
+            HomesWrittenOnGpu(address, num_bytes);
         }
     }
     const auto [buffer, offset] = [&] -> std::pair<const VideoCore::Buffer*, u64> {
@@ -7739,6 +10021,7 @@ void Rasterizer::WaitBeforeDmaStore(VAddr dst, u32 num_bytes, VAddr src, u32 src
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds,
                             bool waited) {
+    NoteConstantsWritten();
     DrainDrawPipe();
     // bbport BB_GUEST_IN_PLACE: see FillBuffer (in place: the GPU, in stream order).
     if (!dst_gds && !buffer_cache.IsAnyInPlace(dst, num_bytes) &&
@@ -7750,13 +10033,22 @@ void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, b
             }
             // Both buffers were not transferred to GPU yet. Can safely copy in host memory.
             BbFreeCheck::Check(dst, num_bytes, std::bit_cast<const void*>(src), BbFreeCheck::DmaCopy);
+            if (homes && constant_homes != BbEngine::GxConstantHomes::Off) {
+                HomesCopyIn(dst, num_bytes, std::bit_cast<const void*>(src), false, 0);
+            }
             std::memcpy(std::bit_cast<void*>(dst), std::bit_cast<void*>(src), num_bytes);
             BbWriteLog::Note(dst, std::bit_cast<const void*>(dst), num_bytes, BbWriteLog::Dma);
             if (!VideoCore::WriteTracking()) {
                 NoteAssetWrite(dst, num_bytes);
             }
+            if (homes && constant_homes != BbEngine::GxConstantHomes::Off) {
+                BbEngine::GxObjects::HomesCopyWindow(0, 0);
+            }
             return;
         }
+    }
+    if (!dst_gds && homes && constant_homes != BbEngine::GxConstantHomes::Off) {
+        HomesWrittenOnGpu(dst, num_bytes);
     }
     {
         const VideoCore::InvalidateReason reason{"DMA copy"};
@@ -7822,6 +10114,7 @@ void Rasterizer::InvalidateAfterWrite(VAddr addr, u64 size) {
 }
 
 void Rasterizer::NoteCommandWrite(VAddr addr, const void* data, u64 size, bool recording_thread) {
+    NoteConstantsWritten();
     const VideoCore::InvalidateReason reason{"command"};
     if (VideoCore::WriteTracking() || !IsMapped(addr, size)) {
         return; // tracking catches it, or the GPU does not use it
@@ -7926,6 +10219,7 @@ void Rasterizer::RegisterMemory(VAddr addr, u64 size) {
 }
 
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
+    BbEngine::GxObjects::NoteHomesUnmap(addr, size);
     buffer_cache.NotePreuploadMapping(addr, size, false);
     buffer_cache.UnmapInPlace(addr, size);
     buffer_cache.DropTwins(addr, size);
@@ -7977,7 +10271,7 @@ struct DynamicStateSkipState {
     DynamicStateSkipState() {
         const auto mode_value = Dss::Mode(BbEngine::Batch::Switch("LANTERN_DYNAMIC_STATE_SKIP"));
         mode.store(mode_value, std::memory_order_relaxed);
-        census = Lantern::Switches::Get().frame_stats;
+        census = Lantern::DrawDiag();
         if (mode_value != Dss::Off) {
             step = BbEngine::Batch::Register("dynamic state skip (unchanged inputs: kept state vs computed)",
                                              BbEngine::Batch::Mode(mode_value));
@@ -8169,7 +10463,8 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
         } else if (action == Dss::Action::ComputeAndCompare) {
             const DynamicState kept = dynamic_state;
             compute();
-            DssNoteCompare(kept, dynamic_state, facts, u32(regs.primitive_type));
+            const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::UpdateDynamicState);
+            DssNoteCompare(kept, dynamic_state, facts, u32(fields ? fields->primitive_type : regs.primitive_type));
         }
         Dss::Settle(g_dss.snapshot, action, &dynamic_state);
         const u64 frame = BbStats::gpu_frames.load(std::memory_order_relaxed);
@@ -8187,6 +10482,10 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
 
 vk::Rect2D Rasterizer::DrawScissor(u32 i) const {
     const auto& regs = Regs();
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::DrawScissor);
+    const auto& screen = fields ? fields->screen_scissor : regs.screen_scissor;
+    const auto& mode = fields ? fields->mode_control : regs.mode_control;
+    const auto& entry = fields && i == 0 ? fields->viewport_scissors0 : regs.viewport_scissors[i];
 
     const auto combined_scissor_value_tl = [](s16 scr, s16 win, s16 gen, s16 win_offset) {
         return std::max({scr, s16(win + win_offset), s16(gen + win_offset)});
@@ -8198,29 +10497,29 @@ vk::Rect2D Rasterizer::DrawScissor(u32 i) const {
 
     AmdGpu::Scissor scsr{};
     scsr.top_left_x = combined_scissor_value_tl(
-        regs.screen_scissor.top_left_x, s16(regs.window_scissor.top_left_x),
+        screen.top_left_x, s16(regs.window_scissor.top_left_x),
         s16(regs.generic_scissor.top_left_x),
         enable_offset ? regs.window_offset.window_x_offset : 0);
     scsr.top_left_y = combined_scissor_value_tl(
-        regs.screen_scissor.top_left_y, s16(regs.window_scissor.top_left_y),
+        screen.top_left_y, s16(regs.window_scissor.top_left_y),
         s16(regs.generic_scissor.top_left_y),
         enable_offset ? regs.window_offset.window_y_offset : 0);
     scsr.bottom_right_x = combined_scissor_value_br(
-        regs.screen_scissor.bottom_right_x, regs.window_scissor.bottom_right_x,
+        screen.bottom_right_x, regs.window_scissor.bottom_right_x,
         regs.generic_scissor.bottom_right_x,
         enable_offset ? regs.window_offset.window_x_offset : 0);
     scsr.bottom_right_y = combined_scissor_value_br(
-        regs.screen_scissor.bottom_right_y, regs.window_scissor.bottom_right_y,
+        screen.bottom_right_y, regs.window_scissor.bottom_right_y,
         regs.generic_scissor.bottom_right_y,
         enable_offset ? regs.window_offset.window_y_offset : 0);
 
-    if (regs.mode_control.vport_scissor_enable) {
-        scsr.top_left_x = std::max(scsr.top_left_x, s16(regs.viewport_scissors[i].top_left_x));
-        scsr.top_left_y = std::max(scsr.top_left_y, s16(regs.viewport_scissors[i].top_left_y));
+    if (mode.vport_scissor_enable) {
+        scsr.top_left_x = std::max(scsr.top_left_x, s16(entry.top_left_x));
+        scsr.top_left_y = std::max(scsr.top_left_y, s16(entry.top_left_y));
         scsr.bottom_right_x = std::min(AmdGpu::Scissor::Clamp(scsr.bottom_right_x),
-                                       regs.viewport_scissors[i].bottom_right_x);
+                                       entry.bottom_right_x);
         scsr.bottom_right_y = std::min(AmdGpu::Scissor::Clamp(scsr.bottom_right_y),
-                                       regs.viewport_scissors[i].bottom_right_y);
+                                       entry.bottom_right_y);
     }
     if (ui_full_scissor[0] && scsr.top_left_x <= 0 && scsr.top_left_y <= 0 &&
         scsr.top_left_x + s32(scsr.GetWidth()) >= s32(ui_full_scissor[0]) &&
@@ -8242,20 +10541,24 @@ vk::Rect2D Rasterizer::DrawScissor(u32 i) const {
 void Rasterizer::UpdateViewportScissorState() const {
     auto& dc = Dc();
     const auto& regs = Regs();
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::UpdateViewportScissorState);
+    const auto& polygon = fields ? fields->polygon_control : regs.polygon_control;
+    const auto& clipper = fields ? fields->clipper_control : regs.clipper_control;
+    const bool clip_disabled = fields ? fields->IsClipDisabled() : regs.IsClipDisabled();
 
     boost::container::static_vector<vk::Viewport, AmdGpu::NUM_VIEWPORTS> viewports;
     boost::container::static_vector<vk::Rect2D, AmdGpu::NUM_VIEWPORTS> scissors;
 
-    if (regs.polygon_control.enable_window_offset &&
+    if (polygon.enable_window_offset &&
         (regs.window_offset.window_x_offset != 0 || regs.window_offset.window_y_offset != 0)) {
         LOG_ERROR(Render_Vulkan,
                   "PA_SU_SC_MODE_CNTL.VTX_WINDOW_OFFSET_ENABLE support is not yet implemented.");
     }
 
-    const auto& vp_ctl = regs.viewport_control;
+    const auto& vp_ctl = fields ? fields->viewport_control : regs.viewport_control;
     for (u32 i = 0; i < AmdGpu::NUM_VIEWPORTS; i++) {
-        const auto& vp = regs.viewports[i];
-        const auto& vp_d = regs.viewport_depths[i];
+        const auto& vp = fields && i == 0 ? fields->viewports0 : regs.viewports[i];
+        const auto& vp_d = fields && i == 0 ? fields->viewport_depths0 : regs.viewport_depths[i];
         if (vp.xscale == 0) {
             continue;
         }
@@ -8269,7 +10572,7 @@ void Rasterizer::UpdateViewportScissorState() const {
         // https://gitlab.freedesktop.org/mesa/mesa/-/blob/209a0ed/src/amd/vulkan/radv_cmd_buffer.c#L3103-3109
         // When the clip space is ranged [-1...1], the zoffset is centered.
         // By reversing the above viewport calculations, we get the following:
-        if (regs.clipper_control.clip_space == AmdGpu::ClipSpace::MinusWToW) {
+        if (clipper.clip_space == AmdGpu::ClipSpace::MinusWToW) {
             viewport.minDepth = zoffset - zscale;
             viewport.maxDepth = zoffset + zscale;
         } else {
@@ -8283,7 +10586,7 @@ void Rasterizer::UpdateViewportScissorState() const {
             viewport.maxDepth = std::min(viewport.maxDepth, 1.f);
         }
 
-        if (regs.IsClipDisabled()) {
+        if (clip_disabled) {
             // In case if clipping is disabled we patch the shader to convert vertex position
             // from screen space coordinates to NDC by defining a render space as full hardware
             // window range [0..16383, 0..16383] and setting the viewport to its size.
@@ -8336,57 +10639,66 @@ void Rasterizer::UpdateViewportScissorState() const {
 void Rasterizer::UpdateDepthStencilState() const {
     const auto& regs = Regs();
     auto& dynamic_state = scheduler.GetDynamicState();
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::UpdateDepthStencilState);
+    const auto& depth = fields ? fields->depth_control : regs.depth_control;
+    const auto& polygon = fields ? fields->polygon_control : regs.polygon_control;
+    const auto& offset = fields ? fields->poly_offset : regs.poly_offset;
+    const auto& stencil = fields ? fields->stencil_control : regs.stencil_control;
+    const auto& ref_front = fields ? fields->stencil_ref_front : regs.stencil_ref_front;
+    const auto& ref_back = fields ? fields->stencil_ref_back : regs.stencil_ref_back;
+    const auto bounds_min = fields ? fields->depth_bounds_min : regs.depth_bounds_min;
+    const auto bounds_max = fields ? fields->depth_bounds_max : regs.depth_bounds_max;
 
     const auto depth_test_enabled =
-        regs.depth_control.depth_enable && regs.depth_buffer.DepthValid();
+        depth.depth_enable && regs.depth_buffer.DepthValid();
     dynamic_state.SetDepthTestEnabled(depth_test_enabled);
     if (depth_test_enabled) {
-        dynamic_state.SetDepthWriteEnabled(regs.depth_control.depth_write_enable &&
+        dynamic_state.SetDepthWriteEnabled(depth.depth_write_enable &&
                                            !regs.depth_render_control.depth_clear_enable);
-        dynamic_state.SetDepthCompareOp(LiverpoolToVK::CompareOp(regs.depth_control.depth_func));
+        dynamic_state.SetDepthCompareOp(LiverpoolToVK::CompareOp(depth.depth_func));
     }
 
-    const auto depth_bounds_test_enabled = regs.depth_control.depth_bounds_enable;
+    const auto depth_bounds_test_enabled = depth.depth_bounds_enable;
     dynamic_state.SetDepthBoundsTestEnabled(depth_bounds_test_enabled);
     if (depth_bounds_test_enabled) {
-        dynamic_state.SetDepthBounds(regs.depth_bounds_min, regs.depth_bounds_max);
+        dynamic_state.SetDepthBounds(bounds_min, bounds_max);
     }
 
-    const auto depth_bias_enabled = regs.polygon_control.NeedsBias();
+    const auto depth_bias_enabled = polygon.NeedsBias();
     dynamic_state.SetDepthBiasEnabled(depth_bias_enabled);
     if (depth_bias_enabled) {
-        const bool front = regs.polygon_control.enable_polygon_offset_front;
+        const bool front = polygon.enable_polygon_offset_front;
         dynamic_state.SetDepthBias(
-            front ? regs.poly_offset.front_offset : regs.poly_offset.back_offset,
-            regs.poly_offset.depth_bias,
-            (front ? regs.poly_offset.front_scale : regs.poly_offset.back_scale) / 16.f);
+            front ? offset.front_offset : offset.back_offset,
+            offset.depth_bias,
+            (front ? offset.front_scale : offset.back_scale) / 16.f);
     }
 
     const auto stencil_test_enabled =
-        regs.depth_control.stencil_enable && regs.depth_buffer.StencilValid();
+        depth.stencil_enable && regs.depth_buffer.StencilValid();
     dynamic_state.SetStencilTestEnabled(stencil_test_enabled);
     if (stencil_test_enabled) {
         const StencilOps front_ops{
-            .fail_op = LiverpoolToVK::StencilOp(regs.stencil_control.stencil_fail_front),
-            .pass_op = LiverpoolToVK::StencilOp(regs.stencil_control.stencil_zpass_front),
-            .depth_fail_op = LiverpoolToVK::StencilOp(regs.stencil_control.stencil_zfail_front),
-            .compare_op = LiverpoolToVK::CompareOp(regs.depth_control.stencil_ref_func),
+            .fail_op = LiverpoolToVK::StencilOp(stencil.stencil_fail_front),
+            .pass_op = LiverpoolToVK::StencilOp(stencil.stencil_zpass_front),
+            .depth_fail_op = LiverpoolToVK::StencilOp(stencil.stencil_zfail_front),
+            .compare_op = LiverpoolToVK::CompareOp(depth.stencil_ref_func),
         };
-        const StencilOps back_ops = regs.depth_control.backface_enable ? StencilOps{
-            .fail_op = LiverpoolToVK::StencilOp(regs.stencil_control.stencil_fail_back),
-            .pass_op = LiverpoolToVK::StencilOp(regs.stencil_control.stencil_zpass_back),
-            .depth_fail_op = LiverpoolToVK::StencilOp(regs.stencil_control.stencil_zfail_back),
-            .compare_op = LiverpoolToVK::CompareOp(regs.depth_control.stencil_bf_func),
+        const StencilOps back_ops = depth.backface_enable ? StencilOps{
+            .fail_op = LiverpoolToVK::StencilOp(stencil.stencil_fail_back),
+            .pass_op = LiverpoolToVK::StencilOp(stencil.stencil_zpass_back),
+            .depth_fail_op = LiverpoolToVK::StencilOp(stencil.stencil_zfail_back),
+            .compare_op = LiverpoolToVK::CompareOp(depth.stencil_bf_func),
         } : front_ops;
         dynamic_state.SetStencilOps(front_ops, back_ops);
 
         const bool stencil_clear = regs.depth_render_control.stencil_clear_enable;
-        const auto front = regs.stencil_ref_front;
+        const auto front = ref_front;
         const auto back =
-            regs.depth_control.backface_enable ? regs.stencil_ref_back : regs.stencil_ref_front;
+            depth.backface_enable ? ref_back : ref_front;
         // GCN REPLACE_OP writes DB_STENCILREFMASK.STENCILOPVAL, so a face whose stencil ops
         // include ReplaceOp takes its Vulkan reference from op_val.
-        const auto& sc = regs.stencil_control;
+        const auto& sc = stencil;
         const auto uses_op_val = [](AmdGpu::StencilFunc fail, AmdGpu::StencilFunc zpass,
                                     AmdGpu::StencilFunc zfail) {
             return fail == AmdGpu::StencilFunc::ReplaceOp ||
@@ -8396,16 +10708,16 @@ void Rasterizer::UpdateDepthStencilState() const {
         const bool front_op =
             uses_op_val(sc.stencil_fail_front, sc.stencil_zpass_front, sc.stencil_zfail_front);
         const bool back_op =
-            regs.depth_control.backface_enable
+            depth.backface_enable
                 ? uses_op_val(sc.stencil_fail_back, sc.stencil_zpass_back, sc.stencil_zfail_back)
                 : front_op;
         const auto ref_conflict = [](AmdGpu::CompareFunc func, const AmdGpu::StencilRefMask& ref) {
             return func != AmdGpu::CompareFunc::Always && func != AmdGpu::CompareFunc::Never &&
                    ref.stencil_test_val != ref.stencil_op_val;
         };
-        if ((front_op && ref_conflict(regs.depth_control.stencil_ref_func, front)) ||
-            (back_op && regs.depth_control.backface_enable &&
-             ref_conflict(regs.depth_control.stencil_bf_func, back))) {
+        if ((front_op && ref_conflict(depth.stencil_ref_func, front)) ||
+            (back_op && depth.backface_enable &&
+             ref_conflict(depth.stencil_bf_func, back))) {
             LOG_WARNING(Render_Vulkan, "Stencil test requires test_val while ReplaceOp requires "
                                        "op_val; the stencil test will use op_val");
         }
@@ -8435,21 +10747,25 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
                type == AmdGpu::PrimitiveType::QuadList || type == AmdGpu::PrimitiveType::RectList;
     };
 
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::UpdatePrimitiveState);
+    const auto primitive = fields ? fields->primitive_type : regs.primitive_type;
+    const auto& polygon = fields ? fields->polygon_control : regs.polygon_control;
+    const auto& clipper = fields ? fields->clipper_control : regs.clipper_control;
     const auto prim_restart =
         (regs.enable_primitive_restart & 1) != 0 &&
-        (instance.IsListRestartSupported() || !is_list_topology(regs.primitive_type)) &&
-        (instance.IsPatchListRestartSupported() || !is_patch_list_topology(regs.primitive_type));
+        (instance.IsListRestartSupported() || !is_list_topology(primitive)) &&
+        (instance.IsPatchListRestartSupported() || !is_patch_list_topology(primitive));
     ASSERT_MSG(!is_indexed || !prim_restart || regs.primitive_restart_index == 0xFFFF ||
                    regs.primitive_restart_index == 0xFFFFFFFF,
                "Primitive restart index other than -1 is not supported yet");
 
-    const auto cull_mode = LiverpoolToVK::IsPrimitiveCulled(regs.primitive_type)
-                               ? LiverpoolToVK::CullMode(regs.polygon_control.CullingMode())
+    const auto cull_mode = LiverpoolToVK::IsPrimitiveCulled(primitive)
+                               ? LiverpoolToVK::CullMode(polygon.CullingMode())
                                : vk::CullModeFlagBits::eNone;
-    const auto front_face = LiverpoolToVK::FrontFace(regs.polygon_control.front_face);
+    const auto front_face = LiverpoolToVK::FrontFace(polygon.front_face);
 
     dynamic_state.SetPrimitiveRestartEnabled(prim_restart);
-    dynamic_state.SetRasterizerDiscardEnabled(regs.clipper_control.dx_rasterization_kill);
+    dynamic_state.SetRasterizerDiscardEnabled(clipper.dx_rasterization_kill);
     dynamic_state.SetCullMode(cull_mode);
     dynamic_state.SetFrontFace(front_face);
 }
@@ -8463,7 +10779,8 @@ void Rasterizer::UpdateRasterizationState() const {
 void Rasterizer::UpdateColorBlendingState(const GraphicsPipeline* pipeline) const {
     const auto& regs = Regs();
     auto& dynamic_state = scheduler.GetDynamicState();
-    dynamic_state.SetBlendConstants(regs.blend_constants);
+    const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::UpdateColorBlendingState);
+    dynamic_state.SetBlendConstants(fields ? fields->blend_constants : regs.blend_constants);
     dynamic_state.SetColorWriteMasks(pipeline->GetGraphicsKey().write_masks);
     dynamic_state.SetAttachmentFeedbackLoopEnabled(attachment_feedback_loop);
 }
@@ -8606,6 +10923,7 @@ void Rasterizer::NoteFrameStart() {
     ReportUboStats();
     ReportSealedBinds();
     const u64 frame = BbStats::gpu_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+    BbEngine::GxConstantHomes::g_frames.fetch_add(1, std::memory_order_relaxed);
     // BB_BUFFER_STATS=1: how many earlier frames the GPU has not finished when the GPU thread
     // starts a frame — the lag that decides whether guest memory can be read in place.
     static const bool stats = [] {

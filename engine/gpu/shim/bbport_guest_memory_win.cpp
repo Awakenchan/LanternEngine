@@ -7,10 +7,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <windows.h>
+#include "common/path_util.h"
+#include "engine/ram_census.h"
+#include "engine/vram_arena.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 
 extern "C" unsigned char* runtime_memory_backing(uint64_t* direct_size);
@@ -19,8 +23,12 @@ extern "C" int win_mem_commit(uint64_t phys, uint64_t size);
 namespace BbGuestMemory {
 namespace {
 using u64 = std::uint64_t;
-constexpr u64 ChunkSize = u64(256) << 20;
-constexpr std::size_t MaxChunks = 256;
+constexpr std::size_t MaxChunks = 1024;
+
+u64 WindowBytes() {
+    static const u64 bytes = BbEngine::RamCensus::ImportWindowBytes(std::getenv("LANTERN_IMPORT_WINDOW_MB"));
+    return bytes;
+}
 
 const Vulkan::Instance* vk_instance = nullptr;
 std::uint32_t import_types = 0;
@@ -29,15 +37,33 @@ std::array<Chunk*, MaxChunks> chunks{};
 std::array<bool, MaxChunks> failed{};
 std::atomic<u64> chunk_bytes{0};
 
-std::uint32_t PickType(std::uint32_t bits) {
+std::array<std::uint32_t, VK_MAX_MEMORY_TYPES> TypeFlags(std::uint32_t& count) {
     const auto props = vk_instance->GetPhysicalDevice().getMemoryProperties();
-    for (std::uint32_t i = 0; i < props.memoryTypeCount; ++i) {
-        if ((bits & (1u << i)) &&
-            (props.memoryTypes[i].propertyFlags & vk::MemoryPropertyFlagBits::eHostVisible)) {
-            return i;
-        }
+    std::array<std::uint32_t, VK_MAX_MEMORY_TYPES> flags{};
+    count = props.memoryTypeCount;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        flags[i] = std::uint32_t(props.memoryTypes[i].propertyFlags);
     }
-    return ~0u;
+    return flags;
+}
+
+bool StrictImport() {
+    static const bool on = [] {
+        const bool enabled = BbEngine::VramArena::StrictImportEnabled(std::getenv("LANTERN_IMPORT_STRICT"));
+        if (enabled) {
+            std::printf("Guest memory: LANTERN_IMPORT_STRICT=1: the game's memory is imported only into a "
+                        "host-visible, host-coherent memory type, and BB_GUEST_IN_PLACE stays off when the arena "
+                        "cannot take that type\n");
+        }
+        return enabled;
+    }();
+    return on;
+}
+
+std::uint32_t PickType(std::uint32_t bits) {
+    std::uint32_t count = 0;
+    const auto flags = TypeFlags(count);
+    return BbEngine::VramArena::ImportType(bits, flags.data(), count, StrictImport());
 }
 
 bool Import(void* pointer, u64 size, vk::Buffer& buffer, vk::DeviceMemory& memory,
@@ -95,6 +121,15 @@ vk::ExternalMemoryHandleTypeFlagBits ChunkHandleType() {
     return vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
 }
 
+std::uint32_t ChunkMemoryTypes() {
+    if (!vk_instance || import_types == 0) {
+        return 0;
+    }
+    std::uint32_t count = 0;
+    const auto flags = TypeFlags(count);
+    return BbEngine::VramArena::ImportMask(import_types, flags.data(), count);
+}
+
 bool PcModelGpu(const Vulkan::Instance& instance) {
     static const bool ok = [&] {
         if (instance.GetVendorID() == 0x1002 && !instance.IsVertexInputDynamicState()) {
@@ -114,14 +149,15 @@ bool PcModelGpu(const Vulkan::Instance& instance) {
                         instance.GetVendorID());
             return false;
         }
-        if (const char* user = std::getenv("BB_GPU_USER_DIR"); user && *user && !(any && any[0] == '1')) {
-            const std::string path = std::string(user) + "/pc-model-hung";
-            if (std::FILE* mark = std::fopen(path.c_str(), "r")) {
+        if (const std::filesystem::path user = Common::FS::EnvPath("BB_GPU_USER_DIR"); !user.empty() && !(any && any[0] == '1')) {
+            const std::filesystem::path path = user / "pc-model-hung";
+            if (std::FILE* mark = _wfopen(path.c_str(), L"rb")) {
                 char tag[4] = {};
                 const bool current = std::fread(tag, 1, 3, mark) == 3 && std::memcmp(tag, "[2]", 3) == 0;
                 std::fclose(mark);
                 if (!current) {
-                    std::remove(path.c_str());
+                    std::error_code removed;
+                    std::filesystem::remove(path, removed);
                     std::printf("Guest memory: an older pc-model-hung mark was removed: the freezes that wrote it "
                                 "came from the object motion worker, fixed since\n");
                     return true;
@@ -152,7 +188,7 @@ bool Usable(const Vulkan::Instance& instance) {
         vk::Buffer buffer;
         vk::DeviceMemory memory;
         const char* step = "mapping a test section";
-        const bool imported = view && Import(view, Size, buffer, memory, &step);
+        bool imported = view && Import(view, Size, buffer, memory, &step);
         if (imported) {
             const vk::Device dev = instance.GetDevice();
             const auto [arena_result, arena] = dev.createBuffer({
@@ -167,18 +203,32 @@ bool Usable(const Vulkan::Instance& instance) {
                 const auto [props_result, props] = dev.getMemoryHostPointerPropertiesEXT(
                     vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT, view);
                 import_types = props_result == vk::Result::eSuccess ? props.memoryTypeBits : 0;
-                if ((arena_types & import_types) == 0) {
-                    std::printf("Guest memory: the arena lists no memory type a host import may "
-                                "use (0x%x, imports 0x%x): its blocks are bound to imports anyway, "
-                                "outside the Vulkan spec\n",
-                                arena_types, import_types);
+                std::uint32_t count = 0;
+                const auto flags = TypeFlags(count);
+                const std::uint32_t valid = BbEngine::VramArena::ImportMask(import_types, flags.data(), count);
+                if (!BbEngine::VramArena::InPlaceAllowed(arena_types, valid)) {
+                    if (StrictImport()) {
+                        std::printf("Guest memory: BB_GUEST_IN_PLACE=1 refused (LANTERN_IMPORT_STRICT=1), the game's "
+                                    "memory stays copied: the arena's memory types (0x%x) include no host-coherent "
+                                    "type the import takes (imports 0x%x, valid 0x%x), and binding it there is "
+                                    "outside the Vulkan spec\n",
+                                    arena_types, import_types, valid);
+                        imported = false;
+                    } else {
+                        std::printf("Guest memory: the arena lists no memory type a host import may "
+                                    "use (0x%x, imports 0x%x): its blocks are bound to imports anyway, "
+                                    "outside the Vulkan spec (LANTERN_IMPORT_STRICT=1 refuses it)\n",
+                                    arena_types, import_types);
+                    }
                 }
                 dev.destroyBuffer(arena);
             }
             dev.destroyBuffer(buffer);
             dev.freeMemory(memory);
-        } else {
+        } else if (view) {
             std::printf("Guest memory: importing a section view failed at %s\n", step);
+        }
+        if (!imported) {
             vk_instance = nullptr;
         }
         if (view) {
@@ -198,8 +248,9 @@ void Install(const Vulkan::Instance& instance) {
         return;
     }
     std::printf("Guest memory: the GPU imports the game's memory in %llu MiB chunks as it uses "
-                "them (VK_EXT_external_memory_host)\n",
-                (unsigned long long)(ChunkSize >> 20));
+                "them (VK_EXT_external_memory_host); each import pins its pages in RAM "
+                "(LANTERN_IMPORT_WINDOW_MB=16, 32, 64 or 128: smaller windows, only what the GPU uses)\n",
+                (unsigned long long)(WindowBytes() >> 20));
 }
 
 namespace {
@@ -208,12 +259,12 @@ std::array<bool, MaxChunks> queued{};
 void ImportChunk(u64 n) {
     u64 direct_size = 0;
     unsigned char* backing = runtime_memory_backing(&direct_size);
-    const u64 size = std::min(ChunkSize, direct_size - n * ChunkSize);
+    const u64 size = std::min(WindowBytes(), direct_size - n * WindowBytes());
     vk::Buffer buffer;
     vk::DeviceMemory memory;
     const char* step = "committing its pages";
-    if (win_mem_commit(n * ChunkSize, size) != 0 ||
-        !Import(backing + n * ChunkSize, size, buffer, memory, &step)) {
+    if (win_mem_commit(n * WindowBytes(), size) != 0 ||
+        !Import(backing + n * WindowBytes(), size, buffer, memory, &step)) {
         {
             std::scoped_lock lk{mutex};
             failed[n] = true;
@@ -222,11 +273,11 @@ void ImportChunk(u64 n) {
         if (reports++ < 4) {
             std::fprintf(stderr, "Guest memory: importing direct memory %#llx+%llu MiB failed at "
                          "%s; it stays copied as before\n",
-                         (unsigned long long)(n * ChunkSize), (unsigned long long)(size >> 20), step);
+                         (unsigned long long)(n * WindowBytes()), (unsigned long long)(size >> 20), step);
         }
         return;
     }
-    auto* chunk = new Chunk{n * ChunkSize, size, buffer, memory, 0};
+    auto* chunk = new Chunk{n * WindowBytes(), size, buffer, memory, 0};
     {
         std::scoped_lock lk{mutex};
         static std::uint32_t next_index = 0;
@@ -234,17 +285,35 @@ void ImportChunk(u64 n) {
         chunks[n] = chunk;
     }
     const u64 total = chunk_bytes.fetch_add(size) + size;
+    constexpr u64 Step = u64(256) << 20;
+    if (size < Step && total / Step == (total - size) / Step) return;
     std::printf("Guest memory: direct memory %#llx+%llu MiB imported for the GPU, %llu MiB so far\n",
-                (unsigned long long)(n * ChunkSize), (unsigned long long)(size >> 20),
+                (unsigned long long)(n * WindowBytes()), (unsigned long long)(size >> 20),
                 (unsigned long long)(total >> 20));
 }
+}
+
+std::size_t Imported(std::uint64_t* phys, std::uint64_t* size, std::size_t max) {
+    std::scoped_lock lk{mutex};
+    std::size_t count = 0;
+    for (const Chunk* chunk : chunks) {
+        if (!chunk || count == max) continue;
+        phys[count] = chunk->phys;
+        size[count] = chunk->size;
+        ++count;
+    }
+    return count;
+}
+
+std::uint64_t ImportWindow() {
+    return WindowBytes();
 }
 
 const Chunk* Find(std::uint64_t phys) {
     if (!vk_instance) {
         return nullptr;
     }
-    const u64 n = phys / ChunkSize;
+    const u64 n = phys / WindowBytes();
     if (n >= MaxChunks) {
         return nullptr;
     }
@@ -253,7 +322,7 @@ const Chunk* Find(std::uint64_t phys) {
         return chunks[n];
     }
     u64 direct_size = 0;
-    if (!runtime_memory_backing(&direct_size) || n * ChunkSize >= direct_size) {
+    if (!runtime_memory_backing(&direct_size) || n * WindowBytes() >= direct_size) {
         return nullptr;
     }
     queued[n] = true;

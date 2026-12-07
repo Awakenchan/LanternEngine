@@ -13,10 +13,12 @@ SOURCE = (".c", ".cc", ".cpp", ".h", ".hpp", ".inc")
 SCANNED = SOURCE + (".cs", ".py", ".sh")
 INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
 LITERAL = re.compile(r'"([A-Za-z0-9_.\-/]+\.[A-Za-z0-9_]+)"')
-WHOLE = ["engine/build.sh", "engine/tests/gate-groups.txt", "engine/tools/gate_select.py"]
+WHOLE = ["engine/build.sh", "engine/tests/gate-groups.txt", "engine/tools/gate_select.py",
+         "engine/tools/test_groups.sh"]
 INERT = ["notes/*", "faq/*", "*.md", "package-template/*", "server/*", "tools/*",
          ".github/*", "build.ps1", "Build.exe", "NOTICE", ".gitignore", ".gitattributes"]
 GUARDED = ("engine/", "launcher/")
+TIERS = ("fast", "lane")
 RESOLVED = {}
 EDGES = {}
 
@@ -95,60 +97,92 @@ def closure(roots):
     return {os.path.relpath(p, ROOT).replace(os.sep, "/") for p in seen}
 
 
-def everything(where, reason):
-    print("ALL")
-    print("gate fast: %s, %s, every group runs" % (where, reason), file=sys.stderr)
-
-
-def main():
-    groups = {}
-    always = set()
-    with open(os.path.join(ENGINE, "tests", "gate-groups.txt"), encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
+def parse_groups(text):
+    groups = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        name, _, rest = line.partition(":")
+        marks = set()
+        roots, patterns = [], []
+        for token in rest.split():
+            if token.startswith("@"):
+                marks.add(token)
                 continue
-            name, _, rest = line.partition(":")
-            tokens = rest.split()
-            if "@always" in tokens:
-                always.add(name)
-            roots, patterns = [], []
-            for token in tokens:
-                if token == "@always":
-                    continue
-                rooted = token.startswith("/")
-                relative = token[1:] if rooted else token
-                if any(c in token for c in "*?["):
-                    patterns.append(relative if rooted else "engine/" + relative)
-                else:
-                    roots.append(os.path.normpath(os.path.join(ROOT if rooted else ENGINE, relative)))
-            groups[name] = (closure(roots), patterns)
-    try:
-        where, changed = changed_files()
-    except (subprocess.CalledProcessError, OSError, RuntimeError) as error:
-        everything("no change list", str(error).strip().splitlines()[0] if str(error).strip() else "git failed")
-        return
-    run = set(always)
+            rooted = token.startswith("/")
+            relative = token[1:] if rooted else token
+            if any(c in token for c in "*?["):
+                patterns.append(relative if rooted else "engine/" + relative)
+            else:
+                roots.append(os.path.normpath(os.path.join(ROOT if rooted else ENGINE, relative)))
+        groups.append((name, marks, roots, patterns))
+    return groups
+
+
+def choose(groups, files, changed, tier):
+    always = {name for name, marks, _, _ in groups if "@always" in marks}
+    protect = {name for name, marks, _, _ in groups if "@protect" in marks}
+    run = set(protect) if tier == "lane" else always | protect
     unmapped = []
     for status, path in changed:
         if path in WHOLE:
-            everything(where, path + " changed")
-            return
+            return None, path + " changed"
         if status in "DR" and path.startswith(GUARDED):
-            everything(where, path + " deleted or renamed")
-            return
+            return None, path + " deleted or renamed"
         hit = False
-        for name, (files, patterns) in groups.items():
-            if path in files or any(fnmatch.fnmatchcase(path, p) for p in patterns):
+        for name, _, _, patterns in groups:
+            if path in files[name] or any(fnmatch.fnmatchcase(path, p) for p in patterns):
                 run.add(name)
                 hit = True
         if not hit and not any(fnmatch.fnmatchcase(path, p) for p in INERT) and path.startswith(GUARDED):
             unmapped.append(path)
     if unmapped:
-        everything(where, "no group maps " + " ".join(unmapped[:5]))
+        return None, "no group maps " + " ".join(unmapped[:5])
+    return sorted(run), None
+
+
+def shard(groups, asked):
+    names = [name for name, _, _, _ in groups]
+    wanted = asked.split()
+    unknown = [name for name in wanted if name not in names]
+    if unknown:
+        return None, "no group named " + " ".join(unknown)
+    return [name for name in names if name in wanted], None
+
+
+def main():
+    with open(os.path.join(ENGINE, "tests", "gate-groups.txt"), encoding="utf-8") as handle:
+        groups = parse_groups(handle.read())
+    asked = os.environ.get("BB_GATE_GROUPS", "").strip()
+    if asked:
+        run, error = shard(groups, asked)
+        if run is None:
+            print("gate shard: " + error, file=sys.stderr)
+            sys.exit(2)
+        print(" ".join(run))
+        print("gate shard: exactly %d group(s) from BB_GATE_GROUPS, not a whole gate" % len(run), file=sys.stderr)
         return
-    print(" ".join(sorted(run)))
-    print("gate fast: %s, %d change(s), %d of %d groups run" % (where, len(changed), len(run), len(groups)), file=sys.stderr)
+    tier = os.environ.get("BB_GATE", "fast")
+    if tier not in TIERS:
+        tier = "fast"
+    try:
+        where, changed = changed_files()
+    except (subprocess.CalledProcessError, OSError, RuntimeError) as error:
+        reason = str(error).strip().splitlines()[0] if str(error).strip() else "git failed"
+        print("ALL")
+        print("gate %s: no change list, %s, every group runs" % (tier, reason), file=sys.stderr)
+        return
+    files = {name: closure(roots) for name, _, roots, _ in groups}
+    run, reason = choose(groups, files, changed, tier)
+    if run is None:
+        print("ALL")
+        print("gate %s: %s, %s, every group runs" % (tier, where, reason), file=sys.stderr)
+        return
+    print(" ".join(run))
+    print("gate %s: %s, %d change(s), %d of %d groups run" % (tier, where, len(changed), len(run), len(groups)),
+          file=sys.stderr)
 
 
-main()
+if __name__ == "__main__":
+    main()

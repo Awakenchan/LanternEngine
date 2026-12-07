@@ -80,10 +80,12 @@ int main() {
            "the report line");
 
     std::vector<std::thread> threads;
-    static const char* names[] = {"c", "d", "e", "f", "g", "h"};
+    constexpr int kFill = kMaxSteps - 2;
+    static std::vector<std::string> names;
+    for (int i = 0; i < kFill; ++i) names.push_back("fill-" + std::to_string(i));
     for (int t = 0; t < 6; ++t) {
         threads.emplace_back([t] {
-            for (int i = 0; i < 1000; ++i) Register(names[(t + i) % 6], Off);
+            for (int i = 0; i < 1000; ++i) Register(names[(t + i) % kFill].c_str(), Off);
         });
     }
     for (auto& t : threads) t.join();

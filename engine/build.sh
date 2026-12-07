@@ -4,9 +4,9 @@ cd -- "$(dirname -- "$0")"
 mkdir -p out
 case ${BB_GATE:-} in
     '') ;;
-    fast) BB_LTO=OFF BB_PGO=off BB_CCACHE=1; export CCACHE_NOHASHDIR=${CCACHE_NOHASHDIR:-1} ;;
+    fast|lane) BB_LTO=OFF BB_PGO=off BB_CCACHE=1; export CCACHE_NOHASHDIR=${CCACHE_NOHASHDIR:-1} ;;
     full) BB_LTO=ON ;;
-    *) echo "BB_GATE is fast or full, not $BB_GATE" >&2; exit 1 ;;
+    *) echo "BB_GATE is fast, lane or full, not $BB_GATE" >&2; exit 1 ;;
 esac
 if [[ -z ${CC:-} ]]; then
     CC=$(command -v cc || command -v gcc || true)
@@ -226,7 +226,7 @@ gpu_cache_versions() {
 }
 gpu_cache_stream() {
     { gpu_cache_inputs | xargs cat; gpu_cache_versions; } | tr -d '\r' |
-        grep -v -E 'Shader::Native::Capture|shader_recompiler/native/capture\.h|lab_flat|fetch_override|GxWholeCensus|engine/gx_whole_census|GxWhole::Owed|owed_check|on_mark|GxWholeKey|Lantern::Switches::(Get|Load)\(\)\.frame_stats|"lantern_switches\.h"' |
+        grep -v -E 'Shader::Native::Capture|shader_recompiler/native/capture\.h|lab_flat|fetch_override|GxWholeCensus|engine/gx_whole_census|GxWhole::Owed|owed_check|on_mark|GxWholeKey|GxShaderStore::|engine/gx_shader_store|pipeline_ready_counts|pipeline_compile_queue\.h|PipelineManifest::|pipeline_manifest\.h|PipelineLibrary::|pipeline_library\.h|warmup->owners|Lantern::Switches::(Get|Load)\(\)\.frame_stats|"lantern_switches\.h"|SavedMetaMemo::|saved_meta_memo\.h' |
         sed -E 's#^[[:space:]]*//.*$##; s/[[:space:]]+$//' | grep -v '^$'
 }
 gpu_cache_id() {
@@ -243,7 +243,7 @@ cp -f gpu-cache.accepted.id out/gpu-cache.accepted.id
 # $ORIGIN/gpu: packaged copies keep the library next to the binary without patching it.
 gpu=(-Lout/gpu -lbbgpu -Wl,-rpath,'$ORIGIN/gpu' -Wl,-rpath,"$PWD/out/gpu" -rdynamic)
 runtime=(src/host.c src/wait_stats.c src/blocked.c src/sys/*.c)
-sys_tests=(tests/sys_test_host.c src/sys/*.c)
+sys_tests=(tests/sys_test_host.c src/sys/*.c)
 no_dialog=(-include tests/no_dialog.h)
 link=(-no-pie)
 if [[ -n $windows ]]; then
@@ -269,8 +269,8 @@ if [[ ! -f out/libatrac9.a || -n $(find third_party/LibAtrac9/C/src -newer out/l
     for source in "${atrac9[@]}"; do "$CC" -std=c99 -O2 -g -w -c "$source" -o "out/atrac9/$(basename "${source%.c}").o"; done
     ar rcs out/libatrac9.a out/atrac9/*.o
 fi
-# Windows: the link includes the GPU library's link-time optimization (a minute or more), and
-# run.bat builds before every start, so an up-to-date executable is kept.
+# Windows: the link includes the GPU library's link-time optimization (a minute or more), so an
+# up-to-date executable is kept.
 gpu_inputs=(out/gpu/libbbgpu.a out/gpu/bbgpu_link.txt)
 if [[ -n $windows ]]; then
     # Native bridge dependencies can change without changing libbbgpu.a itself.
@@ -330,6 +330,8 @@ if [[ ${1:-} == --test ]]; then
     export BB_BOOT_INSTALL_IMAGE=${BB_BOOT_INSTALL_IMAGE:-} BB_BOOT_INSTALL_ASSETS=${BB_BOOT_INSTALL_ASSETS:-}
     test_link=()
     if [[ -n $windows ]]; then test_link=(-lws2_32 -lwinpthread -Wl,--disable-dynamicbase,--disable-high-entropy-va); fi
+    fmt_include=() fmt_libdir=()
+    if [[ -z $windows ]]; then read -r -a fmt_include <<< "$(pkg-config --cflags-only-I fmt)"; read -r -a fmt_libdir <<< "$(pkg-config --libs-only-L fmt)"; fi
     no_dialog_gate build.sh out/gpu/build.ninja || exit 1
     planted=out/test-tmp/no-dialog-$$
     mkdir -p "$planted" || { echo "test gate: cannot make $planted" >&2; exit 1; }
@@ -344,25 +346,24 @@ if [[ ${1:-} == --test ]]; then
         "$compiler" "${no_dialog[@]}" -x $language -O1 -Wall -Wextra -Werror -Wno-deprecated tests/test_no_dialog_assert.c -o out/no-dialog-assert-$language-test || exit 1
         no_dialog_rc=0
         timeout 60 out/no-dialog-assert-$language-test > /dev/null 2> out/no-dialog-assert-$language.log || no_dialog_rc=$?
-        if (( no_dialog_rc == 0 || no_dialog_rc == 124 )) || ! grep -q 'Assertion failed' out/no-dialog-assert-$language.log; then
+        if (( no_dialog_rc == 0 || no_dialog_rc == 124 )) || ! grep -qE 'Assertion .*failed' out/no-dialog-assert-$language.log; then
             echo "no-dialog-assert-$language-test: FAILED (exit $no_dialog_rc, a failed assert must print to stderr and exit)" >&2; cat out/no-dialog-assert-$language.log >&2; exit 1
         fi
-        echo "no-dialog-assert-$language-test: ok (exit $no_dialog_rc, $(grep -m1 'Assertion failed' out/no-dialog-assert-$language.log))"
+        echo "no-dialog-assert-$language-test: ok (exit $no_dialog_rc, $(grep -m1 -E 'Assertion .*failed' out/no-dialog-assert-$language.log))"
     done
     gate_run=ALL
-    if [[ ${BB_GATE:-} == fast ]]; then
+    if [[ ${BB_GATE:-} == fast || ${BB_GATE:-} == lane || -n ${BB_GATE_GROUPS:-} ]]; then
         gate_python=python3
         "$gate_python" -c "" 2>/dev/null || gate_python=python
-        gate_run=$("$gate_python" -I tools/gate_select.py) || gate_run=ALL
+        if [[ -n ${BB_GATE_GROUPS:-} ]]; then
+            gate_run=$("$gate_python" -I tools/gate_select.py) || { echo "BB_GATE_GROUPS=$BB_GATE_GROUPS: not groups of tests/gate-groups.txt" >&2; exit 1; }
+        else
+            gate_run=$("$gate_python" -I tools/gate_select.py) || gate_run=ALL
+        fi
         [[ -n ${gate_run//[[:space:]]/} ]] || gate_run=ALL
     fi
-    gate_skipped=()
     wanted() { [[ " $gate_run " == *" ALL "* || " $gate_run " == *" $1 "* ]]; }
-    want() {
-        if wanted "$1"; then echo "== test group $1"; return 0; fi
-        [[ " ${gate_skipped[*]} " == *" $1 "* ]] || gate_skipped+=("$1")
-        return 1
-    }
+    source tools/test_groups.sh
     sys_objects() {
         local dir=out/test-obj/$1 source
         shift
@@ -376,348 +377,28 @@ if [[ ${1:-} == --test ]]; then
         sys_objects plain "${sys_flags[@]}"
         mapfile -t sys_plain < <(sys_list plain)
     fi
-    if want runtime-core; then
+    if wanted settings || wanted launcher; then
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" $([[ -n $windows ]] && echo -include gpu/win_compat.h) -I. -Igpu/shim tests/test_settings_writes.cpp gpu/shim/bbport_settings.cpp gpu/shim/bbport_menu_i18n.cpp -o out/settings-writes-test
+    fi
+    test_ninja=()
+    if wanted server; then test_ninja+=(bbnet-registration-test thd-wire-test room-wire-test room-crypto-test room-link-test room-link-errors-test room-host-test room-announce-test room-status-test room-service-test sandbox-test sandbox-mutant-test); fi
+    if wanted gpu-hooks; then test_ninja+=(engine-hooks-test frame-rate-test widescreen-test engine-menu-memory-test native-local-shadows-test frame-rate-mutant-test cheats-code-test cheats-code-mutant-test boot-install-test gx-whole-hooks-test gx-whole-hooks-mutant-test discard-kind-test discard-kind-mutant-test); fi
+    if (( ${#test_ninja[@]} )); then ninja -C out/gpu ${BB_JOBS:+-j "$BB_JOBS"} "${test_ninja[@]}"; fi
+    test_group_runtime_core() {
     "$CC" "${no_dialog[@]}" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc -DLANTERN_SWITCH_C_STUB tests/test_pad.c "${sys_plain[@]}" out/libatrac9.a -lm "${libraries[@]}" "${test_link[@]}" -o out/pad-test
     out/pad-test
     "$CC" "${no_dialog[@]}" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc -DLANTERN_SWITCH_C_STUB tests/test_runtime.c src/host.c src/wait_stats.c src/blocked.c "${sys_plain[@]}" out/libatrac9.a -lm "${libraries[@]}" "${test_link[@]}" -o out/runtime-test
     out/runtime-test
     "$CC" "${no_dialog[@]}" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc -DLANTERN_SWITCH_C_STUB tests/test_sema.c src/host.c src/wait_stats.c src/blocked.c "${sys_plain[@]}" out/libatrac9.a -lm "${libraries[@]}" "${test_link[@]}" -o out/sema-test
     out/sema-test
-    fi
-    if want runtime-sys; then
+    }
+    test_group_runtime_sys() {
     sys_objects gnu -D_GNU_SOURCE "${sys_flags[@]}"
     mapfile -t sys_gnu < <(sys_list gnu)
     "$CC" "${no_dialog[@]}" "${cstd[@]}" -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc -DLANTERN_SWITCH_C_STUB tests/test_content.c "${sys_gnu[@]}" out/libatrac9.a -lm "${libraries[@]}" "${test_link[@]}" -o out/content-test
     out/content-test
     "$CC" "${no_dialog[@]}" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc -DLANTERN_SWITCH_C_STUB tests/test_sys_rtc.c "${sys_plain[@]}" out/libatrac9.a -lm "${libraries[@]}" "${test_link[@]}" -o out/sys-rtc-test
     out/sys-rtc-test
-    fi
-    if want toml-patch; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Wno-deprecated-declarations -I. tests/test_toml_patch.cpp start/toml_patch.cpp start/xml.cpp start/common.cpp -lexpat -lz $([[ -n $windows ]] && echo -lbcrypt) -o out/toml-patch-test
-    out/toml-patch-test
-    fi
-    if want game-heaps; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_game_heaps.cpp -o out/game-heaps-test && timeout 300 out/game-heaps-test && "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DGAME_HEAPS_TRIALS -I. tests/test_game_heaps.cpp -o out/game-heaps-trials && timeout 300 out/game-heaps-trials || exit 1
-    fi
-    if want gx-records; then
-    for mutants in "" "-DLANTERN_GX_RECORDS_MUTANTS -DLANTERN_GX_RECORD_HASH_MUTANTS"; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_records.cpp gpu/shim/engine/gx_bindings.cpp -o out/gx-records-test && timeout 300 out/gx-records-test || exit 1; done
-    fi
-    if want gx-whole; then
-    for mutants in "" -DLANTERN_GX_WHOLE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. tests/test_gx_whole.cpp -o out/gx-whole-test && timeout 300 out/gx-whole-test || exit 1; done
-    fi
-    if want cache-settings; then
-    for mutants in "" -DLANTERN_CACHE_SETTINGS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_cache_settings.cpp -o out/cache-settings-test && timeout 300 out/cache-settings-test || exit 1; done
-    fi
-    if want bottleneck-meter; then
-    for mutants in "" -DLANTERN_METER_RULE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. tests/test_bottleneck_meter.cpp gpu/shim/lantern_meter_threads.cpp -o out/bottleneck-meter-test && timeout 300 out/bottleneck-meter-test || exit 1; done
-    fi
-    if want gpu-stamps; then
-    for mutants in "" -DLANTERN_GPU_STAMPS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gpu_stamps.cpp -o out/gpu-stamps-test && timeout 300 out/gpu-stamps-test || exit 1; done
-    fi
-    if want gx-whole-stageb; then
-    for mutants in "" -DLANTERN_GX_STAGEB_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_whole_stageb.cpp -o out/gx-whole-stageb-test && timeout 300 out/gx-whole-stageb-test || exit 1; done
-    fi
-    if want gx-whole-owed-blocks; then
-    for mutants in "" -DLANTERN_GX_OWED_BLOCKS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_whole_owed_blocks.cpp -o out/gx-whole-owed-blocks-test && timeout 300 out/gx-whole-owed-blocks-test || exit 1; done
-    fi
-    if want gx-whole-targets; then
-    for mutants in "" -DLANTERN_GX_TARGETS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_whole_targets.cpp -o out/gx-whole-targets-test && timeout 300 out/gx-whole-targets-test || exit 1; done
-    fi
-    if want main-jobs-barrier; then
-    for mutants in "" -DLANTERN_MAIN_JOBS_BARRIER_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. tests/test_main_jobs_barrier.cpp "${test_link[@]}" -o out/main-jobs-barrier-test && timeout 300 out/main-jobs-barrier-test $([[ -n $mutants ]] && echo --mutants || echo --bench) || exit 1; done
-    fi
-    if want gx-stream-plan; then
-    for mutants in "" -DLANTERN_STREAM_PLAN_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror $mutants -I. tests/test_gx_stream_plan.cpp -o out/gx-stream-plan-test && timeout 60 out/gx-stream-plan-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
-    fi
-    if want utf8-wide; then
-    for mutants in "" -DLANTERN_UTF8_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror $mutants -I. tests/test_utf8_wide.cpp -o out/utf8-wide-test && timeout 60 out/utf8-wide-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
-    fi
-    if want ui-composition; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -UNDEBUG -I. tests/test_ui_composition.cpp -o out/ui-composition-test && timeout 300 out/ui-composition-test || exit 1
-    fi
-    if want upscaler-skips; then
-    for mutants in "" -DLANTERN_UPSCALER_SKIPS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_upscaler_skips.cpp -o out/upscaler-skips-test && timeout 300 out/upscaler-skips-test || exit 1; done
-    fi
-    if want dlss-rules; then
-    for mutants in "" -DLANTERN_DLSS_RULES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_dlss_rules.cpp -o out/dlss-rules-test && timeout 60 out/dlss-rules-test || exit 1; done
-    fi
-    if want fog-scale; then
-    for mutants in "" -DLANTERN_FOG_SCALE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_fog_scale.cpp -o out/fog-scale-test && timeout 60 out/fog-scale-test || exit 1; done
-    fi
-    if want fps-box; then
-    for mutants in "" -DLANTERN_FPS_BOX_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_fps_box.cpp -o out/fps-box-test && timeout 60 out/fps-box-test || exit 1; done
-    fi
-    if want lamp-fog-lights; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_lamp_fog_lights.cpp -o out/lamp-fog-lights-test && timeout 60 out/lamp-fog-lights-test || exit 1; for mutant in 1 2 3 4 5 6 7 8 9 10 11; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DLANTERN_LAMP_FOG_MUTANT=$mutant -I. tests/test_lamp_fog_lights.cpp -o out/lamp-fog-lights-mutant || exit 1; if timeout 60 out/lamp-fog-lights-mutant >/dev/null 2>&1; then echo "lamp-fog-lights mutant $mutant survived"; exit 1; fi; echo "lamp-fog-lights mutant $mutant caught"; done
-    fi
-    if want frame-gen-pacing; then
-    for mutants in "" -DLANTERN_FG_PACING_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_frame_gen_pacing.cpp -o out/frame-gen-pacing-test && timeout 60 out/frame-gen-pacing-test || exit 1; done
-    fi
-    if want vblank-watch; then
-    for mutants in "" -DLANTERN_VBLANK_WATCH_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vblank_watch.cpp -o out/vblank-watch-test && timeout 120 out/vblank-watch-test || exit 1; done
-    fi
-    if want fsr-framegen-rules; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_fsr_framegen_rules.cpp -o out/fsr-framegen-rules-test
-    out/fsr-framegen-rules-test
-    fi
-    if want gc-marks; then
-    for mutants in "" -DLANTERN_GC_MARKS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gc_marks.cpp -o out/gc-marks-test && timeout 300 out/gc-marks-test || exit 1; done
-    fi
-    if want catalog-keys; then
-    for mutants in "" -DLANTERN_CATALOG_KEYS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_catalog_keys.cpp -o out/catalog-keys-test && timeout 60 out/catalog-keys-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
-    fi
-    if want motion-history; then
-    for mutants in "" -DLANTERN_MOTION_HISTORY_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_motion_history.cpp -o out/motion-history-test && timeout 60 out/motion-history-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
-    fi
-    if want p2p-split; then
-    for mutants in "" -DLANTERN_P2P_SPLIT_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_p2p_split.cpp -o out/p2p-split-test && timeout 60 out/p2p-split-test || exit 1; done
-    fi
-    if want room-bundle; then
-    for mutants in "" -DLANTERN_ROOM_BUNDLE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_room_bundle.cpp -o out/room-bundle-test && timeout 60 out/room-bundle-test || exit 1; done
-    fi
-    if want room-calls; then
-    for mutants in "" -DLANTERN_ROOM_CALLS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_room_calls.cpp -o out/room-calls-test && timeout 60 out/room-calls-test || exit 1; done
-    fi
-    if want rt-scene-rules; then
-    for mutants in "" -DLANTERN_RT_RULES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_rt_scene_rules.cpp -o out/rt-scene-rules-test && timeout 60 out/rt-scene-rules-test || exit 1; done
-    fi
-    if want net-counts; then
-    for mutants in "" -DLANTERN_NET_COUNTS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_net_counts.cpp -o out/net-counts-test && timeout 60 out/net-counts-test || exit 1; done
-    fi
-    if want rt-lamps; then
-    for mutants in "" -DLANTERN_RT_LAMPS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. tests/test_rt_lamps.cpp -o out/rt-lamps-test && timeout 120 out/rt-lamps-test || exit 1; done
-    fi
-    if want pc-input; then
-    for mutants in "" -DLANTERN_PAD_ACTIONS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants "${includes[@]}" -Igpu/shim tests/test_pc_input.cpp gpu/shim/input/bindings.cpp "${libraries[@]}" -o out/pc-input-test && timeout 300 out/pc-input-test || exit 1; done
-    fi
-    if want party-death; then
-    for mutants in "" -DLANTERN_PARTY_DEATH_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_party_death.cpp -o out/party-death-test && timeout 300 out/party-death-test || exit 1; done
-    fi
-    if want trophy-rules; then
-    for mutants in "" -DLANTERN_TROPHY_RULES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_trophy_rules.cpp -o out/trophy-rules-test && timeout 60 out/trophy-rules-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
-    fi
-    if want kept-travel; then
-    for mutants in "" -DLANTERN_KEPT_TRAVEL_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -UNDEBUG $mutants -I. tests/test_kept_travel.cpp -o out/kept-travel-test && timeout 60 out/kept-travel-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
-    fi
-    if want world-copy; then
-    for mutants in "" -DLANTERN_WORLD_COPY_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -UNDEBUG $mutants -I. tests/test_world_copy.cpp -o out/world-copy-test && timeout 60 out/world-copy-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
-    fi
-    if want insight-sync; then
-    for mutants in "" -DLANTERN_INSIGHT_SYNC_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -UNDEBUG $mutants -I. tests/test_insight_sync.cpp -o out/insight-sync-test && timeout 60 out/insight-sync-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
-    fi
-    if want torn-vsharps; then
-    for mutants in "" -DLANTERN_TORN_VSHARPS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror $mutants -I. tests/test_torn_vsharps.cpp -o out/torn-vsharps-test && timeout 60 out/torn-vsharps-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
-    fi
-    if want gx-whole-binds; then
-    for mutants in "" -DLANTERN_GX_BINDS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_whole_binds.cpp -o out/gx-whole-binds-test && timeout 300 out/gx-whole-binds-test || exit 1; done
-    fi
-    if want gx-owed-registers; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_gx_owed_registers.cpp -o out/gx-owed-registers-test && timeout 300 out/gx-owed-registers-test && "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DLANTERN_GX_OWED_MUTANTS -I. tests/test_gx_owed_registers.cpp -o out/gx-owed-registers-mutants && timeout 300 out/gx-owed-registers-mutants --mutants || exit 1
-    fi
-    if want gx-whole-stage-a; then
-    for mutants in "" -DLANTERN_GX_STAGE_A_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_whole_stage_a.cpp -o out/gx-whole-stage-a-test && timeout 300 out/gx-whole-stage-a-test || exit 1; done
-    fi
-    if want draw-tokens; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_draw_tokens.cpp -o out/draw-tokens-test
-    out/draw-tokens-test
-    fi
-    if want const-census; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_const_census.cpp -o out/const-census-test
-    out/const-census-test
-    fi
-    if want ring-constants; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -I. tests/test_ring_constants.cpp -o out/ring-constants-test
-    timeout 300 out/ring-constants-test --bench
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DLANTERN_RING_MUTANTS -I. tests/test_ring_constants.cpp -o out/ring-constants-mutants
-    timeout 300 out/ring-constants-mutants
-    fi
-    if want batch; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/test_batch.cpp gpu/shim/lantern_steps.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp -o out/batch-test
-    timeout 300 out/batch-test
-    fi
-    if want frame-gen-cap; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_frame_gen_cap.cpp -o out/frame-gen-cap-test
-    out/frame-gen-cap-test
-    fi
-    if want present-policy; then
-    for variant in plain faults; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. $([[ $variant == faults ]] && echo -DPRESENT_POLICY_FAULTS) tests/test_present_policy.cpp -o out/present-policy-$variant-test && timeout 300 out/present-policy-$variant-test || exit 1; done
-    fi
-    if want pacing-stats; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror -I. -Igpu/shim tests/test_pacing_stats.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp -o out/pacing-stats-test
-    out/pacing-stats-test
-    fi
-    if want gx-sealed; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" -I. tests/test_gx_sealed.cpp -o out/gx-sealed-test
-    out/gx-sealed-test
-    fi
-    if want vram-evict; then
-    for mutants in "" -DLANTERN_VRAM_EVICT_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vram_evict.cpp -o out/vram-evict-test && timeout 300 out/vram-evict-test || exit 1; done
-    fi
-    if want texset-static; then
-    for mutants in "" -DLANTERN_TEXSET_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_texset_static.cpp -o out/texset-static-test && timeout 300 out/texset-static-test || exit 1; done
-    fi
-    if want vertex-census; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/test_vertex_census.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp -o out/vertex-census-test
-    out/vertex-census-test
-    fi
-    if want pipe-census; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/test_pipe_census.cpp gpu/shim/engine/pipe_census.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp -o out/pipe-census-test
-    out/pipe-census-test
-    fi
-    if want reg-window; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_reg_window.cpp -o out/reg-window-test
-    out/reg-window-test
-    fi
-    if want decoder-walk; then
-    for mutants in "" -DLANTERN_DECODER_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror $mutants -I. tests/test_decoder_walk.cpp -o out/decoder-walk-test && timeout 300 out/decoder-walk-test || exit 1; done
-    fi
-    if want gx-whole-census; then
-    for mutants in "" -DLANTERN_GX_CENSUS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. -Igpu/shadps4 tests/test_gx_whole_census.cpp -o out/gx-whole-census-test && timeout 300 out/gx-whole-census-test || exit 1; done
-    fi
-    if want gx-readers; then
-    bash tools/check-gx-readers.sh || exit 1
-    fi
-    if want gx-flush-census; then
-    for mutants in "" -DLANTERN_GX_FLUSH_CENSUS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror $mutants -I. -Igpu/shim -isystem gpu/shadps4 tests/test_gx_flush_census.cpp -o out/gx-flush-census-test && timeout 300 out/gx-flush-census-test || exit 1; done
-    fi
-    if want pipeline-memo; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -I. tests/test_pipeline_memo.cpp -o out/pipeline-memo-test
-    out/pipeline-memo-test --bench
-    fi
-    if want server; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Wno-unused-parameter -I. -iquote gpu/bbnet/vendor/bbhost_shim tests/test_thd_signal.cpp gpu/bbnet/vendor/bbhost/np_signaling.cpp $([[ -n $windows ]] && echo -lws2_32) -o out/thd-signal-test
-    out/thd-signal-test
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_online_gate.cpp -o out/online-gate-test
-    out/online-gate-test
-    fi
-    if want breadcrumbs-ring; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror "${threads[@]}" -I. tests/test_breadcrumbs_ring.cpp -o out/breadcrumbs-ring-test
-    out/breadcrumbs-ring-test --bench
-    fi
-    if want crash-markers; then
-    for mode in test mutants; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $([[ $mode == mutants ]] && echo -DBB_MARKER_MUTANTS) -I. -Igpu/shim -Igpu/shadps4 tests/test_crash_markers.cpp gpu/shadps4/video_core/renderer_vulkan/vk_breadcrumbs_note.cpp gpu/shadps4/common/io_file.cpp gpu/shadps4/common/path_util.cpp gpu/shadps4/common/error.cpp gpu/shim/common/logging/log.cpp gpu/shim/common/assert.cpp -lfmt $([[ -n $windows ]] && echo -lonecore) -o out/crash-markers-$mode; timeout 300 out/crash-markers-$mode; done
-    fi
-    if want server; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_thd_resend.cpp -o out/thd-resend-test
-    out/thd-resend-test
-    fi
-    if want gpu-cache-stamp; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_gpu_cache_stamp.cpp -o out/gpu-cache-stamp-test
-    out/gpu-cache-stamp-test
-    fi
-    if want gpu-cache-inputs; then
-    bash tests/test_gpu_cache_inputs.sh
-    fi
-    if want driver-cache-save; then
-    for variant in plain mutants; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. $([[ $variant == mutants ]] && echo -DLANTERN_DECISION_MUTANTS) tests/test_driver_cache_save.cpp -o out/driver-cache-save-$variant-test; timeout 300 out/driver-cache-save-$variant-test; done
-    fi
-    if want scene-proxy-release; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" -I. tests/test_scene_proxy_release.cpp "${test_link[@]}" -o out/scene-proxy-release-test
-    out/scene-proxy-release-test
-    fi
-    if want submit-failures; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_submit_failures.cpp -o out/submit-failures-test; timeout 300 out/submit-failures-test; "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DLANTERN_TEST_MUTANTS -I. tests/test_submit_failures.cpp -o out/submit-failures-mutants; timeout 300 out/submit-failures-mutants --mutants
-    fi
-    if want settings; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -UNDEBUG -Wall -Wextra -Werror "${threads[@]}" $([[ -n $windows ]] && echo -include gpu/win_compat.h) -I. -Igpu -Igpu/shim tests/test_settings.cpp gpu/shim/bbport_settings.cpp gpu/shim/bbport_menu_i18n.cpp -o out/settings-test
-    out/settings-test
-    fi
-    if wanted settings || wanted launcher; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" $([[ -n $windows ]] && echo -include gpu/win_compat.h) -I. -Igpu/shim tests/test_settings_writes.cpp gpu/shim/bbport_settings.cpp gpu/shim/bbport_menu_i18n.cpp -o out/settings-writes-test
-    fi
-    if want settings; then
-    timeout 300 out/settings-writes-test
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" $([[ -n $windows ]] && echo -include gpu/win_compat.h) -DLANTERN_MUTANT_NO_EXIT_FLUSH -I. -Igpu/shim tests/test_settings_writes.cpp gpu/shim/bbport_settings.cpp gpu/shim/bbport_menu_i18n.cpp -o out/settings-writes-exit-mutant
-    timeout 300 out/settings-writes-exit-mutant --exit-mutant
-    fi
-    early_skipped=()
-    if want launcher; then
-    bash ../launcher/tests/run-settings-checks.sh "$PWD/out/settings-writes-test" | tee out/settings-checks.log
-    if grep -q "SKIPPED:" out/settings-checks.log; then early_skipped+=(launcher-settings-checks); fi
-    launcher_python=python3
-    "$launcher_python" -c "" 2>/dev/null || launcher_python=python
-    if "$launcher_python" -c "" 2>/dev/null; then
-        "$launcher_python" -I tests/test_launcher_settings.py launcher
-    else
-        echo "launcher-settings-test: SKIPPED: needs Python (python3 or python)"
-        early_skipped+=(launcher-settings-test)
-    fi
-    fi
-    if want package-switches; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -I. tests/test_package_switches.cpp start/package_switches.cpp -o out/package-switches-test
-    timeout 300 out/package-switches-test
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -DLANTERN_MUTANTS -I. tests/test_package_switches.cpp start/package_switches.cpp -o out/package-switches-mutants
-    for mutant in $(out/package-switches-mutants --mutants); do
-        if timeout 300 out/package-switches-mutants --mutant "$mutant" > /dev/null; then echo "package-switches-test: mutant $mutant survived" >&2; exit 1; fi
-    done
-    echo "package-switches-test: every mutant fails"
-    if [[ -n $windows ]]; then
-        check_dir=$(mktemp -d)
-        printf 'LANTERN_RT_KEEP_PREVIOUS=1\r\nBB_FRAME_STATS=1\r\n' > "$check_dir/engine-switches.txt"
-        if ! BB_LOG_FILE= out/bb-start.exe --check-switches "$check_dir" > /dev/null; then echo "package-switches-test: bb-start refused switches its own table has" >&2; exit 1; fi
-        printf 'LANTERN_RT_KEEP_PREVIOUS=1\r\nLANTERN_PLANTED_UNKNOWN_SWITCH=1\r\n' > "$check_dir/engine-switches.txt"
-        code=0; BB_LOG_FILE= out/bb-start.exe --check-switches "$check_dir" > /dev/null || code=$?; if [[ $code != 3 ]]; then echo "package-switches-test: a planted unknown switch gave exit $code, not 3" >&2; exit 1; fi
-        rm -f "$check_dir/engine-switches.txt"
-        code=0; BB_LOG_FILE= out/bb-start.exe --check-switches "$check_dir" > /dev/null || code=$?; if [[ $code != 4 ]]; then echo "package-switches-test: a package without engine-switches.txt gave exit $code, not 4" >&2; exit 1; fi
-        rmdir "$check_dir"
-        echo "package-switches-test: bb-start --check-switches applies known switches and fails a planted unknown one"
-    fi
-    fi
-    if want switches; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror -I. -Igpu/shim tests/test_switches.cpp gpu/shim/engine/pipe_census.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp -o out/switches-test
-    timeout 300 out/switches-test
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror -DLANTERN_MUTANTS -I. -Igpu/shim tests/test_switches.cpp gpu/shim/engine/pipe_census.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp -o out/switches-mutants
-    for mutant in $(out/switches-mutants --mutants); do
-        if timeout 300 out/switches-mutants --mutant "$mutant" > /dev/null; then echo "switches-test: mutant $mutant survived" >&2; exit 1; fi
-    done
-    echo "switches-test: every mutant fails"
-    fi
-    if want steps; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/test_steps.cpp gpu/shim/lantern_steps.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp "${test_link[@]}" -o out/steps-test
-    timeout 300 out/steps-test
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -DLANTERN_MUTANTS -I. -Igpu/shim tests/test_steps.cpp gpu/shim/lantern_steps.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp "${test_link[@]}" -o out/steps-mutants
-    for mutant in $(out/steps-mutants --mutants); do
-        if timeout 300 out/steps-mutants --mutant "$mutant" > /dev/null; then echo "steps-test: mutant $mutant survived" >&2; exit 1; fi
-    done
-    echo "steps-test: every mutant fails"
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/bench_steps.cpp gpu/shim/lantern_steps.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp "${test_link[@]}" -o out/steps-bench
-    echo "steps-bench: report only (rule T3: timings are printed for people to compare, never asserted)"
-    timeout 600 out/steps-bench
-    fi
-    if want scrub; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror -I. -Igpu/shim tests/test_scrub.cpp gpu/shim/lantern_scrub.cpp -o out/scrub-test
-    timeout 300 out/scrub-test
-    fi
-    if want diag-gates; then
-    planted=out/test-tmp/diag-gates-$$
-    mkdir -p "$planted" || { echo "test gate: cannot make $planted" >&2; exit 1; }
-    printf 'struct Holder {\n    Lantern::ThreadSlot& slot;\n};\n' > "$planted/planted.h"
-    if slot_reference_gate "$planted" 2> /dev/null; then echo 'slot reference gate: a planted member passed' >&2; exit 1; fi
-    printf 'struct ThreadSlot;\nthread_local ThreadSlot* t_slot;\nThreadSlot** Where() { return &t_slot; }\n' > "$planted/tls.cpp"
-    "${CXX:-clang++}" -std=c++23 -O1 -femulated-tls -c "$planted/tls.cpp" -o "$planted/tls.o"
-    if emulated_tls_gate "$planted/tls.o" 2> /dev/null; then echo 'emulated TLS gate: a planted __emutls_v.t_slot passed' >&2; exit 1; fi
-    mkdir -p "$planted/census/gpu"
-    printf 'const char* planted = "BB_PLANTED_NAME_WITH_NO_ROW";\n' > "$planted/census/gpu/planted.cpp"
-    if switch_table_census "$planted/census" 2> /dev/null; then echo 'switch table census: a planted name passed' >&2; exit 1; fi
-    printf 'const char* prefix = "BB_PLANTED_PREFIX_";\n' > "$planted/census/gpu/planted.cpp"
-    if ! switch_table_census "$planted/census" 2> /dev/null; then echo 'switch table census: a name prefix ending in _ was taken for a switch name' >&2; exit 1; fi
-    printf 'bool on = std::getenv("BB_FRAME_STATS") != nullptr;\n' > "$planted/census/gpu/planted.cpp"
-    if switch_table_census "$planted/census" 2> /dev/null; then echo 'switch table census: a planted BB_FRAME_STATS reader passed' >&2; exit 1; fi
-    printf 'auto m = Batch::Switch("BB_FRAME_STATS");\n' > "$planted/census/gpu/planted.cpp"
-    if switch_table_census "$planted/census" 2> /dev/null; then echo 'switch table census: a planted Batch name passed' >&2; exit 1; fi
-    rm -rf "$planted"
-    echo "slot reference, emulated TLS and switch table census gates: planted faults are caught"
-    fi
-    if want later; then
-    for later in vertex_memo:gpu/shim/engine/vertex_memo.cpp triage:gpu/shim/lantern_crash.cpp \
-                 crash_writer:gpu/shim/lantern_crash.cpp guest_symbols:gpu/shim/lantern_guest_symbols.cpp; do
-        test_name=${later%%:*} test_source=${later#*:}
-        [[ -f tests/test_$test_name.cpp ]] || continue
-        "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/test_$test_name.cpp "$test_source" gpu/shim/lantern_steps.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp "${test_link[@]}" -o "out/${test_name//_/-}-test"
-        timeout 300 "out/${test_name//_/-}-test"
-    done
-    fi
-    if want runtime-sys; then
     sys_objects save "${sys_flags[@]}" -DLANTERN_SAVE_TEST_HOOKS
     mapfile -t sys_save < <(sys_list save)
     "$CC" "${no_dialog[@]}" "${cstd[@]}" -DLANTERN_SWITCH_C_STUB -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc tests/test_sys_mutex.c "${sys_plain[@]}" out/libatrac9.a -lm "${libraries[@]}" "${test_link[@]}" -o out/sys-mutex-test
@@ -736,47 +417,421 @@ if [[ ${1:-} == --test ]]; then
     out/game-language-test
     "$CC" "${no_dialog[@]}" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc -DLANTERN_SWITCH_C_STUB tests/test_sys_memory.c src/host.c "${sys_plain[@]}" out/libatrac9.a -lm "${libraries[@]}" "${test_link[@]}" -o out/sys-memory-test
     out/sys-memory-test
+    LANTERN_POOL_RESET=1 out/sys-memory-test
     "$CC" "${no_dialog[@]}" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc -DLANTERN_SWITCH_C_STUB tests/test_sys_video_out.c src/host.c "${sys_plain[@]}" out/libatrac9.a -lm "${libraries[@]}" "${test_link[@]}" -o out/sys-video-out-test
     out/sys-video-out-test
     "$CC" "${no_dialog[@]}" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc -DLANTERN_SWITCH_C_STUB tests/test_sys_av_player.c src/host.c "${sys_plain[@]}" out/libatrac9.a -lm "${libraries[@]}" "${test_link[@]}" -o out/sys-av-player-test
     out/sys-av-player-test
+    }
+    test_group_toml_patch() {
+    if [[ -z $windows ]]; then echo 'toml-patch: Windows only (start/ is the Windows start program)'; return 0; fi
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Wno-deprecated-declarations -I. tests/test_toml_patch.cpp start/toml_patch.cpp start/xml.cpp start/common.cpp -lexpat -lz -lbcrypt -o out/toml-patch-test
+    out/toml-patch-test
+    }
+    test_group_game_heaps() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_game_heaps.cpp -o out/game-heaps-test && timeout 300 out/game-heaps-test && "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DGAME_HEAPS_TRIALS -I. tests/test_game_heaps.cpp -o out/game-heaps-trials && timeout 300 out/game-heaps-trials || exit 1
+    }
+    test_group_gx_records() {
+    for mutants in "" "-DLANTERN_GX_RECORDS_MUTANTS -DLANTERN_GX_RECORD_HASH_MUTANTS"; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_records.cpp gpu/shim/engine/gx_bindings.cpp -o out/gx-records-test && timeout 300 out/gx-records-test || exit 1; done
+    }
+    test_group_gx_fill_runs() {
+    for mutants in "" -DLANTERN_GX_FILL_RUNS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_fill_runs.cpp gpu/shim/engine/gx_bindings.cpp -o out/gx-fill-runs-test && timeout 120 out/gx-fill-runs-test || exit 1; done
+    }
+    test_group_gx_whole() {
+    for mutants in "" -DLANTERN_GX_WHOLE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. tests/test_gx_whole.cpp -o out/gx-whole-test && timeout 300 out/gx-whole-test || exit 1; done
+    }
+    test_group_cache_settings() {
+    for mutants in "" -DLANTERN_CACHE_SETTINGS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_cache_settings.cpp -o out/cache-settings-test && timeout 300 out/cache-settings-test || exit 1; done
+    }
+    test_group_gx_shader_store() {
+    for mutants in "" -DLANTERN_GX_SHADER_STORE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. tests/test_gx_shader_store.cpp -o out/gx-shader-store-test && timeout 120 out/gx-shader-store-test || exit 1; done
+    }
+    test_group_saved_meta_memo() {
+    for mutants in "" -DLANTERN_SAVED_META_MEMO_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_saved_meta_memo.cpp -o out/saved-meta-memo-test && timeout 120 out/saved-meta-memo-test || exit 1; done
+    }
+    test_group_pipeline_manifest() {
+    for mutants in "" -DLANTERN_PIPELINE_MANIFEST_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -Igpu/shadps4 tests/test_pipeline_manifest.cpp -o out/pipeline-manifest-test && timeout 120 out/pipeline-manifest-test || exit 1; done
+    }
+    test_group_pipeline_library() {
+    for mutants in "" -DLANTERN_PIPELINE_LIBRARY_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -Igpu/shadps4 tests/test_pipeline_library.cpp -o out/pipeline-library-test && timeout 120 out/pipeline-library-test || exit 1; done
+    }
+    test_group_creation_lift() {
+    for mutants in "" -DLANTERN_CREATION_LIFT_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror $mutants -I. -Igpu/shim -isystem gpu/shadps4 "${fmt_include[@]}" tests/test_creation_lift.cpp -o out/creation-lift-test && timeout 120 out/creation-lift-test || exit 1; done
+    }
+    test_group_bottleneck_meter() {
+    for mutants in "" -DLANTERN_METER_RULE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. tests/test_bottleneck_meter.cpp gpu/shim/lantern_meter_threads.cpp -o out/bottleneck-meter-test && timeout 300 out/bottleneck-meter-test || exit 1; done
+    }
+    test_group_gpu_stamps() {
+    for mutants in "" -DLANTERN_GPU_STAMPS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gpu_stamps.cpp -o out/gpu-stamps-test && timeout 300 out/gpu-stamps-test || exit 1; done
+    }
+    test_group_gx_whole_stageb() {
+    for mutants in "" -DLANTERN_GX_STAGEB_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_whole_stageb.cpp -o out/gx-whole-stageb-test && timeout 300 out/gx-whole-stageb-test || exit 1; done
+    }
+    test_group_gx_whole_proof() {
+    for mutants in "" -DLANTERN_GX_PROOF_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_whole_proof.cpp -o out/gx-whole-proof-test && timeout 300 out/gx-whole-proof-test || exit 1; done
+    }
+    test_group_proof_box() {
+    for mutants in "" -DLANTERN_PROOF_BOX_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_proof_box.cpp -o out/proof-box-test && timeout 300 out/proof-box-test || exit 1; done
+    }
+    test_group_dispatch_census() {
+    for mutants in "" -DLANTERN_DISPATCH_CENSUS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_dispatch_census.cpp -o out/dispatch-census-test && timeout 300 out/dispatch-census-test || exit 1; done
+    }
+    test_group_gx_dispatch_bind() {
+    for mutants in "" -DLANTERN_GX_DISPATCH_BIND_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_dispatch_bind.cpp -o out/gx-dispatch-bind-test && timeout 300 out/gx-dispatch-bind-test || exit 1; done
+    }
+    test_group_gx_whole_owed_blocks() {
+    for mutants in "" -DLANTERN_GX_OWED_BLOCKS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_whole_owed_blocks.cpp -o out/gx-whole-owed-blocks-test && timeout 300 out/gx-whole-owed-blocks-test || exit 1; done
+    }
+    test_group_gx_whole_targets() {
+    for mutants in "" -DLANTERN_GX_TARGETS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_whole_targets.cpp -o out/gx-whole-targets-test && timeout 300 out/gx-whole-targets-test || exit 1; done
+    }
+    test_group_main_jobs_barrier() {
+    for mutants in "" -DLANTERN_MAIN_JOBS_BARRIER_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. tests/test_main_jobs_barrier.cpp "${test_link[@]}" -o out/main-jobs-barrier-test && timeout 300 out/main-jobs-barrier-test $([[ -n $mutants ]] && echo --mutants || echo --bench) || exit 1; done
+    }
+    test_group_dcx_inflate() {
+    dcx_decoder=()
+    if [[ -n $windows ]]; then dcx_decoder=(-DLANTERN_HAVE_LIBDEFLATE=1 "$(pkg-config --variable=libdir libdeflate)/libdeflate.a"); fi
+    if [[ ${#dcx_decoder[@]} -gt 0 ]]; then
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -I. tests/test_dcx_inflate.cpp "${dcx_decoder[@]}" -lz -o out/dcx-inflate-test && timeout 300 out/dcx-inflate-test || exit 1
+    for mutant in $(seq 1 "$(out/dcx-inflate-test --mutants)"); do
+        "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -DLANTERN_DCX_MUTANT=$mutant -I. tests/test_dcx_inflate.cpp "${dcx_decoder[@]}" -lz -o out/dcx-inflate-mutant || exit 1
+        if timeout 300 out/dcx-inflate-mutant > /dev/null; then echo "dcx-inflate-test: mutant $mutant survived" >&2; exit 1; fi
+    done
+    echo "dcx-inflate-test: every mutant fails ($(out/dcx-inflate-test --mutants))"
     fi
-    if want server; then
+    }
+    test_group_gx_stream_plan() {
+    for mutants in "" -DLANTERN_STREAM_PLAN_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror $mutants -I. tests/test_gx_stream_plan.cpp -o out/gx-stream-plan-test && timeout 60 out/gx-stream-plan-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
+    }
+    test_group_utf8_wide() {
+    for mutants in "" -DLANTERN_UTF8_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror $mutants -I. tests/test_utf8_wide.cpp -o out/utf8-wide-test && timeout 60 out/utf8-wide-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
+    }
+    test_group_ui_composition() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -UNDEBUG -I. tests/test_ui_composition.cpp -o out/ui-composition-test && timeout 300 out/ui-composition-test || exit 1
+    }
+    test_group_upscaler_skips() {
+    for mutants in "" -DLANTERN_UPSCALER_SKIPS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_upscaler_skips.cpp -o out/upscaler-skips-test && timeout 300 out/upscaler-skips-test || exit 1; done
+    }
+    test_group_shader_container() {
+    for mutants in "" -DLANTERN_SHADER_CONTAINER_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. -Igpu/shim tests/test_shader_container.cpp gpu/shim/lifter/container_scan.cpp gpu/shim/lifter/gcn_decode.cpp -o out/shader-container-test && timeout 60 out/shader-container-test || exit 1; done
+    }
+    test_group_dlss_rules() {
+    for mutants in "" -DLANTERN_DLSS_RULES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_dlss_rules.cpp -o out/dlss-rules-test && timeout 60 out/dlss-rules-test || exit 1; done
+    }
+    test_group_fog_scale() {
+    for mutants in "" -DLANTERN_FOG_SCALE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_fog_scale.cpp -o out/fog-scale-test && timeout 60 out/fog-scale-test || exit 1; done
+    }
+    test_group_fps_box() {
+    for mutants in "" -DLANTERN_FPS_BOX_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_fps_box.cpp -o out/fps-box-test && timeout 60 out/fps-box-test || exit 1; done
+    }
+    test_group_overlay_hold() {
+    for mutants in "" -DLANTERN_OVERLAY_HOLD_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_overlay_hold.cpp -o out/overlay-hold-test && timeout 60 out/overlay-hold-test || exit 1; done
+    }
+    test_group_vram_line() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_vram_line.cpp -o out/vram-line-test && timeout 60 out/vram-line-test || exit 1
+    }
+    test_group_clock_line() {
+    for mutants in "" -DLANTERN_CLOCK_LINE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_clock_line.cpp -o out/clock-line-test && timeout 60 out/clock-line-test || exit 1; done
+    }
+    test_group_frame_rate_rules() {
+    for mutants in "" -DLANTERN_FRAME_RATE_RULES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_frame_rate_rules.cpp -o out/frame-rate-rules-test && timeout 60 out/frame-rate-rules-test || exit 1; done
+    }
+    test_group_camera_timing_rules() {
+    for mutants in "" -DLANTERN_CAMERA_TIMING_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_camera_timing_rules.cpp -o out/camera-timing-rules-test && timeout 60 out/camera-timing-rules-test || exit 1; done
+    }
+    test_group_loading_rules() {
+    for mutants in "" -DLANTERN_LOADING_RULES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_loading_rules.cpp -o out/loading-rules-test && timeout 60 out/loading-rules-test || exit 1; done
+    }
+    test_group_low_latency() {
+    for mutants in "" -DLANTERN_LOW_LATENCY_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. tests/test_low_latency.cpp "${test_link[@]}" -o out/low-latency-test && timeout 60 out/low-latency-test || exit 1; done
+    }
+    test_group_lamp_fog_lights() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_lamp_fog_lights.cpp -o out/lamp-fog-lights-test && timeout 60 out/lamp-fog-lights-test || exit 1; for mutant in 1 2 3 4 5 6 7 8 9 10 11; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DLANTERN_LAMP_FOG_MUTANT=$mutant -I. tests/test_lamp_fog_lights.cpp -o out/lamp-fog-lights-mutant || exit 1; if timeout 60 out/lamp-fog-lights-mutant >/dev/null 2>&1; then echo "lamp-fog-lights mutant $mutant survived"; exit 1; fi; echo "lamp-fog-lights mutant $mutant caught"; done
+    }
+    test_group_frame_gen_pacing() {
+    for mutants in "" -DLANTERN_FG_PACING_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_frame_gen_pacing.cpp -o out/frame-gen-pacing-test && timeout 60 out/frame-gen-pacing-test || exit 1; done
+    }
+    test_group_vblank_watch() {
+    for mutants in "" -DLANTERN_VBLANK_WATCH_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vblank_watch.cpp -o out/vblank-watch-test && timeout 120 out/vblank-watch-test || exit 1; done
+    }
+    test_group_fsr_framegen_rules() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_fsr_framegen_rules.cpp -o out/fsr-framegen-rules-test
+    out/fsr-framegen-rules-test
+    }
+    test_group_low_vram() {
+    for mutants in "" -DLANTERN_LOW_VRAM_MUTANTS -DLANTERN_VRAM_RETURN_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_low_vram.cpp -o out/low-vram-test && timeout 120 out/low-vram-test || exit 1; done
+    }
+    test_group_vram_owners() {
+    for mutants in "" -DLANTERN_VRAM_OWNERS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vram_owners.cpp -o out/vram-owners-test && timeout 300 out/vram-owners-test || exit 1; done
+    }
+    test_group_vram_area() {
+    for mutants in "" -DLANTERN_VRAM_AREA_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vram_area.cpp -o out/vram-area-test && timeout 300 out/vram-area-test || exit 1; done
+    }
+    test_group_vram_targets() {
+    for mutants in "" -DLANTERN_VRAM_TARGETS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vram_targets.cpp -o out/vram-targets-test && timeout 300 out/vram-targets-test || exit 1; done
+    }
+    test_group_vram_compact() {
+    for mutants in "" -DLANTERN_VRAM_COMPACT_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vram_compact.cpp -o out/vram-compact-test && timeout 300 out/vram-compact-test || exit 1; done
+    }
+    test_group_vram_staging() {
+    for mutants in "" -DLANTERN_VRAM_STAGING_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vram_staging.cpp -o out/vram-staging-test && timeout 300 out/vram-staging-test || exit 1; done
+    }
+    test_group_ram_census() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_ram_census.cpp -o out/ram-census-test && timeout 300 out/ram-census-test || exit 1
+    }
+    test_group_vram_arena() {
+    for mutants in "" -DLANTERN_VRAM_ARENA_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vram_arena.cpp -o out/vram-arena-test && timeout 300 out/vram-arena-test || exit 1; done
+    }
+    test_group_vram_target() {
+    for mutants in "" -DLANTERN_VRAM_TARGET_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vram_target.cpp -o out/vram-target-test && timeout 300 out/vram-target-test || exit 1; done
+    }
+    test_group_vram_release() {
+    for mutants in "" -DLANTERN_VRAM_RELEASE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vram_release.cpp -o out/vram-release-test && timeout 120 out/vram-release-test || exit 1; done
+    }
+    test_group_gc_marks() {
+    for mutants in "" -DLANTERN_GC_MARKS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gc_marks.cpp -o out/gc-marks-test && timeout 300 out/gc-marks-test || exit 1; done
+    }
+    test_group_catalog_keys() {
+    for mutants in "" -DLANTERN_CATALOG_KEYS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_catalog_keys.cpp -o out/catalog-keys-test && timeout 60 out/catalog-keys-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
+    }
+    test_group_motion_history() {
+    for mutants in "" -DLANTERN_MOTION_HISTORY_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_motion_history.cpp -o out/motion-history-test && timeout 60 out/motion-history-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
+    }
+    test_group_p2p_split() {
+    for mutants in "" -DLANTERN_P2P_SPLIT_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_p2p_split.cpp -o out/p2p-split-test && timeout 60 out/p2p-split-test || exit 1; done
+    }
+    test_group_room_bundle() {
+    for mutants in "" -DLANTERN_ROOM_BUNDLE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_room_bundle.cpp -o out/room-bundle-test && timeout 60 out/room-bundle-test || exit 1; done
+    }
+    test_group_room_calls() {
+    for mutants in "" -DLANTERN_ROOM_CALLS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_room_calls.cpp -o out/room-calls-test && timeout 60 out/room-calls-test || exit 1; done
+    }
+    test_group_path_trace_rules() {
+    for mutants in "" -DLANTERN_PATH_TRACE_RULES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_path_trace_rules.cpp -o out/path-trace-rules-test && timeout 60 out/path-trace-rules-test || exit 1; done
+    }
+    test_group_frame_probe_rules() {
+    for mutants in "" -DLANTERN_FRAME_PROBE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_frame_probe_rules.cpp -o out/frame-probe-rules-test && timeout 60 out/frame-probe-rules-test || exit 1; done
+    }
+    test_group_rt_region_rules() {
+    for mutants in "" -DLANTERN_RT_REGION_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_rt_region_rules.cpp -o out/rt-region-rules-test && timeout 60 out/rt-region-rules-test || exit 1; done
+    }
+    test_group_gcn_float_rules() {
+    for mutants in "" -DLANTERN_GCN_FLOAT_RULES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gcn_float_rules.cpp -o out/gcn-float-rules-test && timeout 60 out/gcn-float-rules-test || exit 1; done
+    }
+    test_group_pt_replace_rules() {
+    for mutants in "" -DLANTERN_PT_REPLACE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_pt_replace_rules.cpp -o out/pt-replace-rules-test && timeout 120 out/pt-replace-rules-test || exit 1; done
+    }
+    test_group_rt_reflect_rules() {
+    for mutants in "" -DLANTERN_RT_REFLECT_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_rt_reflect_rules.cpp -o out/rt-reflect-rules-test && timeout 60 out/rt-reflect-rules-test || exit 1; done
+    }
+    test_group_rt_live_rules() {
+    for mutants in "" -DLANTERN_RT_LIVE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_rt_live_rules.cpp -o out/rt-live-rules-test && timeout 60 out/rt-live-rules-test || exit 1; done
+    }
+    test_group_path_light_rules() {
+    for mutants in "" -DLANTERN_PATH_LIGHT_RULES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_path_light_rules.cpp -o out/path-light-rules-test && timeout 60 out/path-light-rules-test || exit 1; done
+    }
+    test_group_rt_scene_rules() {
+    for mutants in "" -DLANTERN_RT_RULES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_rt_scene_rules.cpp -o out/rt-scene-rules-test && timeout 60 out/rt-scene-rules-test || exit 1; done
+    }
+    test_group_const_skip() {
+    for mutants in "" -DLANTERN_CONST_SKIP_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_const_skip.cpp -o out/const-skip-test && timeout 120 out/const-skip-test || exit 1; done
+    }
+    test_group_texset_light() {
+    for mutants in "" -DLANTERN_TEXSET_LIGHT_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_texset_light.cpp -o out/texset-light-test && timeout 120 out/texset-light-test || exit 1; done
+    }
+    test_group_pipeline_ids() {
+    for mutants in "" -DLANTERN_PIPELINE_IDS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_pipeline_ids.cpp -o out/pipeline-ids-test && timeout 120 out/pipeline-ids-test || exit 1; done
+    }
+    test_group_presolve() {
+    for mutants in "" -DLANTERN_PRESOLVE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. tests/test_presolve.cpp "${test_link[@]}" -o out/presolve-test && timeout 120 out/presolve-test || exit 1; done
+    }
+    test_group_target_run() {
+    for mutants in "" -DLANTERN_TARGET_RUN_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_target_run.cpp -o out/target-run-test && timeout 120 out/target-run-test || exit 1; done
+    }
+    test_group_const_submit() {
+    for mutants in "" -DLANTERN_CONST_SUBMIT_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_const_submit.cpp -o out/const-submit-test && timeout 120 out/const-submit-test || exit 1; done
+    }
+    test_group_range_by_object() {
+    for mutants in "" -DLANTERN_RANGE_BY_OBJECT_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_range_by_object.cpp -o out/range-by-object-test && timeout 120 out/range-by-object-test || exit 1; done
+    }
+    test_group_gx_texture_bind() {
+    for mutants in "" -DLANTERN_GX_TEXTURE_BIND_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_texture_bind.cpp -o out/gx-texture-bind-test && timeout 120 out/gx-texture-bind-test || exit 1; done
+    }
+    test_group_proof_capture() {
+    for mutants in "" -DLANTERN_PROOF_CAPTURE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_proof_capture.cpp -o out/proof-capture-test && timeout 300 out/proof-capture-test || exit 1; done
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -I. tools/proof_replay.cpp -o out/proof-replay || exit 1
+    }
+    test_group_gx_index_handle() {
+    for mutants in "" -DLANTERN_INDEX_HANDLE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_index_handle.cpp -o out/gx-index-handle-test && timeout 120 out/gx-index-handle-test || exit 1; done
+    }
+    test_group_gx_buffer_handles() {
+    for mutants in "" -DLANTERN_BUFFER_HANDLES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. tests/test_gx_buffer_handles.cpp -o out/gx-buffer-handles-test && timeout 120 out/gx-buffer-handles-test || exit 1; done
+    }
+    test_group_gx_constant_homes() {
+    for mutants in "" -DLANTERN_CONSTANT_HOMES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. tests/test_gx_constant_homes.cpp -o out/gx-constant-homes-test && timeout 120 out/gx-constant-homes-test || exit 1; done
+    }
+    test_group_net_counts() {
+    for mutants in "" -DLANTERN_NET_COUNTS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_net_counts.cpp -o out/net-counts-test && timeout 60 out/net-counts-test || exit 1; done
+    }
+    test_group_rt_lamps() {
+    for mutants in "" -DLANTERN_RT_LAMPS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. tests/test_rt_lamps.cpp -o out/rt-lamps-test && timeout 120 out/rt-lamps-test || exit 1; done
+    }
+    test_group_light_feed() {
+    for mutants in "" -DLANTERN_LIGHT_FEED_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_light_feed.cpp -o out/light-feed-test && timeout 120 out/light-feed-test || exit 1; done
+    }
+    test_group_pc_input() {
+    for mutants in "" -DLANTERN_PAD_ACTIONS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants "${includes[@]}" -Igpu/shim tests/test_pc_input.cpp gpu/shim/input/bindings.cpp "${libraries[@]}" -o out/pc-input-test && timeout 300 out/pc-input-test || exit 1; done
+    }
+    test_group_menu_key() {
+    for mutants in "" -DLANTERN_MENU_KEY_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants "${includes[@]}" -Igpu/shim tests/test_menu_key.cpp gpu/shim/input/menu_key.cpp gpu/shim/input/bindings.cpp "${libraries[@]}" -o out/menu-key-test && timeout 300 out/menu-key-test || exit 1; done
+    }
+    test_group_party_death() {
+    for mutants in "" -DLANTERN_PARTY_DEATH_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_party_death.cpp -o out/party-death-test && timeout 300 out/party-death-test || exit 1; done
+    }
+    test_group_trophy_rules() {
+    for mutants in "" -DLANTERN_TROPHY_RULES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_trophy_rules.cpp -o out/trophy-rules-test && timeout 60 out/trophy-rules-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
+    }
+    test_group_ingame_jobs() {
+    for mutants in "" -DLANTERN_DISCORD_RULES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror $mutants "${threads[@]}" -I. tests/test_ingame_discord.cpp gpu/shim/engine/discord_status.cpp gpu/shim/engine/discord_ipc.cpp -o out/ingame-discord-test && timeout 120 out/ingame-discord-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
+    for mutants in "" -DLANTERN_TROPHY_BOOK_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror $mutants "${threads[@]}" -I. tests/test_ingame_trophies.cpp gpu/shim/engine/trophy_unlocks.cpp -o out/ingame-trophies-test && timeout 120 out/ingame-trophies-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
+    for mutants in "" -DLANTERN_CRASH_SUMMARY_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror $mutants "${threads[@]}" -I. tests/test_ingame_crash.cpp gpu/shim/engine/crash_summary_tool.cpp $([[ -n $windows ]] && echo -lshell32) -o out/ingame-crash-test && timeout 120 out/ingame-crash-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" -I. tests/test_ingame_crash.cpp gpu/shim/engine/crash_summary_tool.cpp $([[ -n $windows ]] && echo -lshell32) -o out/ingame-crash-test || exit 1
+    text_python=python3
+    "$text_python" -c "" 2>/dev/null || text_python=python
+    PYTHONUTF8=1 "$text_python" -I tools/gen_launcher_text.py --check || exit 1
+    bash ../launcher/tests/run-ingame-checks.sh || exit 1
+    }
+    test_group_kept_travel() {
+    for mutants in "" -DLANTERN_KEPT_TRAVEL_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -UNDEBUG $mutants -I. tests/test_kept_travel.cpp -o out/kept-travel-test && timeout 60 out/kept-travel-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
+    }
+    test_group_world_copy() {
+    for mutants in "" -DLANTERN_WORLD_COPY_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -UNDEBUG $mutants -I. tests/test_world_copy.cpp -o out/world-copy-test && timeout 60 out/world-copy-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
+    }
+    test_group_insight_sync() {
+    for mutants in "" -DLANTERN_INSIGHT_SYNC_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -UNDEBUG $mutants -I. tests/test_insight_sync.cpp -o out/insight-sync-test && timeout 60 out/insight-sync-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
+    }
+    test_group_torn_vsharps() {
+    for mutants in "" -DLANTERN_TORN_VSHARPS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror $mutants -I. tests/test_torn_vsharps.cpp -o out/torn-vsharps-test && timeout 60 out/torn-vsharps-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
+    }
+    test_group_gx_whole_binds() {
+    for mutants in "" -DLANTERN_GX_BINDS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_whole_binds.cpp -o out/gx-whole-binds-test && timeout 300 out/gx-whole-binds-test || exit 1; done
+    }
+    test_group_gx_owed_registers() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_gx_owed_registers.cpp -o out/gx-owed-registers-test && timeout 300 out/gx-owed-registers-test && "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DLANTERN_GX_OWED_MUTANTS -I. tests/test_gx_owed_registers.cpp -o out/gx-owed-registers-mutants && timeout 300 out/gx-owed-registers-mutants --mutants || exit 1
+    }
+    test_group_gx_whole_stage_a() {
+    for mutants in "" -DLANTERN_GX_STAGE_A_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gx_whole_stage_a.cpp -o out/gx-whole-stage-a-test && timeout 300 out/gx-whole-stage-a-test || exit 1; done
+    }
+    test_group_draw_tokens() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_draw_tokens.cpp -o out/draw-tokens-test
+    out/draw-tokens-test
+    }
+    test_group_const_census() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_const_census.cpp -o out/const-census-test
+    out/const-census-test
+    }
+    test_group_ring_constants() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -I. tests/test_ring_constants.cpp -o out/ring-constants-test
+    timeout 300 out/ring-constants-test --bench
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DLANTERN_RING_MUTANTS -I. tests/test_ring_constants.cpp -o out/ring-constants-mutants
+    timeout 300 out/ring-constants-mutants
+    }
+    test_group_batch() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/test_batch.cpp gpu/shim/lantern_steps.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp -o out/batch-test
+    timeout 300 out/batch-test
+    }
+    test_group_frame_gen_cap() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_frame_gen_cap.cpp -o out/frame-gen-cap-test
+    out/frame-gen-cap-test
+    }
+    test_group_present_policy() {
+    for variant in plain faults; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. $([[ $variant == faults ]] && echo -DPRESENT_POLICY_FAULTS) tests/test_present_policy.cpp -o out/present-policy-$variant-test && timeout 300 out/present-policy-$variant-test || exit 1; done
+    }
+    test_group_pacing_stats() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror -I. -Igpu/shim tests/test_pacing_stats.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp -o out/pacing-stats-test
+    out/pacing-stats-test
+    }
+    test_group_gx_sealed() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" -I. tests/test_gx_sealed.cpp -o out/gx-sealed-test
+    out/gx-sealed-test
+    }
+    test_group_vram_evict() {
+    for mutants in "" -DLANTERN_VRAM_EVICT_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vram_evict.cpp -o out/vram-evict-test && timeout 300 out/vram-evict-test || exit 1; done
+    }
+    test_group_texset_static() {
+    for mutants in "" -DLANTERN_TEXSET_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_texset_static.cpp -o out/texset-static-test && timeout 300 out/texset-static-test || exit 1; done
+    }
+    test_group_vertex_census() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/test_vertex_census.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp -o out/vertex-census-test
+    out/vertex-census-test
+    }
+    test_group_pipe_census() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/test_pipe_census.cpp gpu/shim/engine/pipe_census.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp -o out/pipe-census-test
+    out/pipe-census-test
+    }
+    test_group_reg_window() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_reg_window.cpp -o out/reg-window-test
+    out/reg-window-test
+    }
+    test_group_decoder_walk() {
+    for mutants in "" -DLANTERN_DECODER_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror $mutants -I. tests/test_decoder_walk.cpp -o out/decoder-walk-test && timeout 300 out/decoder-walk-test || exit 1; done
+    }
+    test_group_gx_whole_census() {
+    for mutants in "" -DLANTERN_GX_CENSUS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. -Igpu/shadps4 tests/test_gx_whole_census.cpp -o out/gx-whole-census-test && timeout 300 out/gx-whole-census-test || exit 1; done
+    }
+    test_group_gx_decode_skip() {
+    for mutants in "" -DLANTERN_DECODE_SKIP_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. -Igpu/shadps4 tests/test_gx_decode_skip.cpp -o out/gx-decode-skip-test && timeout 300 out/gx-decode-skip-test || exit 1; done
+    }
+    test_group_gx_body() {
+    for mutants in "" -DLANTERN_GX_BODY_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. -Igpu/shim -Igpu/shadps4 tests/test_gx_body.cpp gpu/shim/bbport_native_calls.cpp gpu/shim/lantern_steps.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp "${test_link[@]}" -o out/gx-body-test && timeout 300 out/gx-body-test || exit 1; done
+    }
+    test_group_gx_dispatch_tokens() {
+    for mutants in "" -DLANTERN_GX_DISPATCH_TOKENS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. -Igpu/shim -Igpu/shadps4 tests/test_gx_dispatch_tokens.cpp "${test_link[@]}" -o out/gx-dispatch-tokens-test && timeout 300 out/gx-dispatch-tokens-test || exit 1; done
+    }
+    test_group_gx_copy_tokens() {
+    for mutants in "" -DLANTERN_GX_COPY_TOKENS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. -Igpu/shim -Igpu/shadps4 tests/test_gx_copy_tokens.cpp "${test_link[@]}" -o out/gx-copy-tokens-test && timeout 300 out/gx-copy-tokens-test || exit 1; done
+    }
+    test_group_rt_memory() {
+    for mutants in "" -DLANTERN_RT_MEMORY_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_rt_memory.cpp -o out/rt-memory-test && timeout 300 out/rt-memory-test || exit 1; done
+    }
+    test_group_vram_heap() {
+    for mutants in "" -DLANTERN_VRAM_HEAP_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vram_heap.cpp -o out/vram-heap-test && timeout 300 out/vram-heap-test || exit 1; done
+    }
+    test_group_gpu_cache_builds() {
+    for mode in plain mutants; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $([[ $mode == mutants ]] && echo -DLANTERN_GPU_CACHE_BUILDS_MUTANTS) -I. tests/test_gpu_cache_builds.cpp -o out/gpu-cache-builds-$mode-test && timeout 300 out/gpu-cache-builds-$mode-test || exit 1; done
+    }
+    test_group_gx_tokens() {
+    for mutants in "" -DLANTERN_GX_TOKENS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. -Igpu/shim -Igpu/shadps4 tests/test_gx_tokens.cpp "${test_link[@]}" -o out/gx-tokens-test && timeout 300 out/gx-tokens-test || exit 1; done
+    }
+    test_group_gx_skip() {
+    for mutants in "" -DLANTERN_GX_SKIP_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. -Igpu/shim -Igpu/shadps4 tests/test_gx_skip.cpp "${test_link[@]}" -o out/gx-skip-test && timeout 300 out/gx-skip-test || exit 1; done
+    }
+    test_group_gx_draw_state() {
+    for mutants in "" -DLANTERN_GX_DRAW_STATE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror $mutants -I. -Igpu/shim -isystem gpu/shadps4 "${fmt_include[@]}" tests/test_gx_draw_state.cpp -o out/gx-draw-state-test && timeout 300 out/gx-draw-state-test || exit 1; done
+    }
+    test_group_gx_readers() {
+    bash tools/check-gx-readers.sh || exit 1
+    }
+    test_group_gx_flush_census() {
+    for mutants in "" -DLANTERN_GX_FLUSH_CENSUS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror $mutants -I. -Igpu/shim -isystem gpu/shadps4 "${fmt_include[@]}" tests/test_gx_flush_census.cpp -o out/gx-flush-census-test && timeout 300 out/gx-flush-census-test || exit 1; done
+    }
+    test_group_pipeline_memo() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -I. tests/test_pipeline_memo.cpp -o out/pipeline-memo-test
+    out/pipeline-memo-test --bench
+    }
+    test_group_server() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Wno-unused-parameter -I. -iquote gpu/bbnet/vendor/bbhost_shim tests/test_thd_signal.cpp gpu/bbnet/vendor/bbhost/np_signaling.cpp $([[ -n $windows ]] && echo -lws2_32) -o out/thd-signal-test
+    out/thd-signal-test
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_online_gate.cpp -o out/online-gate-test
+    out/online-gate-test
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_thd_resend.cpp -o out/thd-resend-test
+    out/thd-resend-test
     "$CC" "${no_dialog[@]}" "${cstd[@]}" -DLANTERN_SWITCH_C_STUB -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc tests/test_offline_contract.c "${sys_plain[@]}" out/libatrac9.a -lm "${libraries[@]}" "${test_link[@]}" -o out/offline-contract-test
     out/offline-contract-test tests/golden/offline-contract.txt
-    fi
-    if want stageb-counts; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_stageb_counts.cpp -o out/stageb-counts-test && timeout 300 out/stageb-counts-test && "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DLANTERN_STAGEB_MUTANTS -I. tests/test_stageb_counts.cpp -o out/stageb-counts-mutants && timeout 300 out/stageb-counts-mutants --mutants || exit 1
-    fi
-    if want sealed-holds; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_sealed_holds.cpp -o out/sealed-holds-test && timeout 300 out/sealed-holds-test && "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DLANTERN_SEALED_MUTANTS -I. tests/test_sealed_holds.cpp -o out/sealed-holds-mutants && timeout 300 out/sealed-holds-mutants --mutants || exit 1
-    fi
-    if want dynamic-state-skip; then
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" -I. tests/test_dynamic_state_skip.cpp -o out/dynamic-state-skip-test; "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DBB_DSS_VARIANTS "${threads[@]}" -I. tests/test_dynamic_state_skip.cpp -o out/dynamic-state-skip-variants; out/dynamic-state-skip-test; out/dynamic-state-skip-variants --variants
-    fi
-    if want main-jobs; then
-    main_jobs_sources=(gpu/shim/engine/main_jobs.cpp gpu/shim/engine/engine_hooks.cpp gpu/shim/lantern_steps.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp)
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/test_main_jobs.cpp "${main_jobs_sources[@]}" "${test_link[@]}" -o out/main-jobs-test || exit 1
-    timeout 300 out/main-jobs-test || exit 1
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -DLANTERN_JOBS_WRONG -I. -Igpu/shim tests/test_main_jobs.cpp "${main_jobs_sources[@]}" "${test_link[@]}" -o out/main-jobs-mutants || exit 1
-    timeout 300 out/main-jobs-mutants --wrong 0 > out/main-jobs-mutants-0.log || { cat out/main-jobs-mutants-0.log; echo "main-jobs-test: the mutant build fails with no mutant" >&2; exit 1; }
-    for wrong in $(seq 1 "$(out/main-jobs-mutants --count)"); do
-        if timeout 300 out/main-jobs-mutants --wrong "$wrong" > /dev/null; then echo "main-jobs-test: mutant $wrong survived" >&2; exit 1; fi
-    done
-    echo "main-jobs-test: every mutant fails ($(out/main-jobs-mutants --count))"
-    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/test_main_jobs_image.cpp tools/engine/sha256.cpp "${main_jobs_sources[@]}" "${test_link[@]}" -o out/main-jobs-image-test || exit 1
-    main_jobs_image=$(timeout 300 out/main-jobs-image-test) || { echo "$main_jobs_image"; exit 1; }
-    echo "$main_jobs_image"
-    if [[ $main_jobs_image == *SKIPPED:* ]]; then early_skipped+=(main-jobs-image-test); fi
-    fi
-    if want server; then
     if [[ -n $windows ]]; then
         "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -Wno-deprecated-declarations -I. tests/test_online_profile.cpp start/online.cpp start/common.cpp -lexpat -lz -lbcrypt -o out/online-profile-test
         out/online-profile-test tests/golden/online-profile-cases.json tests/golden/online-profile-start.txt
     fi
-    ninja -C out/gpu ${BB_JOBS:+-j "$BB_JOBS"} bbnet-registration-test thd-wire-test room-wire-test \
-        room-crypto-test room-link-test room-link-errors-test room-host-test room-announce-test room-status-test \
-        room-service-test sandbox-test sandbox-mutant-test
     timeout 300 out/gpu/bbnet/sandbox-test
     for mutant in 1 2 3 4; do
         if timeout 300 out/gpu/bbnet/sandbox-mutant-test "$mutant" > "out/sandbox-mutant-$mutant.log" 2>&1; then
@@ -787,7 +842,6 @@ if [[ ${1:-} == --test ]]; then
         fi
         echo "sandbox-test mutant $mutant: ok (the mutant fails: $(grep -m1 '^FAIL: ' "out/sandbox-mutant-$mutant.log"))"
     done
-    skipped_tests=(${early_skipped[@]+"${early_skipped[@]}"})
     online_test() {
         local name=$1 output loopback=
         shift
@@ -798,7 +852,7 @@ if [[ ${1:-} == --test ]]; then
             return 1
         fi
         printf '%s\n' "$output"
-        if grep -q 'SKIPPED:' <<<"$output"; then skipped_tests+=("$name"); fi
+        if grep -q 'SKIPPED:' <<<"$output"; then test_skip "$name"; fi
     }
     online_test bbnet-registration-test-thd out/gpu/bbnet/bbnet-registration-test thd tests/golden/bbnet-registration-thd.txt
     online_test bbnet-registration-test-room out/gpu/bbnet/bbnet-registration-test room tests/golden/bbnet-registration-room.txt
@@ -823,16 +877,168 @@ if [[ ${1:-} == --test ]]; then
             echo "room-service-test: FAILED (host $room_host_rc, guest $room_guest_rc)"
             exit 1
         fi
-        if grep -q 'SKIPPED:' out/room-service-guest.log; then skipped_tests+=(room-service-test); fi
+        if grep -q 'SKIPPED:' out/room-service-guest.log; then test_skip room-service-test; fi
     else
         echo 'room-service-test: SKIPPED: needs BB_ROOM_SERVER'
-        skipped_tests+=(room-service-test)
+        test_skip room-service-test
     fi
+    }
+    test_group_breadcrumbs_ring() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror "${threads[@]}" -I. tests/test_breadcrumbs_ring.cpp -o out/breadcrumbs-ring-test
+    out/breadcrumbs-ring-test --bench
+    }
+    test_group_crash_markers() {
+    for mode in test mutants; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $([[ $mode == mutants ]] && echo -DBB_MARKER_MUTANTS) -I. -Igpu/shim -Igpu/shadps4 "${fmt_include[@]}" tests/test_crash_markers.cpp gpu/shadps4/video_core/renderer_vulkan/vk_breadcrumbs_note.cpp gpu/shadps4/common/io_file.cpp gpu/shadps4/common/path_util.cpp gpu/shadps4/common/error.cpp gpu/shim/common/logging/log.cpp gpu/shim/common/assert.cpp "${fmt_libdir[@]}" -lfmt $([[ -n $windows ]] && echo -lonecore) -o out/crash-markers-$mode; timeout 300 out/crash-markers-$mode; done
+    }
+    test_group_gpu_cache_stamp() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_gpu_cache_stamp.cpp -o out/gpu-cache-stamp-test
+    out/gpu-cache-stamp-test
+    }
+    test_group_gpu_cache_inputs() {
+    bash tests/test_gpu_cache_inputs.sh
+    }
+    test_group_driver_cache_save() {
+    for variant in plain mutants; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. $([[ $variant == mutants ]] && echo -DLANTERN_DECISION_MUTANTS) tests/test_driver_cache_save.cpp -o out/driver-cache-save-$variant-test; timeout 300 out/driver-cache-save-$variant-test; done
+    }
+    test_group_scene_proxy_release() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" -I. tests/test_scene_proxy_release.cpp "${test_link[@]}" -o out/scene-proxy-release-test
+    out/scene-proxy-release-test
+    }
+    test_group_submit_failures() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_submit_failures.cpp -o out/submit-failures-test; timeout 300 out/submit-failures-test; "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DLANTERN_TEST_MUTANTS -I. tests/test_submit_failures.cpp -o out/submit-failures-mutants; timeout 300 out/submit-failures-mutants --mutants
+    }
+    test_group_settings() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -UNDEBUG -Wall -Wextra -Werror "${threads[@]}" $([[ -n $windows ]] && echo -include gpu/win_compat.h) -I. -Igpu -Igpu/shim tests/test_settings.cpp gpu/shim/bbport_settings.cpp gpu/shim/bbport_menu_i18n.cpp -o out/settings-test
+    if [[ -z $windows && -d /dev/shm && -w /dev/shm ]]; then export TMPDIR=/dev/shm; fi
+    timeout 300 out/settings-test
+    timeout 300 out/settings-writes-test
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" $([[ -n $windows ]] && echo -include gpu/win_compat.h) -DLANTERN_MUTANT_NO_EXIT_FLUSH -I. -Igpu/shim tests/test_settings_writes.cpp gpu/shim/bbport_settings.cpp gpu/shim/bbport_menu_i18n.cpp -o out/settings-writes-exit-mutant
+    timeout 300 out/settings-writes-exit-mutant --exit-mutant
+    }
+    test_group_launcher() {
+    bash ../launcher/tests/run-settings-checks.sh "$PWD/out/settings-writes-test" | tee out/settings-checks.log
+    if grep -q "SKIPPED:" out/settings-checks.log; then test_skip launcher-settings-checks; fi
+    }
+    test_group_package_switches() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -I. tests/test_package_switches.cpp start/package_switches.cpp -o out/package-switches-test
+    timeout 300 out/package-switches-test
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -DLANTERN_MUTANTS -I. tests/test_package_switches.cpp start/package_switches.cpp -o out/package-switches-mutants
+    for mutant in $(out/package-switches-mutants --mutants); do
+        if timeout 300 out/package-switches-mutants --mutant "$mutant" > /dev/null; then echo "package-switches-test: mutant $mutant survived" >&2; exit 1; fi
+    done
+    echo "package-switches-test: every mutant fails"
+    if [[ -n $windows ]]; then
+        check_dir=$(mktemp -d)
+        printf 'LANTERN_RT_KEEP_PREVIOUS=1\r\nBB_FRAME_STATS=1\r\n' > "$check_dir/engine-switches.txt"
+        if ! BB_LOG_FILE= out/bb-start.exe --check-switches "$check_dir" > /dev/null; then echo "package-switches-test: bb-start refused switches its own table has" >&2; exit 1; fi
+        printf 'LANTERN_RT_KEEP_PREVIOUS=1\r\nLANTERN_PLANTED_UNKNOWN_SWITCH=1\r\n' > "$check_dir/engine-switches.txt"
+        code=0; BB_LOG_FILE= out/bb-start.exe --check-switches "$check_dir" > /dev/null || code=$?; if [[ $code != 3 ]]; then echo "package-switches-test: a planted unknown switch gave exit $code, not 3" >&2; exit 1; fi
+        rm -f "$check_dir/engine-switches.txt"
+        code=0; BB_LOG_FILE= out/bb-start.exe --check-switches "$check_dir" > /dev/null || code=$?; if [[ $code != 4 ]]; then echo "package-switches-test: a package without engine-switches.txt gave exit $code, not 4" >&2; exit 1; fi
+        rmdir "$check_dir"
+        echo "package-switches-test: bb-start --check-switches applies known switches and fails a planted unknown one"
     fi
-    if want gpu-hooks; then
-    ninja -C out/gpu ${BB_JOBS:+-j "$BB_JOBS"} engine-hooks-test frame-rate-test widescreen-test engine-menu-memory-test native-local-shadows-test \
-        frame-rate-mutant-test cheats-code-test cheats-code-mutant-test boot-install-test gx-whole-hooks-test gx-whole-hooks-mutant-test
+    }
+    test_group_switches() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror -I. -Igpu/shim tests/test_switches.cpp gpu/shim/engine/pipe_census.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp -o out/switches-test
+    timeout 300 out/switches-test
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror -DLANTERN_MUTANTS -I. -Igpu/shim tests/test_switches.cpp gpu/shim/engine/pipe_census.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp -o out/switches-mutants
+    for mutant in $(out/switches-mutants --mutants); do
+        if timeout 300 out/switches-mutants --mutant "$mutant" > /dev/null; then echo "switches-test: mutant $mutant survived" >&2; exit 1; fi
+    done
+    echo "switches-test: every mutant fails"
+    }
+    test_group_inactive_switches() {
+    for mutants in "" -DLANTERN_INACTIVE_SWITCHES_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror $mutants -I. -Igpu/shim tests/test_inactive_switches.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp -o out/inactive-switches-test && timeout 120 out/inactive-switches-test || exit 1; done
+    }
+    test_group_steps() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/test_steps.cpp gpu/shim/lantern_steps.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp "${test_link[@]}" -o out/steps-test
+    timeout 300 out/steps-test
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -DLANTERN_MUTANTS -I. -Igpu/shim tests/test_steps.cpp gpu/shim/lantern_steps.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp "${test_link[@]}" -o out/steps-mutants
+    for mutant in $(out/steps-mutants --mutants); do
+        if timeout 300 out/steps-mutants --mutant "$mutant" > /dev/null; then echo "steps-test: mutant $mutant survived" >&2; exit 1; fi
+    done
+    echo "steps-test: every mutant fails"
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/bench_steps.cpp gpu/shim/lantern_steps.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp "${test_link[@]}" -o out/steps-bench
+    echo "steps-bench: report only (rule T3: timings are printed for people to compare, never asserted)"
+    timeout 600 out/steps-bench
+    }
+    test_group_scrub() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror -I. -Igpu/shim tests/test_scrub.cpp gpu/shim/lantern_scrub.cpp -o out/scrub-test
+    timeout 300 out/scrub-test
+    }
+    test_group_diag_gates() {
+    planted=out/test-tmp/diag-gates-$$
+    mkdir -p "$planted" || { echo "test gate: cannot make $planted" >&2; exit 1; }
+    printf 'struct Holder {\n    Lantern::ThreadSlot& slot;\n};\n' > "$planted/planted.h"
+    if slot_reference_gate "$planted" 2> /dev/null; then echo 'slot reference gate: a planted member passed' >&2; exit 1; fi
+    printf 'struct ThreadSlot;\nthread_local ThreadSlot* t_slot;\nThreadSlot** Where() { return &t_slot; }\n' > "$planted/tls.cpp"
+    "${CXX:-clang++}" -std=c++23 -O1 -femulated-tls -c "$planted/tls.cpp" -o "$planted/tls.o"
+    if emulated_tls_gate "$planted/tls.o" 2> /dev/null; then echo 'emulated TLS gate: a planted __emutls_v.t_slot passed' >&2; exit 1; fi
+    mkdir -p "$planted/census/gpu"
+    printf 'const char* planted = "BB_PLANTED_NAME_WITH_NO_ROW";\n' > "$planted/census/gpu/planted.cpp"
+    if switch_table_census "$planted/census" 2> /dev/null; then echo 'switch table census: a planted name passed' >&2; exit 1; fi
+    printf 'const char* prefix = "BB_PLANTED_PREFIX_";\n' > "$planted/census/gpu/planted.cpp"
+    if ! switch_table_census "$planted/census" 2> /dev/null; then echo 'switch table census: a name prefix ending in _ was taken for a switch name' >&2; exit 1; fi
+    printf 'bool on = std::getenv("BB_FRAME_STATS") != nullptr;\n' > "$planted/census/gpu/planted.cpp"
+    if switch_table_census "$planted/census" 2> /dev/null; then echo 'switch table census: a planted BB_FRAME_STATS reader passed' >&2; exit 1; fi
+    printf 'auto m = Batch::Switch("BB_FRAME_STATS");\n' > "$planted/census/gpu/planted.cpp"
+    if switch_table_census "$planted/census" 2> /dev/null; then echo 'switch table census: a planted Batch name passed' >&2; exit 1; fi
+    rm -rf "$planted"
+    echo "slot reference, emulated TLS and switch table census gates: planted faults are caught"
+    }
+    test_group_gate_tools() {
+    tools_python=python3
+    "$tools_python" -c "" 2>/dev/null || tools_python=python
+    timeout 300 "$tools_python" -I tests/test_gate_select.py
+    timeout 300 bash tests/test_group_runner.sh
+    }
+    test_group_later() {
+    for later in vertex_memo:gpu/shim/engine/vertex_memo.cpp triage:gpu/shim/lantern_crash.cpp \
+                 crash_writer:gpu/shim/lantern_crash.cpp guest_symbols:gpu/shim/lantern_guest_symbols.cpp; do
+        test_name=${later%%:*} test_source=${later#*:}
+        [[ -f tests/test_$test_name.cpp ]] || continue
+        "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O1 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/test_$test_name.cpp "$test_source" gpu/shim/lantern_steps.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp "${test_link[@]}" -o "out/${test_name//_/-}-test"
+        timeout 300 "out/${test_name//_/-}-test"
+    done
+    }
+    test_group_stageb_counts() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_stageb_counts.cpp -o out/stageb-counts-test && timeout 300 out/stageb-counts-test && "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DLANTERN_STAGEB_MUTANTS -I. tests/test_stageb_counts.cpp -o out/stageb-counts-mutants && timeout 300 out/stageb-counts-mutants --mutants || exit 1
+    }
+    test_group_draw_diag() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/bench_draw_diag.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp -lxxhash -o out/draw-diag-test && timeout 300 out/draw-diag-test --bench || exit 1
+    }
+    test_group_packet_walk() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -I. tests/bench_packet_walk.cpp -o out/packet-walk-lab && timeout 300 out/packet-walk-lab --quick || exit 1
+    }
+    test_group_gx_texture_views() {
+    for mutants in "" -DLANTERN_GX_TEXTURE_VIEWS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" $mutants -I. tests/test_gx_texture_views.cpp -o out/gx-texture-views-test && timeout 300 out/gx-texture-views-test || exit 1; done
+    }
+    test_group_sealed_holds() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_sealed_holds.cpp -o out/sealed-holds-test && timeout 300 out/sealed-holds-test && "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DLANTERN_SEALED_MUTANTS -I. tests/test_sealed_holds.cpp -o out/sealed-holds-mutants && timeout 300 out/sealed-holds-mutants --mutants || exit 1
+    }
+    test_group_dynamic_state_skip() {
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror "${threads[@]}" -I. tests/test_dynamic_state_skip.cpp -o out/dynamic-state-skip-test; "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -DBB_DSS_VARIANTS "${threads[@]}" -I. tests/test_dynamic_state_skip.cpp -o out/dynamic-state-skip-variants; out/dynamic-state-skip-test; out/dynamic-state-skip-variants --variants
+    }
+    test_group_main_jobs() {
+    main_jobs_sources=(gpu/shim/engine/main_jobs.cpp gpu/shim/engine/engine_hooks.cpp gpu/shim/lantern_steps.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp)
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/test_main_jobs.cpp "${main_jobs_sources[@]}" "${test_link[@]}" -o out/main-jobs-test || exit 1
+    timeout 300 out/main-jobs-test || exit 1
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -DLANTERN_JOBS_WRONG -I. -Igpu/shim tests/test_main_jobs.cpp "${main_jobs_sources[@]}" "${test_link[@]}" -o out/main-jobs-mutants || exit 1
+    timeout 300 out/main-jobs-mutants --wrong 0 > out/main-jobs-mutants-0.log || { cat out/main-jobs-mutants-0.log; echo "main-jobs-test: the mutant build fails with no mutant" >&2; exit 1; }
+    for wrong in $(seq 1 "$(out/main-jobs-mutants --count)"); do
+        if timeout 300 out/main-jobs-mutants --wrong "$wrong" > /dev/null; then echo "main-jobs-test: mutant $wrong survived" >&2; exit 1; fi
+    done
+    echo "main-jobs-test: every mutant fails ($(out/main-jobs-mutants --count))"
+    "${CXX:-clang++}" "${no_dialog[@]}" -std=c++23 -O2 -Wall -Wextra -Werror "${threads[@]}" -I. -Igpu/shim tests/test_main_jobs_image.cpp tools/engine/sha256.cpp "${main_jobs_sources[@]}" "${test_link[@]}" -o out/main-jobs-image-test || exit 1
+    main_jobs_image=$(timeout 300 out/main-jobs-image-test) || { echo "$main_jobs_image"; exit 1; }
+    echo "$main_jobs_image"
+    if [[ $main_jobs_image == *SKIPPED:* ]]; then test_skip main-jobs-image-test; fi
+    }
+    test_group_gpu_hooks() {
     out/gpu/engine-hooks-test
+    timeout 300 out/gpu/discard-kind-test || exit 1
+    timeout 300 out/gpu/discard-kind-mutant-test --mutants || exit 1
     timeout 300 out/gpu/gx-whole-hooks-test || exit 1
     timeout 300 out/gpu/gx-whole-hooks-mutant-test > out/gx-whole-hooks-mutant.log 2>&1 || { cat out/gx-whole-hooks-mutant.log; echo "gx-whole-hooks-mutant-test: FAILED"; exit 1; }
     tail -1 out/gx-whole-hooks-mutant.log
@@ -846,7 +1052,7 @@ if [[ ${1:-} == --test ]]; then
     boot_install=$(timeout 300 out/gpu/boot-install-test out/test-tmp) || { echo "$boot_install"; exit 1; }
     echo "$boot_install"
     if [[ $boot_install == *SKIPPED:* ]]; then
-        skipped_tests+=(boot-install-test)
+        test_skip boot-install-test
     else
         for mutant in "expected-byte:keep echoes did not write its code at 0x13d2bd2" \
             "loading-restore-byte:the loading pace was not put back at 0x2034845" \
@@ -913,7 +1119,24 @@ if [[ ${1:-} == --test ]]; then
     out/gpu/widescreen-test
     out/gpu/engine-menu-memory-test
     out/gpu/native-local-shadows-test
+    }
+    test_all=(runtime-core runtime-sys toml-patch game-heaps gx-records gx-fill-runs gx-whole cache-settings gx-shader-store pipeline-manifest saved-meta-memo pipeline-library creation-lift bottleneck-meter gpu-stamps gx-whole-stageb gx-whole-proof proof-box dispatch-census gx-dispatch-bind proof-capture gx-whole-owed-blocks gx-whole-targets main-jobs-barrier dcx-inflate gx-stream-plan utf8-wide ui-composition upscaler-skips shader-container dlss-rules fog-scale fps-box overlay-hold vram-line clock-line frame-rate-rules camera-timing-rules loading-rules low-latency lamp-fog-lights frame-gen-pacing vblank-watch fsr-framegen-rules low-vram vram-owners vram-area vram-targets vram-heap ram-census vram-arena vram-compact vram-staging vram-target vram-release gc-marks catalog-keys motion-history p2p-split room-bundle room-calls path-trace-rules gcn-float-rules frame-probe-rules rt-region-rules pt-replace-rules rt-reflect-rules rt-live-rules path-light-rules rt-scene-rules const-skip texset-light range-by-object target-run pipeline-ids presolve const-submit gx-texture-bind gx-index-handle gx-buffer-handles gx-constant-homes net-counts rt-memory rt-lamps light-feed pc-input menu-key party-death trophy-rules ingame-jobs kept-travel world-copy insight-sync torn-vsharps gx-whole-binds gx-owed-registers gx-whole-stage-a draw-tokens const-census ring-constants batch frame-gen-cap present-policy pacing-stats gx-sealed vram-evict texset-static vertex-census pipe-census reg-window decoder-walk gx-whole-census gx-decode-skip gx-body gx-tokens gx-dispatch-tokens gx-copy-tokens gx-skip gx-draw-state gx-readers gx-flush-census pipeline-memo server breadcrumbs-ring crash-markers gpu-cache-stamp gpu-cache-builds gpu-cache-inputs driver-cache-save scene-proxy-release submit-failures settings launcher package-switches switches inactive-switches steps scrub diag-gates gate-tools later stageb-counts packet-walk gx-texture-views draw-diag sealed-holds dynamic-state-skip main-jobs gpu-hooks)
+    gate_skipped=()
+    test_order=()
+    for group in "${test_all[@]}"; do
+        if wanted "$group"; then test_order+=("$group"); else gate_skipped+=("$group"); fi
+    done
+    test_groups_marks tests/gate-groups.txt
+    test_log_dir=out/test-logs
+    set +e
+    test_groups_run
+    test_status=$?
+    set -e
+    if [[ -n ${BB_GATE_GROUPS:-} ]]; then
+        echo "shard rerun: exactly ${test_order[*]} (BB_GATE_GROUPS), not a whole gate"
+    else
+        echo "${BB_GATE:-full} tier: test groups not run, none of their inputs changed: ${#gate_skipped[@]}${gate_skipped[*]:+ (${gate_skipped[*]})}"
     fi
-    echo "fast tier: test groups not run, none of their inputs changed: ${#gate_skipped[@]}${gate_skipped[*]:+ (${gate_skipped[*]})}"
-    echo "tests skipped: ${#skipped_tests[@]}${skipped_tests[*]:+ (${skipped_tests[*]})}"
+    echo "tests skipped: ${#test_skipped_tests[@]}${test_skipped_tests[*]:+ (${test_skipped_tests[*]})}"
+    (( test_status == 0 )) || exit "$test_status"
 fi

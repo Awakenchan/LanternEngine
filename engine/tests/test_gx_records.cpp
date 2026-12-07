@@ -241,6 +241,44 @@ void Registers() {
     for (u32 i = 0; i < count; ++i) Check(G::RegisterName(list[i].index)[0] != '?', "a target register's name");
 }
 
+void TargetsOff() {
+    constexpr u32 kColor1 = 0x318 + 15, kColor1Info = kColor1 + 4, kRegisterWords = 0x400;
+    G::Render render{};
+    render.blend[0] = 0xff;
+    for (u32 w = 0; w < 11; ++w) render.targets[1][w] = 0x1000 + w;
+    render.targets[1][4] = 0x00060730;
+    for (u32 w = 0; w < 12; ++w) render.depth_target[w] = 0x3000 + w;
+    render.color_valid = 1u << 1;
+    render.depth_valid = 1;
+    std::vector<u32> registers(kRegisterWords, 0);
+    for (u32 w = 0; w < 11; ++w) registers[kColor1 + w] = render.targets[1][w];
+    registers[kColor1Info] = 0;
+    registers[0x10] = registers[0x11] = 0;
+    const auto differing = [&](const G::Render& r) {
+        G::Register list[G::kMaxRegisters];
+        const u32 count = G::Registers(r, list);
+        u32 differ = 0;
+        for (u32 i = 0; i < count; ++i) {
+            const u32 reg = list[i].index;
+            if ((reg >= kColor1 && reg < kColor1 + 11) || reg == 0x10 || reg == 0x11) differ += registers[reg] != list[i].value;
+        }
+        return differ;
+    };
+    Check(differing(render) == 3, "a stale target the guest's flush cleared differs from the registers before the flag is applied");
+    G::Render color_off = render;
+    G::ApplyTargetsOff(color_off, G::kColorTargetsOff);
+    Check(color_off.color_valid == 0 && color_off.depth_valid == 1, "color targets off unbinds every color slot and keeps depth");
+    G::Render depth_off = render;
+    G::ApplyTargetsOff(depth_off, G::kDepthTargetOff);
+    Check(depth_off.depth_valid == 0 && depth_off.color_valid == (1u << 1), "depth target off unbinds depth and keeps color");
+    G::Render both = render;
+    G::ApplyTargetsOff(both, G::kColorTargetsOff | G::kDepthTargetOff);
+    Check(differing(both) == 0, "with GX's applied targets-off flags the record matches the registers (CB_COLOR1_INFO 0x32b)");
+    G::Render none = render;
+    G::ApplyTargetsOff(none, 0x1c);
+    Check(none.color_valid == render.color_valid && none.depth_valid == render.depth_valid, "the other applied bits leave the targets alone");
+}
+
 void Vertex() {
     auto state = Fresh();
     state->vertex_first = 2;
@@ -435,6 +473,7 @@ int RunSuite() {
     Spilled();
     States();
     Registers();
+    TargetsOff();
     Vertex();
     Constants();
     Keys();

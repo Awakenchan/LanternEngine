@@ -15,7 +15,7 @@ namespace BloodborneLauncher.Views
         private readonly TextBlock _savesHint;
         private readonly TextBlock _gameHint, _dlcHint, _statGame, _statUpscaler, _statResolution, _statFps, _statVia;
         private readonly SymbolIcon _gameIcon;
-        private readonly AppButton _play, _resetDlc;
+        private readonly AppButton _play, _safePlay, _resetDlc;
         private readonly TextBlock _playStatus;
         private readonly DispatcherTimer _clock;
 
@@ -51,7 +51,20 @@ namespace BloodborneLauncher.Views
                 FontWeight = Avalonia.Media.FontWeight.SemiBold,
             };
             _play.Click += async (_, _) => await MainWindow.Instance!.PlayOrStopAsync();
-            actions.Children.Add(_play);
+            _safePlay = SmallButton(L.T("Start in safe mode"), SymbolRegular.ShieldCheckmark24, async (_, _) =>
+            {
+                try
+                {
+                    await MainWindow.Instance!.PlayOrStopAsync(safeMode: true);
+                }
+                catch (Exception e)
+                {
+                    Ws.Log(L.T("Could not start the game: ") + e.Message, LogLevel.Bad);
+                }
+            });
+            _safePlay.Margin = new Thickness(10, 0, 0, 0);
+            _safePlay.SetTip(L.T("Starts this run with the experimental engine options and mods off, as after a crash. The next Play uses your settings again"));
+            actions.Children.Add(Row(_play, _safePlay));
             _playStatus = Text("", "Muted");
             _playStatus.Margin = new Thickness(16, 0, 0, 0);
             _playStatus.VerticalAlignment = VerticalAlignment.Center;
@@ -109,7 +122,7 @@ namespace BloodborneLauncher.Views
             ToggleRow(SymbolRegular.TextBulletListSquare24, L.T("Lantern menus in the game"),
                 L.T("The PC menus Lantern Engine adds to the game: the extra pages in System (PC graphics, controls, camera), the title ") +
                 L.T("screen's entries and the Altar of Despair's rebirth. Off: only the game's own menus, as on PS4; the launcher and the ") +
-                L.T("overlay (Insert or L3 + R3) still change every setting. Takes effect at the next start"),
+                MenuKey.Text(L.T("overlay (Insert or L3 + R3) still change every setting. Takes effect at the next start"), Ini),
                 () => Ini.Get("pc_menus", "1") != "0", v => Ini.Set("pc_menus", v ? "1" : "0"));
             ToggleRow(SymbolRegular.PersonEdit24, L.T("Hunter's Dream Mirror"),
                 L.T("The Dream's mirror opens the appearance editor (the unused \"Put on Disguise\"). Takes effect at the next start"),
@@ -149,7 +162,7 @@ namespace BloodborneLauncher.Views
             Add(Card(SymbolRegular.Save24, L.T("Saves and profiles"), L.T("Who is playing, their backups, and importing saves"),
                 SmallButton(L.T("Manage"), SymbolRegular.FolderOpen24, (_, _) => MainWindow.Instance?.Show("saves")), out _savesHint));
 
-            ComboRow(SymbolRegular.LocalLanguage24, L.T("In-game menu language"), L.T("The port's settings menu (Insert or L3 + R3)"),
+            ComboRow(SymbolRegular.LocalLanguage24, L.T("In-game menu language"), MenuKey.Text(L.T("The port's settings menu (Insert or L3 + R3)"), Ini),
                 Choices.MenuLanguages, () => Ini.Get("menu_language", "en"), v => Ini.Set("menu_language", v));
 
             _clock = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
@@ -202,7 +215,7 @@ namespace BloodborneLauncher.Views
             string dlc;
             try
             {
-                (status, dlc) = await Task.Run(() => (GameCheck.Inspect(gameDir),
+                (status, dlc) = await Task.Run(() => (GameCheck.InspectWithFiles(gameDir),
                     dlcChosen.Length > 0 ? Paths.Expand(dlcChosen) : GameEnvironment.FoundDlc(gameDir) ?? ""));
             }
             catch (Exception e)
@@ -244,7 +257,7 @@ namespace BloodborneLauncher.Views
             _statUpscaler.Text = Label(Choices.Upscalers, Ini.Get("upscaler"));
             var (outW, outH) = Choices.OutputSize(Ini.Get("output_res", "1920x1080"));
             _statResolution.Text = $"{outW} × {outH}";
-            _statFps.Text = Label(Choices.FpsModes, GameEnvironment.Fps(S));
+            _statFps.Text = GameEnvironment.FpsLabel(S);
             _statVia.Text = $"{Ws.Trophies.Count} / {TrophyTracker.All.Length} · {Ws.Trophies.Completion * 100:0}%";
         }
 
@@ -257,6 +270,7 @@ namespace BloodborneLauncher.Views
             _play.Text = game.Running ? L.T("Stop") : L.T("Play");
             _play.Icon = Icon(game.Running ? SymbolRegular.Stop24 : SymbolRegular.Play24);
             _play.Appearance = game.Running ? ControlAppearance.Danger : ControlAppearance.Primary;
+            _safePlay.IsVisible = !game.Running;
 
             if (game.Running)
             {

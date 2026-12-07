@@ -142,6 +142,7 @@ void Clear(Stage& stage) {
     std::memset(stage.samplers, kUnbound, sizeof stage.samplers);
     std::memset(stage.constants, kUnbound, sizeof stage.constants);
     std::memset(stage.constant_versions, 0, sizeof stage.constant_versions);
+    std::memset(stage.constant_homes, 0, sizeof stage.constant_homes);
 }
 
 std::uint8_t Add(State& state, const void* words, std::uint32_t count) {
@@ -222,6 +223,13 @@ std::uint64_t VertexKey(const State& state, std::uint32_t dword_offset) {
     const u32 entry = dword_offset / 4;
     if (entry < state.vertex_first || entry >= state.vertex_first + state.vertex_count || entry >= kMaxVertex) return 0;
     return state.vertex_keys[entry];
+}
+
+std::uint64_t VertexHandle(const State& state, std::uint32_t dword_offset) {
+    if (dword_offset % 4) return 0;
+    const u32 entry = dword_offset / 4;
+    if (entry < state.vertex_first || entry >= state.vertex_first + state.vertex_count || entry >= kMaxVertex) return 0;
+    return state.vertex_handles[entry];
 }
 
 std::uint64_t BufferKey(std::uint64_t object, std::uint32_t version) {

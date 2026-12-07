@@ -30,9 +30,8 @@ while IFS= read -r entry; do
         */)
             files=$(find "${entry%/}" -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.inc' \) | LC_ALL=C sort)
             [[ -n $files ]] || fail "$entry holds no sources"
-            while IFS= read -r file; do
-                [[ -n $file ]] && ! grep -qxF -- "$file" <<< "$excluded" && must+=("$file")
-            done <<< "$files" ;;
+            mapfile -t kept < <(awk 'NR == FNR { out[$0]; next } $0 != "" && !($0 in out)' <(printf '%s\n' "$excluded") <(printf '%s\n' "$files"))
+            must+=("${kept[@]}") ;;
         *)
             [[ -f $entry ]] || fail "$entry does not exist"
             must+=("$entry") ;;
@@ -40,14 +39,15 @@ while IFS= read -r entry; do
 done <<< "$entries"
 
 hashed=$(gpu_cache_inputs)
-for file in "${must[@]}"; do
-    grep -qxF -- "$file" <<< "$hashed" || fail "$file is not hashed"
-done
 while IFS= read -r file; do
-    [[ -n $file ]] && grep -qxF -- "$file" <<< "$hashed" && fail "$file is hashed but must not be"
-done <<< "$excluded"
+    fail "$file is not hashed"
+done < <(awk 'NR == FNR { in_id[$0]; next } $0 != "" && !($0 in in_id)' <(printf '%s\n' "$hashed") <(printf '%s\n' "${must[@]}"))
+while IFS= read -r file; do
+    fail "$file is hashed but must not be"
+done < <(awk 'NR == FNR { in_id[$0]; next } $0 != "" && ($0 in in_id)' <(printf '%s\n' "$hashed") <(printf '%s\n' "$excluded"))
 
-scratch=$(mktemp -d)
+scratch=$engine/out/test-tmp/gpu-cache-inputs-$$
+mkdir -p "$scratch" && [[ -d $scratch ]] || { echo "FAIL: gpu-cache-inputs-test: cannot make $scratch" >&2; exit 1; }
 trap 'rm -rf "$scratch"' EXIT
 gpu_cache_stream > "$scratch/stream"
 missing=$(DROPS="$drops" awk '
@@ -65,9 +65,9 @@ while IFS= read -r name; do
     [[ -n $name ]] || continue
     grep -qE "^$name [0-9a-f]{40,64}$" "$scratch/stream" || fail "no $name version in the id"
 done < <(sed -n 's/^version //p' <<< "$entries")
-[[ $(gpu_cache_id) == "$(sha256sum < "$scratch/stream" | cut -c1-16)" ]] || fail "gpu_cache_id is not the sha256 of the whole gpu_cache_stream"
-accepted_ids=$(tr -d '\r' < gpu-cache.accepted.id)
 current_id=$(gpu_cache_id)
+[[ $current_id == "$(sha256sum < "$scratch/stream" | cut -c1-16)" ]] || fail "gpu_cache_id is not the sha256 of the whole gpu_cache_stream"
+accepted_ids=$(tr -d '\r' < gpu-cache.accepted.id)
 grep -qxF -- "$current_id" <<< "$accepted_ids" && fail "the current id $current_id is in gpu-cache.accepted.id"
 grep -qvE '^[0-9a-f]{16}$' <<< "$accepted_ids" && fail "gpu-cache.accepted.id holds a line that is not an id"
 if sirit_tree=$(git rev-parse HEAD:./gpu/third_party/sirit 2>/dev/null) && git diff --quiet HEAD -- gpu/third_party/sirit; then
@@ -78,30 +78,38 @@ if (( failures == 0 )); then
     copy=$scratch/copy
     mkdir -p "$copy"
     { gpu_cache_sources; printf '%s\n' "${must[@]}"; sed -n 's/^!//p' <<< "$entries"; find gpu/third_party/sirit -type f; } |
-        LC_ALL=C sort -u | while IFS= read -r file; do
-            mkdir -p "$copy/$(dirname -- "$file")"
-            cp -- "$file" "$copy/$file"
-        done
+        LC_ALL=C sort -u | xargs -d '\n' cp --parents -t "$copy" --
     cd "$copy"
     base=$(gpu_cache_id)
-    probe() {
+    id_after_append() {
         cp -- "$1" "$scratch/saved"
         printf x >> "$1"
-        local id
-        id=$(gpu_cache_id)
+        gpu_cache_id
         cp -- "$scratch/saved" "$1"
-        [[ $id != "$base" ]]
     }
-    for file in "${must[@]}"; do
-        probe "$file" || fail "one byte appended to $file leaves the id as it was"
+    mapfile -t probed < <(printf '%s\n' "${must[@]}" | LC_ALL=C sort -u)
+    saved=$scratch/saved-must
+    for index in "${!probed[@]}"; do
+        file=${probed[$index]}
+        mkdir -p "$saved/$(dirname -- "$file")"
+        cp -- "$file" "$saved/$file"
+        printf 'Zgcprobe%dZ' "$index" >> "$file"
     done
+    gpu_cache_stream > "$scratch/marked"
+    for file in "${probed[@]}"; do cp -- "$saved/$file" "$file"; done
+    grep -oE 'Zgcprobe[0-9]+Z' "$scratch/marked" | sed 's/[^0-9]//g' | LC_ALL=C sort -u > "$scratch/reached"
+    while IFS= read -r index; do
+        fail "one byte appended to ${probed[$index]} leaves the id as it was"
+    done < <(printf '%s\n' "${!probed[@]}" | LC_ALL=C sort | LC_ALL=C comm -23 - "$scratch/reached")
+    [[ $(wc -l < "$scratch/reached") == "${#probed[@]}" ]] || fail "the marked stream holds $(wc -l < "$scratch/reached") probe marks, ${#probed[@]} were appended"
     while IFS= read -r file; do
         [[ -n $file ]] || continue
-        probe "$file" && fail "one byte appended to excluded $file changes the id"
+        [[ $(id_after_append "$file") == "$base" ]] || fail "one byte appended to excluded $file changes the id"
     done <<< "$excluded"
     sirit_file=$(find gpu/third_party/sirit/src -type f -name '*.cpp' | LC_ALL=C sort | sed -n 1p)
-    probe "$sirit_file" || fail "one byte appended to $sirit_file leaves the id as it was"
+    [[ $(id_after_append "$sirit_file") != "$base" ]] || fail "one byte appended to $sirit_file leaves the id as it was"
     [[ $(gpu_cache_id) == "$base" ]] || fail "the id changed after the probes restored every file"
+    cd "$engine"
 fi
 
 fixture=$scratch/fixture

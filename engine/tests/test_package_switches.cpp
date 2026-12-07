@@ -51,11 +51,13 @@ void Reader() {
         "BB_PLATE_HOST_TITLE=John\n"
         "LANTERN_EXTRA_VARIABLES=LANTERN_JOB_LOCK\n"
         "LANTERN_PACKAGE_SWITCHES=X\n"
-        "no equals sign\n";
+        "no equals sign\n"
+        "LANTERN_GX_TOKENS=1\n"
+        "LANTERN_GX_DISPATCH_TOKENS=1\n";
     const auto r = start::ReadPackageSwitches(file, "BB_BACKGROUND_FPS,LANTERN_MAIN_JOBS_BARRIER");
     Expect(Value(r, "LANTERN_JOB_LOCK") == "1" && Value(r, "LANTERN_JOB_NODE_CACHE") == "1", "table switches are applied, trimmed");
     Expect(Value(r, "LANTERN_RING_CONSTANTS") == "1", "a later line for the same switch wins");
-    Expect(r.applied.size() == 3, "only the three allowed switches are applied");
+    Expect(r.applied.size() == 5, "only the five allowed switches are applied");
     Expect(Value(r, "BB_BACKGROUND_FPS") == "(none)" && Reason(r, "BB_BACKGROUND_FPS") == "the launcher's Extra variables set it",
            "the launcher's Extra variables win over the package file");
     Expect(Value(r, "LANTERN_MAIN_JOBS_BARRIER") == "(none)", "every name in the Extra variables list wins");
@@ -64,6 +66,8 @@ void Reader() {
     Expect(Reason(r, "line 12") == "not a switch name", "a lower-case name is refused and named by its line");
     Expect(Reason(r, "BB_ROOM_PASSWORD") == "secret-like, set it in the launcher", "a password is refused");
     Expect(Reason(r, "BB_THD_TOKEN") == "secret-like, set it in the launcher", "a token is refused");
+    Expect(Value(r, "LANTERN_GX_TOKENS") == "1", "a mode switch named for draw tokens is not a secret");
+    Expect(Value(r, "LANTERN_GX_DISPATCH_TOKENS") == "1", "dispatch tokens are not a secret");
     Expect(Reason(r, "BB_PLATE_HOST_TITLE") == "secret-like, set it in the launcher", "a name plate is refused");
     Expect(Reason(r, "LANTERN_EXTRA_VARIABLES") == "set by the launcher and bb-start" &&
                Reason(r, "LANTERN_PACKAGE_SWITCHES") == "set by the launcher and bb-start",
@@ -71,7 +75,7 @@ void Reader() {
     Expect(Reason(r, "line 18") == "not NAME=value", "a line without = is refused and named by its line");
 
     const std::string line = start::DescribePackageSwitches(r);
-    Expect(line.rfind("Package switches (engine-switches.txt): 3 applied: LANTERN_JOB_LOCK=1 ", 0) == 0, "the log line lists what was applied");
+    Expect(line.rfind("Package switches (engine-switches.txt): 5 applied: LANTERN_JOB_LOCK=1 ", 0) == 0, "the log line lists what was applied");
     Expect(line.find("hunter2") == std::string::npos && line.find("tok") == std::string::npos && line.find("John") == std::string::npos &&
                line.find("C:\\x") == std::string::npos,
            "refused values never reach the log");

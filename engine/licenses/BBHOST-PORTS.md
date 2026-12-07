@@ -24,7 +24,7 @@ Sources:
 
 The online backend for The Hunter's Dream adapts bbhost's: `gpu/bbnet/thd/*`, the play-log
 redirect in `scripts/online.py` (after bbhost's `src/hle/http.cpp`), and the launcher's sign-in
-(`launcher/BloodborneLauncher/Core/HuntersDream.cs`). It is kept as it is so the service's
+(`launcher/LanternLauncher/Core/HuntersDream.cs`). It is kept as it is so the service's
 servers see the client they expect.
 
 These portions are GPL-3.0-or-later. Copyright remains with the bbhost contributors, and

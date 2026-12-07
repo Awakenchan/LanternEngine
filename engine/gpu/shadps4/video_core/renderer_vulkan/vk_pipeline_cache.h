@@ -8,6 +8,7 @@
 #include <stop_token>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <mutex>
 #include <shared_mutex>
 #include <variant>
@@ -15,6 +16,7 @@
 #include <tsl/robin_map.h>
 #include "engine/batch.h"
 #include "engine/pipeline_memo.h"
+#include "engine/pipeline_ids.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/specialization.h"
@@ -94,6 +96,20 @@ union Regs;
 
 namespace Vulkan {
 
+inline constexpr u32 kKeyStagesEnd = u32(offsetof(GraphicsPipelineKey, vertex_buffer_formats));
+inline constexpr u32 kKeyVertexEnd = u32(offsetof(GraphicsPipelineKey, patch_control_points));
+inline constexpr u32 kKeyBlendBegin = u32(offsetof(GraphicsPipelineKey, num_color_attachments));
+inline constexpr u32 kKeyBlendEnd = u32(offsetof(GraphicsPipelineKey, motion_vectors) + sizeof(u32));
+inline constexpr std::array<BbEngine::PipelineIds::Part, 5> kPipelineIdParts{{
+    {BbEngine::PipelineIds::Stages, 0, kKeyStagesEnd},
+    {BbEngine::PipelineIds::VertexInput, kKeyStagesEnd, kKeyVertexEnd - kKeyStagesEnd},
+    {BbEngine::PipelineIds::Raster, kKeyVertexEnd, kKeyBlendBegin - kKeyVertexEnd},
+    {BbEngine::PipelineIds::Blend, kKeyBlendBegin, kKeyBlendEnd - kKeyBlendBegin},
+    {BbEngine::PipelineIds::Raster, kKeyBlendEnd, u32(sizeof(GraphicsPipelineKey)) - kKeyBlendEnd},
+}};
+static_assert(BbEngine::PipelineIds::Tiles(kPipelineIdParts, sizeof(GraphicsPipelineKey)));
+static_assert(BbEngine::PipelineIds::KindsFit(kPipelineIdParts));
+
 /// bbport: state of one graphics/compute pipeline selection. The GPU thread owns one
 /// (PipelineCache::sel); draw-preparation workers use their own with their register copies.
 struct PipelineSelection {
@@ -105,6 +121,7 @@ struct PipelineSelection {
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
     bool capture = false;
+    bool hold_capture = false;
     DrawIndirectParams draw_indirect_params{};
     struct PrepWorker* worker{}; ///< set: read-only selection for a draw-preparation worker
 };
@@ -152,7 +169,13 @@ public:
     static void SaveAllForShutdown();
     // Set once before Liverpool can submit draws or preparation work.
     void SetObjectMotionEnabled(bool enabled) { object_motion_enabled = enabled; }
-    void SetPositionCapture(bool enabled) { position_capture = enabled; }
+    void SetPositionCapture(bool enabled);
+    [[nodiscard]] bool CaptureReleased() const noexcept {
+        return !position_capture.load(std::memory_order_relaxed) && !capture_seen.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] u64 TakeCaptureWaits() noexcept {
+        return capture_waits.exchange(0, std::memory_order_relaxed);
+    }
 
     bool LoadComputePipeline(Serialization::Archive& ar);
     bool LoadGraphicsPipeline(Serialization::Archive& ar, bool legacy);
@@ -234,7 +257,11 @@ private:
                                                    std::string_view ext);
     vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                    const std::span<const u32>& code, size_t perm_idx,
-                                   Shader::Backend::Bindings& binding);
+                                   Shader::Backend::Bindings& binding,
+                                   const Shader::Info* layout = nullptr);
+    vk::ShaderModule FinishModule(Shader::Info& info, const Shader::Backend::Bindings& binding_before,
+                                  std::vector<u32> spv, std::span<const u32> code, size_t perm_idx);
+    bool AdoptCreated(const Shader::ShaderParams& params);
     const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& sel, Shader::HwStage stage,
                                                 Shader::SwStage l_stage);
 
@@ -259,6 +286,7 @@ private:
     BbEngine::PipelineMemo::Prepared prepared_reason = BbEngine::PipelineMemo::Rejected;
     BbEngine::PipelineMemo::FreshFlats fresh_flats;
     bool fresh_flats_on = true;
+    bool creation_lift_on = false;
     BbEngine::Batch::Mode memo_mode = BbEngine::Batch::Off;
     BbEngine::Batch::Step* memo_step = nullptr;
     BbEngine::PipelineMemo::Memo memo;
@@ -281,6 +309,15 @@ private:
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
     PipelineSelection sel{}; ///< GPU thread selection state
+    BbEngine::PipelineIds::Mode ids_mode = BbEngine::PipelineIds::Off;
+    BbEngine::Batch::Step* ids_step = nullptr;
+    bool ids_off = false;
+    BbEngine::PipelineIds::Ids<5> pipeline_ids{kPipelineIdParts};
+    BbEngine::PipelineIds::Table<GraphicsPipeline> pipeline_id_table;
+    BbEngine::PipelineIds::Counts ids_counts;
+    const GraphicsPipeline* PipelineByIds(bool& is_new);
+    void ForgetPipelineIds(const GraphicsPipelineKey& key);
+    void NotePipelineIds();
     friend class GxWholeKeyAccess;
     /// bbport: the warm-up's loaded stages: where each one's bindings start (its specialization)
     /// and how many it has; `warmup_mip_bindings`: one has an image bound per mip level, whose
@@ -291,7 +328,13 @@ private:
     ComputePipelineKey compute_key{};
     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
     bool object_motion_enabled{};
-    bool position_capture{};
+    std::atomic<bool> position_capture{};
+    std::atomic<bool> capture_seen{false};
+    std::unordered_map<const GraphicsPipeline*, const GraphicsPipeline*> plain_variants;
+    std::atomic<u64> capture_waits{0};
+    void FollowPositionCapture();
+    [[nodiscard]] bool CompilingCapture(const GraphicsPipeline* pipeline) const noexcept;
+    [[nodiscard]] const GraphicsPipeline* PlainWhileCompiling(const GraphicsPipeline* capture);
 
     // Only if Config::collectShadersForDebug()
     tsl::robin_map<vk::ShaderModule,

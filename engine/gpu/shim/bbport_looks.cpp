@@ -268,11 +268,12 @@ bool HasPrevious() {
 bool NeedsRestart() {
     const auto& s = BbSettings::Get();
     for (int e = 0; e < BbSettings::EffectCount; ++e) {
-        if (BbSettings::EffectChangeNeedsRestart(e, s.effects[e], s.startup_effects[e])) {
+        if (BbSettings::EffectChangeNeedsRestart(e, s.effects[e], s.startup_effects[e],
+                                                 s.ray_unavailable.load(std::memory_order_relaxed))) {
             return true;
         }
     }
-    return s.upscaler != s.startup_upscaler || s.graphics_motion_blur_quality != s.startup_motion_blur_quality ||
+    return BbSettings::ResolutionNeedsRestart() || s.graphics_motion_blur_quality != s.startup_motion_blur_quality ||
            s.graphics_ao_quality != s.startup_ao_quality ||
            s.graphics_shadow_resolution != s.startup_shadow_resolution ||
            s.graphics_local_shadow_resolution != s.startup_local_shadow_resolution;

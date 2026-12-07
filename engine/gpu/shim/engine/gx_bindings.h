@@ -31,6 +31,7 @@ struct Stage {
     std::uint8_t samplers[16];
     std::uint8_t constants[16];
     std::uint32_t constant_versions[16];
+    std::uint32_t constant_homes[16];
     std::uint32_t spill_count;
     std::uint32_t spill[kMaxSpill];
 };
@@ -57,7 +58,7 @@ struct Render {
 static_assert(offsetof(Render, color) == 144 && offsetof(Render, index_base) == 632 && sizeof(Render) == 640);
 
 #ifdef LANTERN_GX_RECORDS_MUTANTS
-enum class Mutant : std::uint8_t { None, MemoIgnoresClean, MemoComparesPrefix, MemoNeverKeeps, kCount };
+enum class Mutant : std::uint8_t { None, MemoIgnoresClean, MemoComparesPrefix, MemoNeverKeeps, ColorOffIgnored, DepthOffIgnored, kCount };
 inline Mutant selected_mutant = Mutant::None;
 inline bool Mutated(Mutant mutant) {
     return selected_mutant == mutant;
@@ -85,6 +86,18 @@ inline void Keep(RenderMemo& memo, const Render& now, bool clean) {
 #endif
     memo.last = now;
     memo.clean = clean;
+}
+
+constexpr std::uint8_t kColorTargetsOff = 1, kDepthTargetOff = 2;
+
+inline void ApplyTargetsOff(Render& render, std::uint8_t applied) {
+    bool color_off = (applied & kColorTargetsOff) != 0, depth_off = (applied & kDepthTargetOff) != 0;
+#ifdef LANTERN_GX_RECORDS_MUTANTS
+    if (Mutated(Mutant::ColorOffIgnored)) color_off = false;
+    if (Mutated(Mutant::DepthOffIgnored)) depth_off = false;
+#endif
+    if (color_off) render.color_valid = 0;
+    if (depth_off) render.depth_valid = 0;
 }
 
 constexpr std::uint32_t kViewports = 16, kViewportFloats = 6, kScissorWords = 4;
@@ -123,12 +136,15 @@ struct State {
     std::uint32_t vertex[kMaxVertex][4];
     std::uint64_t vertex_keys[kMaxVertex];
     std::uint64_t index_key;
+    std::uint64_t vertex_handles[kMaxVertex];
+    std::uint64_t index_handle;
     std::uint32_t num_view_keys;
     std::uint64_t view_keys[kMaxViewKeys][2];
     Render render;
     Whole whole;
     std::uint64_t target_views[kTargetViews];
     std::uint64_t objects_epoch;
+    std::uint8_t body_skipped;
 };
 
 struct Entry {
@@ -198,6 +214,7 @@ struct Register {
 std::uint32_t Registers(const Render& render, Register* out);
 bool VertexWords(const State& state, std::uint32_t dword_offset, std::uint32_t out[4]);
 std::uint64_t VertexKey(const State& state, std::uint32_t dword_offset);
+std::uint64_t VertexHandle(const State& state, std::uint32_t dword_offset);
 std::uint64_t BufferKey(std::uint64_t object, std::uint32_t version);
 const char* RegisterName(std::uint16_t index);
 }

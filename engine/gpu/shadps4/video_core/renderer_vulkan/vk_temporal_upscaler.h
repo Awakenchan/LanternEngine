@@ -22,6 +22,7 @@
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_fsr4.h"
+#include "video_core/renderer_vulkan/vk_frame_probe.h"
 #include "video_core/renderer_vulkan/upscaler_skips.h"
 #include "video_core/renderer_vulkan/vk_hdr_native.h"
 #include "video_core/renderer_vulkan/vk_xess.h"
@@ -113,6 +114,13 @@ public:
 
     /// After identifying this draw's targets, before drawing any UI pixels. Menus use
     /// spatial background copy and native UI, without needing scene depth or FSR history.
+    void NoteProbeDraw(VideoCore::ImageId color, u64 vs_hash, u64 ps_hash);
+    bool ProbeNoting() const {
+        return post_phase && frame_probe.On();
+    }
+    void NoteProbeTextures(VideoCore::ImageId color, std::string textures) {
+        frame_probe.NoteTextures(color, std::move(textures));
+    }
     void OnDraw(u64 vs_hash, VideoCore::ImageId color, VideoCore::ImageId depth,
                 bool native_viewport, bool widened_ui_viewport = false);
 
@@ -228,6 +236,8 @@ private:
     CameraMotion& camera_motion;
     SceneTargets& scene_targets;
     HdrNative& hdr_native;
+    FrameProbe frame_probe;
+    bool post_phase = false;
     FrameGenerator* frame_gen = nullptr; ///< bbport: SetFrameGenerator
     /// bbport: native HDR output: the game's UI target this frame's UI-free copy came from.
     VideoCore::ImageId hdr_ui_target{};

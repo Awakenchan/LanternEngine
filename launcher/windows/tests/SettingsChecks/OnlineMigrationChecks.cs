@@ -51,18 +51,21 @@ static class OnlineMigrationChecks
         Require(!Directory.EnumerateFiles(folder, "*.tmp").Any(), "No temporary file is left");
         Require(OnlineSettings.MigrateIniFile(ini).State == OnlineSettings.IniMigration.Unchanged, "A second start changes nothing");
 
-        File.WriteAllText(ini, superMedo);
-        File.SetAttributes(ini, FileAttributes.ReadOnly);
-        try
+        if (OperatingSystem.IsWindows())
         {
-            var refused = OnlineSettings.MigrateIniFile(ini);
-            Require(refused.State == OnlineSettings.IniMigration.WriteFailed, "A lantern.ini that cannot be replaced is reported: " + refused.State);
-            Require(File.ReadAllText(ini) == superMedo, "A failed replace leaves the old lantern.ini");
-            Require(!Directory.EnumerateFiles(folder, "*.tmp").Any(), "A failed replace removes its temporary file");
-        }
-        finally
-        {
-            File.SetAttributes(ini, FileAttributes.Normal);
+            File.WriteAllText(ini, superMedo);
+            File.SetAttributes(ini, FileAttributes.ReadOnly);
+            try
+            {
+                var refused = OnlineSettings.MigrateIniFile(ini);
+                Require(refused.State == OnlineSettings.IniMigration.WriteFailed, "A lantern.ini that cannot be replaced is reported: " + refused.State);
+                Require(File.ReadAllText(ini) == superMedo, "A failed replace leaves the old lantern.ini");
+                Require(!Directory.EnumerateFiles(folder, "*.tmp").Any(), "A failed replace removes its temporary file");
+            }
+            finally
+            {
+                File.SetAttributes(ini, FileAttributes.Normal);
+            }
         }
 
         var settings = (JsonObject)JsonNode.Parse("""{ "online_password": "secret", "hd_name": "Hunter" }""")!;

@@ -1,0 +1,27 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <Compile Remove="Reference/**" />
+  </ItemGroup>
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Reference/DiscordPresence.cs" />
+    <Compile Include="../../LanternLauncher/Core/LiveGame.cs" Link="LiveGame.cs" />
+    <Compile Include="Reference/Trophies.cs" />
+    <Compile Include="Reference/CrashReport.cs" />
+    <Compile Include="../../LanternLauncher/Core/OnlineStatus.cs" Link="OnlineStatus.cs" />
+    <Compile Include="../../LanternLauncher/Core/EngineJobSettings.cs" Link="EngineJobSettings.cs" />
+    <Compile Include="../../LanternLauncher/Core/EngineCrashSummary.cs" Link="EngineCrashSummary.cs" />
+    <Compile Include="../../LanternLauncher/Core/PngPixels.cs" Link="PngPixels.cs" />
+    <Compile Include="../../LanternLauncher/Core/TrophyIcons.cs" Link="TrophyIcons.cs" />
+    <Compile Include="../../LanternLauncher/Core/TrophySound.cs" Link="TrophySound.cs" />
+  </ItemGroup>
+</Project>

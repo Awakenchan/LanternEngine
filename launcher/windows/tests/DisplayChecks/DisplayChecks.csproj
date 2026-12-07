@@ -6,6 +6,6 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../BloodborneLauncher/Core/WindowsMonitors.cs" Link="WindowsMonitors.cs" />
+    <Compile Include="../../LanternLauncher/Core/WindowsMonitors.cs" Link="WindowsMonitors.cs" />
   </ItemGroup>
 </Project>

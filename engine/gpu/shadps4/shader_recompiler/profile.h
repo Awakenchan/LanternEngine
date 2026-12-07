@@ -92,6 +92,7 @@ struct Profile {
     /// interpolation when no use of it needs the exact bits (ir/passes/
     /// hardware_interpolation_pass.cpp). False is the default for the reason above.
     bool manual_interpolation_all{};
+    bool container_lean_flat{};
 
     bool operator==(const Profile&) const = default;
 };

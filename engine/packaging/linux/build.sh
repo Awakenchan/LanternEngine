@@ -71,7 +71,7 @@ find "$root" -type f \( -name '*.sh' -o -name '*.py' -o -name '*.ini' -o -name '
     -o -name bb-start \) -exec sed -i 's/\r$//' {} +
 # The engine id is the Windows launcher's (Updater.EngineId), as build.ps1 writes it; BB_ENGINE_ID
 # when the launcher's source is not beside the engine.
-engine_id=${BB_ENGINE_ID:-$(sed -n 's/.*EngineId = "\([^"]*\)".*/\1/p' "$engine/../launcher/BloodborneLauncher/Core/Updater.cs" 2>/dev/null || true)}
+engine_id=${BB_ENGINE_ID:-$(sed -n 's/.*EngineId = "\([^"]*\)".*/\1/p' "$engine/../launcher/LanternLauncher/Core/Updater.cs" 2>/dev/null || true)}
 printf '{ "version": "%s", "engine": "%s", "platform": "linux-x64" }\n' "$version" "${engine_id:-unknown}" \
     > "$root/package.json"
 

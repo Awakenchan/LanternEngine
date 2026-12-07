@@ -7,10 +7,10 @@ static class SeamlessPlacementChecks
     {
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
         {
-            var candidate = Path.Combine(dir.FullName, "launcher", "BloodborneLauncher", "Views", "OnlinePage.cs");
+            var candidate = Path.Combine(dir.FullName, "launcher", "LanternLauncher", "Views", "OnlinePage.cs");
             if (File.Exists(candidate)) return Path.Combine(dir.FullName, "launcher");
         }
-        throw new InvalidOperationException("launcher/BloodborneLauncher/Views/OnlinePage.cs not found above " + AppContext.BaseDirectory);
+        throw new InvalidOperationException("launcher/LanternLauncher/Views/OnlinePage.cs not found above " + AppContext.BaseDirectory);
     }
 
     private static string GroupBody(string source, string group)
@@ -46,7 +46,7 @@ static class SeamlessPlacementChecks
         require(!EngineSwitches.Changed(s).Any(c => c.Name == "BB_SEAMLESS_DEATHS"), "Off, BB_SEAMLESS_DEATHS is not passed");
 
         var launcher = FindLauncher();
-        foreach (var app in new[] { "BloodborneLauncher", "LanternLauncher" })
+        var app = "LanternLauncher";
         {
             var online = File.ReadAllText(Path.Combine(launcher, app, "Views", "OnlinePage.cs"));
             var seamless = GroupBody(online, "Seamless co-op");

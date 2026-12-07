@@ -7,6 +7,7 @@
 #include "gx_draws.h"
 #include "gx_trace.h"
 #include "gx_whole_hooks.h"
+#include "gx_copy_tokens_hooks.h"
 #include "engine_hooks.h"
 #include "camera.h"
 #include "change_appearance.h"
@@ -16,14 +17,19 @@
 #include "engine_state.h"
 #include "camera_timing.h"
 #include "frame_rate.h"
+#include "../sdl_window.h"
 #include "../lantern_ab_flip.h"
 #include "../lantern_meter.h"
 #include "game_status.h"
 #include "job_slots.h"
 #include "main_jobs.h"
 #include "main_jobs_barrier_hook.h"
+#include "dcx_inflate.h"
 #include "graphics.h"
+#include "graphics_heaps.h"
+#include "reflection_pass.h"
 #include "loading.h"
+#include "proof_box.h"
 #include "light_list.h"
 #include "menu_memory.h"
 #include "online_fixes.h"
@@ -87,7 +93,9 @@ std::int64_t __attribute__((sysv_abi)) OnStep(std::uint64_t, std::uint64_t* save
 std::int64_t __attribute__((sysv_abi)) OnFrame(std::uint64_t, std::uint64_t* saved) noexcept {
     FrameRate::Tick();
     Loading::Tick(saved[5]);
+    ProofBox::Tick(Loading::InWorld());
     LightList::Tick();
+    GraphicsHeaps::Tick();
     ChangeAppearance::Tick();
     BbFaceShot::Tick(ChangeAppearance::PreviewShown() && Seamless());
     Rebirth::Tick();
@@ -155,6 +163,7 @@ void Install(std::uint8_t* image, std::size_t size) {
     }
     Loading::Install(image);
     LightList::Install(image);
+    GraphicsHeaps::Install(image);
     StateInitialize(reinterpret_cast<std::uint64_t>(image));
 
     std::error_code error;
@@ -164,6 +173,7 @@ void Install(std::uint8_t* image, std::size_t size) {
     const bool camera = Camera::Install(image, size);
     const bool wide = Widescreen::Install(image, size);
     const bool graphics = Graphics::Install(image, size);
+    (void)ReflectionPass::Install(image, size);
     const bool local_shadows = Graphics::InstallLocalShadows(image, size);
     const bool spot_shadows = Graphics::InstallSpotShadows(image, size);
     Graphics::InstallLocalShadowSoftness(image, size, local_shadows, spot_shadows);
@@ -186,6 +196,7 @@ void Install(std::uint8_t* image, std::size_t size) {
     const bool guard = RenderGuard::Install(image, size);
     const bool timing = EffectTiming::Install(image, size);
     const bool ground_trace = GroundTrace::Install(image, size);
+    FrameRate::SetDisplayRefresh(Frontend::DisplayRefreshHz());
     const bool frame_rate = FrameRate::Install(image, size);
     (void)Lantern::Meter::NoteGuestImage(image, size);
     CameraTiming::Install(image, size);
@@ -193,6 +204,7 @@ void Install(std::uint8_t* image, std::size_t size) {
     MainJobs::Install(image, size);
     const bool jobs_barrier = MainJobsBarrier::Install(image, size) == MainJobsBarrier::Installed::Yes;
     FlipJobs(jobs_barrier);
+    (void)DcxInflate::Install(image, size);
     const bool status = GameStatus::Install(image, size);
     GxObjects::Install(image, size);
     GxTrace::Install(image, size);
@@ -200,6 +212,7 @@ void Install(std::uint8_t* image, std::size_t size) {
     GxRecords::Install(image, size);
     GxWhole::OwedCheck::Start(GxRecords::WholeMode());
     GxWhole::Hooks::Install(image, size, GxRecords::WholeRequested(), GxRecords::WholeMode());
+    GxCopyTokens::Install(image, size);
     GxWholeRoute::Start(GxRecords::WholeMode(), GxRecords::WholeCounting());
     if (!(editor || input || camera || wide || graphics || local_shadows || spot_shadows ||
           directional_shadows || directional_resolution || menus || rebirth || cheats || online || guard || timing || ground_trace ||

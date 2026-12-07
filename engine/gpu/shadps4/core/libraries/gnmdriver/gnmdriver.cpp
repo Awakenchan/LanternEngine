@@ -10,6 +10,7 @@
 #include "common/logging/log.h"
 #include "common/slot_vector.h"
 #include "common/thread.h"
+#include "engine/low_latency.h"
 #include "engine/pipe_census.h"
 #include "core/address_space.h"
 #include "core/debug_state.h"
@@ -132,7 +133,7 @@ static bool RunAhead() {
     return on;
 }
 
-static void WaitPreviousFrame();
+static u64 WaitPreviousFrame();
 
 // BB_SUBMIT_AHEAD=K (default 2): the first K submissions of a frame do not wait for the previous
 // frame, the next ones do. The game keeps two frame contexts and builds the next frame in the one
@@ -144,32 +145,36 @@ static void WaitPreviousFrame();
 extern "C" std::uint64_t runtime_heap_growths(void);
 static u32 submits_this_frame = 0;
 static bool overlap_off = false;
-static u32 SubmitsAhead() {
-    static const u32 ahead = [] {
+static int SubmitsAheadForced() {
+    static const int forced = [] {
         const char* env = std::getenv("BB_SUBMIT_AHEAD");
-        return env ? u32(std::max(0, std::atoi(env))) : BbSettings::LowLatency() ? 0u : 2u;
+        return env ? std::max(0, std::atoi(env)) : -1;
     }();
-    return overlap_off ? 0u : ahead;
+    return forced;
+}
+static u32 SubmitsAhead(bool low_latency) {
+    const int forced = SubmitsAheadForced();
+    return overlap_off ? 0u : forced >= 0 ? u32(forced) : BbSettings::SubmitsAhead(low_latency);
+}
+static u32 SubmitsAhead() {
+    return SubmitsAhead(BbSettings::LowLatency());
 }
 // Once a frame: the game's live heap allocations (malloc minus free, counted by wrappers on its
 // malloc) are watched; the leak added ~1800 a second, so 100000 over the lowest count seen is
 // taken as one (or the heap asking for more memory). Then the frames stop overlapping.
 static void WatchOverlapLeak() {
+    static BbEngine::LowLatency::OverlapWatch watch;
     if (SubmitsAhead() == 0) {
+        watch.Pause();
         return;
     }
     if (!BbHeapSites::Counting()) {
         BbHeapSites::InstallCounters();
         return;
     }
-    static u64 frames = 0;
-    static long long lowest = 0;
     const long long live = BbHeapSites::LiveAllocations();
-    if (++frames < 600 || live < lowest) {
-        lowest = live; // warming up: area loads
-        return;
-    }
-    if (live - lowest > 100000 || runtime_heap_growths() != 0) {
+    if (watch.Leaking(live, runtime_heap_growths())) {
+        const long long lowest = watch.Lowest();
         overlap_off = true;
         std::printf("Gnm: the game's heap grows (%lld allocations over %lld): frames no longer "
                     "overlap (BB_SUBMIT_AHEAD 0)\n",
@@ -177,10 +182,19 @@ static void WatchOverlapLeak() {
     }
 }
 static void WaitPreviousFrameAtSubmit() {
-    if (RunAhead() || ++submits_this_frame <= SubmitsAhead()) {
+    if (RunAhead()) {
         return;
     }
-    WaitPreviousFrame();
+    const bool low_latency = BbSettings::LowLatency();
+    if (++submits_this_frame <= SubmitsAhead(low_latency)) {
+        return;
+    }
+    const bool caused = BbEngine::LowLatency::SubmitWaitFromLowLatency(
+        low_latency, overlap_off, SubmitsAheadForced() >= 0, submits_this_frame, BbSettings::SubmitsAhead(false));
+    const u64 waited_ns = WaitPreviousFrame();
+    if (caused) {
+        BbEngine::LowLatency::g_cost.NoteSubmitWait(waited_ns);
+    }
 }
 
 static void NoteGuestFrameWait(BbEngine::PipeCensus::WaitSite site, u64 ns) {
@@ -196,19 +210,20 @@ static void NoteGuestFrameWait(BbEngine::PipeCensus::WaitSite site, u64 ns) {
     }
 }
 
-static void WaitPreviousFrame() {
+static u64 WaitPreviousFrame() {
     std::unique_lock lock{m_wait_idle};
     if (frames_retired >= u64(frames_submitted)) {
-        return;
+        return 0;
     }
     BbTimeline::Note(BbTimeline::GuestWaitBegin, u64(frames_submitted));
     const auto start = std::chrono::steady_clock::now();
     cv_lock.wait(lock, [] { return frames_retired >= u64(frames_submitted); });
-    NoteGuestFrameWait(BbEngine::PipeCensus::WaitPreviousFrame,
-                       std::chrono::duration_cast<std::chrono::nanoseconds>(
-                           std::chrono::steady_clock::now() - start)
-                           .count());
+    const u64 waited_ns = u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - start)
+                                  .count());
+    NoteGuestFrameWait(BbEngine::PipeCensus::WaitPreviousFrame, waited_ns);
     BbTimeline::Note(BbTimeline::GuestWaitEnd, u64(frames_submitted));
+    return waited_ns;
 }
 
 static void WaitGpuIdle() {

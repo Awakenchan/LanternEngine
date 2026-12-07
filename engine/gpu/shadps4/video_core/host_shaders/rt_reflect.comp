@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_samplerless_texture_functions : require
+#if defined(TRACE)
+#extension GL_EXT_ray_query : require
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Constants {
+    uint buf_off;
+    uint frame_index;
+    vec2 size;
+    uint sun_off;
+    float sun_scale;
+    vec2 pad;
+    vec4 sun_color;
+    float rough_cut;
+    float max_distance;
+    float blend;
+    uint flags;
+};
+
+const uint HISTORY = 1u;
+const uint SUN = 2u;
+const uint FALLBACK = 4u;
+
+layout(scalar, set = 0, binding = 0) uniform Cb0 { uint d[16384]; } ubo_0;
+
+uint base;
+float cb(int i) { return uintBitsToFloat(ubo_0.d[base + uint(i)]); }
+vec4 row(int i) { return vec4(cb(i), cb(i + 1), cb(i + 2), cb(i + 3)); }
+
+vec3 viewFromClip(vec2 uv, float depth) {
+    const vec4 c = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    const vec4 v = vec4(dot(row(0), c), dot(row(4), c), dot(row(8), c), dot(row(12), c));
+    return v.xyz / v.w;
+}
+
+bool clipFromView(vec3 p, out vec3 uvz) {
+    const vec4 v = vec4(p, 1.0);
+    const vec4 c = vec4(dot(row(16), v), dot(row(20), v), dot(row(24), v), dot(row(28), v));
+    uvz = vec3(0.0);
+    if (!(c.w > 1e-6)) {
+        return false;
+    }
+    uvz = vec3(0.5 + 0.5 * c.x / c.w, 0.5 - 0.5 * c.y / c.w, c.z / c.w);
+    return true;
+}
+
+bool previousUv(vec2 uv, float depth, out vec2 prev) {
+    const vec4 c = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    const float w = dot(row(60), c);
+    prev = vec2(0.0);
+    if (!(w > 1e-6)) {
+        return false;
+    }
+    prev = vec2(0.5 + 0.5 * dot(row(48), c) / w, 0.5 - 0.5 * dot(row(52), c) / w);
+    return all(greaterThanEqual(prev, vec2(0.0))) && all(lessThanEqual(prev, vec2(1.0)));
+}
+
+float roughness(float gloss) {
+    const float power = exp2(13.0 * clamp(gloss, 0.0, 1.0));
+    return sqrt(2.0 / (power + 2.0));
+}
+
+bool onScreen(vec2 uv) {
+    return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)));
+}
+
+#if defined(TRACE)
+
+layout(set = 0, binding = 1) uniform sampler2D depth_tex;
+layout(set = 0, binding = 2) uniform sampler2D normal_tex;
+layout(set = 0, binding = 3) uniform sampler2D color_tex;
+layout(set = 0, binding = 4) uniform texture2D gloss_tex;
+layout(set = 0, binding = 5) uniform texture2D spec_tex;
+layout(set = 0, binding = 6) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D raw_img;
+layout(scalar, set = 0, binding = 8) uniform Cb1 { uint d[16384]; } shadow_cb;
+
+shared vec3 shared_sun;
+uint sun_base;
+float scb(int i) { return uintBitsToFloat(shadow_cb.d[sun_base + uint(i)]); }
+vec4 srow(int i) { return vec4(scb(i), scb(i + 1), scb(i + 2), scb(i + 3)); }
+
+vec3 sunFromShadow() {
+    const mat4 to_view = transpose(mat4(srow(0), srow(4), srow(8), srow(12)));
+    const mat4 rows = transpose(transpose(mat4(srow(16), srow(20), srow(28), srow(24))) * inverse(to_view));
+    const vec4 far_point = vec4(0.0, 0.0, 1.0, 1.0);
+    const float w = dot(rows[2], far_point);
+    const float lu = dot(rows[0], far_point) / w;
+    const float lv = dot(rows[1], far_point) / w;
+    const float lz = dot(rows[3], far_point) / w;
+    const vec3 dir = normalize(cross(rows[0].xyz - lu * rows[2].xyz, rows[1].xyz - lv * rows[2].xyz));
+    const vec3 toward = dot(rows[3].xyz - lz * rows[2].xyz, dir) > 0.0 ? -dir : dir;
+    return any(isnan(toward)) ? vec3(0.0) : toward;
+}
+
+const float RADIANCE_CLAMP = 8.0;
+const float SKY_DISTANCE = 1000.0;
+const float HIT_ALBEDO = 0.35;
+const float INV_PI = 0.31830989;
+
+vec3 viewNormal(vec2 uv) {
+    const vec3 n = normalize(textureLod(normal_tex, uv, 0.0).xyz * 2.0 - 1.0);
+    return normalize(vec3(dot(vec3(cb(32), cb(33), cb(34)), n), dot(vec3(cb(36), cb(37), cb(38)), n),
+                          dot(vec3(cb(40), cb(41), cb(42)), n)));
+}
+
+vec2 hash2(uvec2 p, uint k) {
+    uvec3 v = uvec3(p, k) * uvec3(1664525u, 1013904223u, 2654435769u);
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    return vec2(v.xy & 0xffffu) / 65536.0;
+}
+
+vec3 lobeDirection(vec3 mirror, vec3 n, float rough, vec2 xi) {
+    const vec3 t = normalize(abs(mirror.y) < 0.9 ? cross(mirror, vec3(0.0, 1.0, 0.0))
+                                                 : cross(mirror, vec3(1.0, 0.0, 0.0)));
+    const vec3 b = cross(mirror, t);
+    const float spread = rough * rough;
+    const float r = spread * sqrt(xi.x);
+    const float a = 6.2831853 * xi.y;
+    vec3 dir = normalize(mirror + (t * cos(a) + b * sin(a)) * r);
+    if (dot(dir, n) <= 0.0) {
+        dir = mirror;
+    }
+    return dir;
+}
+
+bool skyRadiance(vec3 dir, out vec3 radiance) {
+    radiance = vec3(0.0);
+    vec3 uvz;
+    if (!clipFromView(dir * SKY_DISTANCE, uvz) || !onScreen(uvz.xy)) {
+        return false;
+    }
+    if (textureLod(depth_tex, uvz.xy, 0.0).x < 1.0) {
+        return false;
+    }
+    vec2 prev;
+    if (!previousUv(uvz.xy, 1.0, prev)) {
+        return false;
+    }
+    radiance = textureLod(color_tex, prev, 0.0).rgb * sun_color.w;
+    return true;
+}
+
+bool screenRadiance(vec3 hit, out vec3 radiance) {
+    radiance = vec3(0.0);
+    vec3 uvz;
+    if (!clipFromView(hit, uvz) || !onScreen(uvz.xy)) {
+        return false;
+    }
+    const float depth = textureLod(depth_tex, uvz.xy, 0.0).x;
+    if (!(depth < 1.0)) {
+        return false;
+    }
+    const vec3 seen = viewFromClip(uvz.xy, depth);
+    if (abs(seen.z - hit.z) > 0.05 + 0.02 * abs(hit.z)) {
+        return false;
+    }
+    vec2 prev;
+    if (!previousUv(uvz.xy, depth, prev)) {
+        return false;
+    }
+    radiance = textureLod(color_tex, prev, 0.0).rgb;
+    return true;
+}
+
+bool sunRadiance(vec3 hit, vec3 dir, float reach, out vec3 radiance) {
+    radiance = vec3(0.0);
+    const vec3 sun = shared_sun;
+    if ((flags & SUN) == 0u || !(sun_scale > 0.0) || dot(sun, sun) < 0.5) {
+        return false;
+    }
+    const vec3 facing = -dir;
+    const float ndl = dot(facing, sun);
+    if (ndl <= 0.0) {
+        return true;
+    }
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, 0xffu,
+                          hit + facing * reach, reach * 0.5, sun, max_distance);
+    rayQueryProceedEXT(query);
+    if (rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+        return true;
+    }
+    radiance = sun_color.rgb * (HIT_ALBEDO * INV_PI * ndl * sun_scale);
+    return true;
+}
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        sun_base = (sun_off & 0xffu) >> 2;
+        shared_sun = (flags & SUN) != 0u ? sunFromShadow() : vec3(0.0);
+    }
+    barrier();
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, ivec2(size)))) {
+        return;
+    }
+    base = (buf_off & 0xffu) >> 2;
+    const vec2 uv = (vec2(pixel) + 0.5) / size;
+    const float d0 = textureLod(depth_tex, uv, 0.0).x;
+    if (!(d0 < 1.0) || !(d0 > 0.0)) {
+        imageStore(raw_img, pixel, vec4(0.0));
+        return;
+    }
+    const float rough = roughness(texelFetch(gloss_tex, pixel, 0).x);
+    const vec3 spec = texelFetch(spec_tex, pixel, 0).rgb;
+    if (rough > rough_cut || max(spec.r, max(spec.g, spec.b)) <= 0.0) {
+        imageStore(raw_img, pixel, vec4(0.0));
+        return;
+    }
+    const vec3 p = viewFromClip(uv, d0);
+    const vec3 n = viewNormal(uv);
+    const vec3 v = normalize(p);
+    const vec3 mirror = reflect(v, n);
+    const vec3 dir = lobeDirection(mirror, n, rough, hash2(uvec2(pixel), frame_index));
+    const float reach = 0.01 + 0.0015 * abs(p.z);
+    const vec3 origin = p + n * reach;
+
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, scene, gl_RayFlagsOpaqueEXT, 0xffu, origin, reach * 0.5, dir, max_distance);
+    rayQueryProceedEXT(query);
+    vec3 radiance = vec3(0.0);
+    float distance = 0.0;
+    if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        if (skyRadiance(dir, radiance)) {
+            distance = SKY_DISTANCE;
+        }
+    } else {
+        const float t = rayQueryGetIntersectionTEXT(query, true);
+        const vec3 hit = origin + dir * t;
+        if (screenRadiance(hit, radiance) || sunRadiance(hit, dir, reach, radiance)) {
+            distance = max(t, 1e-3);
+        }
+    }
+    radiance = clamp(radiance, vec3(0.0), vec3(RADIANCE_CLAMP));
+    if (any(isnan(radiance))) {
+        radiance = vec3(0.0);
+        distance = 0.0;
+    }
+    imageStore(raw_img, pixel, vec4(radiance, distance));
+}
+
+#elif defined(RESOLVE)
+
+layout(set = 0, binding = 1) uniform sampler2D depth_tex;
+layout(set = 0, binding = 2) uniform texture2D gloss_tex;
+layout(set = 0, binding = 3) uniform texture2D raw_tex;
+layout(set = 0, binding = 4) uniform sampler2D fallback_tex;
+layout(set = 0, binding = 5) uniform sampler2D history_tex;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D out_img;
+
+const float CLIP_SIGMA = 1.25;
+const float SMOOTH_KEEP = 0.8;
+const float ROUGH_KEEP = 0.94;
+const float EDGE_START = 0.75;
+
+vec4 fallback(vec2 uv) {
+    return (flags & FALLBACK) != 0u ? textureLod(fallback_tex, uv, 0.0) : vec4(0.0);
+}
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 isize = ivec2(size);
+    if (any(greaterThanEqual(pixel, isize))) {
+        return;
+    }
+    base = (buf_off & 0xffu) >> 2;
+    const vec2 uv = (vec2(pixel) + 0.5) / size;
+    const float d0 = textureLod(depth_tex, uv, 0.0).x;
+    const vec4 game = fallback(uv);
+    const vec4 raw = texelFetch(raw_tex, pixel, 0);
+    if (!(d0 < 1.0) || !(raw.a > 0.0)) {
+        imageStore(out_img, pixel, game);
+        return;
+    }
+    const float rough = roughness(texelFetch(gloss_tex, pixel, 0).x);
+    const float rough_t = clamp(rough / max(rough_cut, 1e-4), 0.0, 1.0);
+
+    vec3 sum = vec3(0.0), sum2 = vec3(0.0);
+    float count = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            const vec4 s = texelFetch(raw_tex, clamp(pixel + ivec2(x, y), ivec2(0), isize - 1), 0);
+            if (s.a > 0.0) {
+                sum += s.rgb;
+                sum2 += s.rgb * s.rgb;
+                count += 1.0;
+            }
+        }
+    }
+    const vec3 mean = sum / count;
+    const vec3 sigma = sqrt(max(sum2 / count - mean * mean, vec3(0.0)));
+    const vec3 lo = mean - CLIP_SIGMA * sigma, hi = mean + CLIP_SIGMA * sigma;
+
+    vec4 current = vec4(raw.rgb, 1.0);
+    if ((flags & HISTORY) != 0u) {
+        const vec3 p = viewFromClip(uv, d0);
+        const vec3 image_point = p + normalize(p) * raw.a;
+        const vec3 follow = mix(image_point, p, rough_t);
+        vec3 uvz;
+        vec2 prev;
+        if (clipFromView(follow, uvz) && previousUv(uvz.xy, uvz.z, prev)) {
+            const vec4 hist = textureLod(history_tex, prev, 0.0);
+            if (hist.a > 0.0) {
+                const vec3 h = clamp(hist.rgb / hist.a, lo, hi);
+                const float keep = blend * mix(SMOOTH_KEEP, ROUGH_KEEP, rough_t) * clamp(hist.a, 0.0, 1.0);
+                current.rgb = mix(current.rgb, h, keep);
+            }
+        }
+    }
+    const float edge = 1.0 - smoothstep(EDGE_START, 1.0, rough_t);
+    const vec4 traced = vec4(current.rgb * edge, edge);
+    imageStore(out_img, pixel, traced + game * (1.0 - edge));
+}
+
+#endif

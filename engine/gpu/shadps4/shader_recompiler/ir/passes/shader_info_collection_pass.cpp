@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "core/emulator_settings.h"
+#include "shader_recompiler/ir/passes/discard_kind.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/profile.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -180,6 +181,7 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
             Visit(info, inst, profile);
         }
     }
+    info.discard_kind = info.has_discard ? ClassifyDiscards(program) : DiscardKind::None;
 
     if (!EmulatorSettings.IsDirectMemoryAccessEnabled()) {
         info.uses_dma = false;

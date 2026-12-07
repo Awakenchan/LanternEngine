@@ -41,6 +41,10 @@ namespace BloodborneLauncher.Views
         /// <summary>A modifier pressed during the capture: the modifier of the next key or click, or
         /// bound alone when it is let go first.</summary>
         private string? _pendingModifier;
+        private bool _menuKeyCapture;
+        private readonly AppButton _menuKeyButton;
+        private readonly TextBlock _menuKeyHint;
+        private Dictionary<string, string> _portKeys = new(StringComparer.OrdinalIgnoreCase);
 
         // Profiles
         private readonly ComboBox _profileBox;
@@ -79,6 +83,11 @@ namespace BloodborneLauncher.Views
             Body.Children.Add(mouse);
             ToggleRow(SymbolRegular.CursorHoverOff24, L.T("Hide mouse cursor"), L.T("Hidden 2 seconds after the mouse stops moving; moving it brings it back"),
                 () => Ini.Get("hide_cursor", "1") != "0", v => Ini.Set("hide_cursor", v ? "1" : "0"));
+            _menuKeyButton = SmallButton(MenuKey.Default, SymbolRegular.Keyboard24, (_, _) => BeginMenuKeyCapture());
+            var menuKeyReset = IconButton(SymbolRegular.ArrowReset24, L.T("Back to Insert"), (_, _) => SetMenuKey(MenuKey.Default));
+            Add(Card(SymbolRegular.Keyboard24, L.T("In-game menu key"),
+                L.T("The key that opens and closes the port's settings menu while playing; the menu itself can change it too. A key the game's actions, the menu or the engine use is refused, and Insert opens the menu whenever the saved key cannot"),
+                Row(_menuKeyButton, menuKeyReset), out _menuKeyHint));
             void Enable() => mouse.IsEnabled = pc.IsChecked == true;
             pc.Click += (_, _) => { Enable(); Rebuild(); };
             Enable();
@@ -213,7 +222,12 @@ namespace BloodborneLauncher.Views
             _padTimer.Tick += (_, _) => PollPad();
 
             var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 8, 0, 0) };
-            buttons.Children.Add(SmallButton(L.T("Unbind"), SymbolRegular.Dismiss24, (_, _) => { if (_padInput != null) CommitPad(""); else Commit(null); }));
+            buttons.Children.Add(SmallButton(L.T("Unbind"), SymbolRegular.Dismiss24, (_, _) =>
+            {
+                if (_menuKeyCapture) { EndCapture(); SetMenuKey(MenuKey.Default); }
+                else if (_padInput != null) CommitPad("");
+                else Commit(null);
+            }));
             buttons.Children.Add(SmallButton(L.T("Cancel"), SymbolRegular.ArrowExit20, (_, _) => EndCapture()));
 
             var dialog = new StackPanel();
@@ -335,6 +349,10 @@ namespace BloodborneLauncher.Views
         private void Rebuild()
         {
             _table.Children.Clear();
+            _portKeys = MenuKey.Reserved(Ini);
+            var stored = MenuKey.Stored(Ini);
+            _menuKeyButton.Text = InputMap.Display(InputMap.Canonical(stored) ?? stored);
+            SetHint(_menuKeyHint, MenuKey.Problem(Ini));
             // Keyboard and mouse follow the PC controls switch; the controller column always works.
             var pcControls = Ini.Get("pc_controls", "1") != "0";
             var usage = Usage();
@@ -409,10 +427,11 @@ namespace BloodborneLauncher.Views
             }
 
             var shared = usage.Where(u => u.Value.Count > 1).Select(u => $"{InputMap.Display(u.Key)} ({string.Join(", ", u.Value.Select(c => c.Label))})").ToList();
-            var reserved = usage.Keys.Where(InputMap.Reserved.ContainsKey).Select(k => InputMap.Reserved[k]).ToList();
+            var reserved = usage.Keys.Where(_portKeys.ContainsKey).Select(k => _portKeys[k]).ToList();
             var lines = new List<string>();
             if (shared.Count > 0) lines.Add(L.T("Used by more than one action: ") + string.Join("; ", shared));
             if (reserved.Count > 0) lines.Add(L.T("Also used by the port: ") + string.Join("; ", reserved));
+            if (MenuKey.Problem(Ini) is { } menuKeyProblem) lines.Add(menuKeyProblem);
             _conflicts.IsOpen = lines.Count > 0;
             _conflicts.Title = shared.Count > 0 ? L.T("Shared inputs") : L.T("Reserved keys");
             _conflicts.Message = string.Join("\n", lines);
@@ -475,7 +494,7 @@ namespace BloodborneLauncher.Views
             foreach (var name in names)
             {
                 var others = usage.TryGetValue(name, out var list) ? list.Where(c => c != control).ToList() : new List<ControlDef>();
-                var reserved = InputMap.Reserved.TryGetValue(name, out var why) ? why : null;
+                var reserved = _portKeys.TryGetValue(InputMap.Base(name), out var why) ? why : null;
 
                 var label = new TextBlock { Text = InputMap.Display(name), FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
                 label.SetResourceReference(TextBlock.FontFamilyProperty, "MonoFont");
@@ -645,9 +664,33 @@ namespace BloodborneLauncher.Views
             _overlay.Focus();
         }
 
+        private void BeginMenuKeyCapture()
+        {
+            _target = null;
+            _padInput = null;
+            _addMode = false;
+            _pendingModifier = null;
+            _menuKeyCapture = true;
+            _captureTitle.Text = L.T("In-game menu key");
+            _captureHelp.Text = L.T("Press the key that should open and close the port's settings menu. Esc cancels; Unbind goes back to Insert.");
+            _captureBoxText.Text = L.T("Press a key");
+            _padChoices.IsVisible = false;
+            _captureFeedback.Text = "";
+            _overlay.IsVisible = Capturing = true;
+            _overlay.Focus();
+        }
+
+        private void SetMenuKey(string name)
+        {
+            Ini.Set(MenuKey.IniKey, name);
+            Changed();
+            Ws.Log(L.F($"In-game menu key: {InputMap.Display(name)}."), LogLevel.Step);
+        }
+
         private void EndCapture()
         {
             _overlay.IsVisible = Capturing = false;
+            _menuKeyCapture = false;
             _target = null;
             _addMode = false;
             _pendingModifier = null;
@@ -718,9 +761,27 @@ namespace BloodborneLauncher.Views
 
         private void Page_KeyDown(object? sender, KeyEventArgs e)
         {
-            if (_target == null && _padInput == null) return;
+            if (_target == null && _padInput == null && !_menuKeyCapture) return;
             e.Handled = true;
             var key = e.Key;
+            if (_menuKeyCapture)
+            {
+                if (key == Key.Escape && e.KeyModifiers == KeyModifiers.None)
+                {
+                    EndCapture();
+                    return;
+                }
+                var picked = InputMap.SdlKeyName(key);
+                var verdict = picked == null ? MenuKeyVerdict.Unknown : MenuKey.Check(picked, Ini);
+                if (verdict != MenuKeyVerdict.Usable)
+                {
+                    _captureFeedback.Text = MenuKey.Why(verdict, picked ?? key.ToString(), Ini);
+                    return;
+                }
+                EndCapture();
+                SetMenuKey(picked!);
+                return;
+            }
             if (_padInput != null)
             {
                 if (key == Key.Escape) EndCapture();

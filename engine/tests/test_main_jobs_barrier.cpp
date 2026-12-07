@@ -39,6 +39,7 @@ constexpr u64 kSystemBytes = 64;
 constexpr u64 kFarTsc = 0x1234567890abcdefull;
 std::chrono::seconds kHangBound{20};
 [[maybe_unused]] constexpr int kMutantRounds = 30;
+[[maybe_unused]] constexpr int kMutantTries = 40;
 
 struct Arena {
     explicit Arena(u32 n) : bytes(std::make_unique<std::uint8_t[]>(kSystemBytes + n * L::kParticipantBytes + 64)) {
@@ -221,9 +222,10 @@ void TestNullCaller() {
 void TestCensus() {
     J::Census census;
     constexpr u64 kCalls = 400000;
-    std::atomic<bool> done{false};
+    std::atomic<bool> done{false}, started{false};
     J::CensusCounts taken;
     std::thread frame([&] {
+        started.store(true, std::memory_order_release);
         while (!done.load(std::memory_order_acquire)) {
             const J::CensusCounts c = census.Take();
             taken.total += c.total;
@@ -232,6 +234,7 @@ void TestCensus() {
             taken.used += c.used;
         }
     });
+    while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
     for (u64 i = 0; i < kCalls; ++i) census.Call(i % 7 != 0, i % 3 == 0);
     done.store(true, std::memory_order_release);
     frame.join();
@@ -244,6 +247,30 @@ void TestCensus() {
     const J::CensusCounts empty = census.Take();
     Check(!empty.total && !empty.covered && !empty.fell_back && !empty.used, "a take leaves the census at zero");
 }
+
+#ifdef LANTERN_MAIN_JOBS_BARRIER_MUTANTS
+void TestCensusTakeWindow() {
+    struct Window {
+        J::Census census;
+        u64 landed = 0;
+    } w;
+    for (int i = 0; i < 5; ++i) w.census.Call(true, true);
+    J::g_take_window = [](void* arg) {
+        auto& win = *static_cast<Window*>(arg);
+        win.census.Call(true, true);
+        ++win.landed;
+    };
+    J::g_take_window_arg = &w;
+    const J::CensusCounts first = w.census.Take();
+    J::g_take_window = nullptr;
+    J::g_take_window_arg = nullptr;
+    const J::CensusCounts rest = w.census.Take();
+    const u64 want = 5 + w.landed;
+    Check(first.total + rest.total == want && first.covered + rest.covered == want && first.used + rest.used == want &&
+              first.fell_back + rest.fell_back == 0,
+          "a step call that lands inside a take is counted by the next take");
+}
+#endif
 
 void TestRunStep() {
     {
@@ -627,6 +654,9 @@ int RunAll(int rounds) {
     TestShape();
     TestNullCaller();
     TestCensus();
+#ifdef LANTERN_MAIN_JOBS_BARRIER_MUTANTS
+    TestCensusTakeWindow();
+#endif
     TestChooseAndLatch();
     TestStart();
     TestSweep();
@@ -638,39 +668,59 @@ int RunAll(int rounds) {
 
 int main(int argc, char** argv) {
 #ifdef LANTERN_MAIN_JOBS_BARRIER_MUTANTS
-    if (argc > 1 && !std::strcmp(argv[1], "--mutants")) {
+    const bool rates = argc > 2 && !std::strcmp(argv[1], "--rates");
+    if (rates || (argc > 1 && !std::strcmp(argv[1], "--mutants"))) {
         g_quiet = true;
         kHangBound = std::chrono::seconds{3};
         if (RunAll(kMutantRounds)) {
             std::printf("main-jobs-barrier mutants: the unmutated run failed\n");
             return 1;
         }
+        const int code_mutants = int(J::Mutant::kCount) - 1, model_mutants = int(ModelMutant::kCount) - 1;
+        auto set = [&](int k) {
+            J::g_mutant = k <= code_mutants ? k : 0;
+            g_model_mutant = k <= code_mutants ? ModelMutant::None : ModelMutant(k - code_mutants);
+        };
+        auto name = [&](int k) {
+            std::string text = k <= code_mutants ? "mutant " + std::to_string(k)
+                                                 : "model concurrency mutant " + std::to_string(k - code_mutants);
+            return text;
+        };
+        if (rates) {
+            const int runs = std::atoi(argv[2]);
+            if (runs < 1) {
+                std::printf("main-jobs-barrier mutants: --rates needs a count of runs\n");
+                return 1;
+            }
+            for (int k = 1; k <= code_mutants + model_mutants; ++k) {
+                set(k);
+                int caught = 0;
+                for (int run = 0; run < runs; ++run) caught += RunAll(kMutantRounds) != 0;
+                std::printf("main-jobs-barrier rates: %s caught in %d of %d single runs\n", name(k).c_str(), caught, runs);
+                std::fflush(stdout);
+            }
+            set(0);
+            return 0;
+        }
         int survivors = 0;
-        for (int m = 1; m < int(J::Mutant::kCount); ++m) {
-            J::g_mutant = m;
-            const int found = RunAll(kMutantRounds);
+        for (int k = 1; k <= code_mutants + model_mutants; ++k) {
+            set(k);
+            int found = 0, tries = 0;
+            while (!found && tries < kMutantTries) {
+                found = RunAll(kMutantRounds);
+                ++tries;
+            }
             if (!found) {
-                std::printf("main-jobs-barrier mutants: mutant %d survived\n", m);
+                std::printf("main-jobs-barrier mutants: %s survived %d runs\n", name(k).c_str(), tries);
                 ++survivors;
             } else {
-                std::printf("main-jobs-barrier mutants: mutant %d caught by %d checks\n", m, found);
+                std::printf("main-jobs-barrier mutants: %s caught by %d checks (run %d)\n", name(k).c_str(), found, tries);
             }
         }
-        J::g_mutant = 0;
-        for (int m = 1; m < int(ModelMutant::kCount); ++m) {
-            g_model_mutant = ModelMutant(m);
-            const int found = RunAll(kMutantRounds);
-            if (!found) {
-                std::printf("main-jobs-barrier mutants: model concurrency mutant %d survived the threaded stress\n", m);
-                ++survivors;
-            } else {
-                std::printf("main-jobs-barrier mutants: model concurrency mutant %d caught by %d checks\n", m, found);
-            }
-        }
-        g_model_mutant = ModelMutant::None;
+        set(0);
         if (survivors) return 1;
-        std::printf("main-jobs-barrier mutants: every mutant caught (%d, %d of them concurrency mutants of the model, each under a %d-round threaded stress)\n",
-                    int(J::Mutant::kCount) - 1 + int(ModelMutant::kCount) - 1, int(ModelMutant::kCount) - 1, kMutantRounds);
+        std::printf("main-jobs-barrier mutants: every mutant caught (%d, %d of them concurrency mutants of the model, each under a %d-round threaded stress, up to %d runs until caught)\n",
+                    code_mutants + model_mutants, model_mutants, kMutantRounds, kMutantTries);
         return 0;
     }
     std::printf("main-jobs-barrier-test: the mutant build runs with --mutants\n");

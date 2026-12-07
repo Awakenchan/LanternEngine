@@ -85,5 +85,9 @@ void runtime_thread_census(uint64_t* made, uint64_t* finished, uint64_t* found, 
     *made = *finished = *found = *steps = 0;
 }
 uint64_t runtime_memory_regions() { return 0; }
+void runtime_memory_reset_counts(uint64_t* reset, uint64_t* zeroed_late, uint64_t* zeroed_at_once, int* on) {
+    *reset = *zeroed_late = *zeroed_at_once = 0;
+    *on = 0;
+}
 }
 

@@ -1,0 +1,7 @@
+Lantern Engine v0.9.43 beta 2, engine lantern-test, 2026-11-19 12:00:00, saves {HOME}\Games\Lantern\user
+Online: configured server profile and automatic game redirect
+Memory: game 4100 MiB in RAM (5200 MiB committed, peak 5300 MiB); PC 9000 of 16000 MiB free, 20000 MiB commit left
+VRAM at start: 3000 of 7000 MiB budget in use; 0 MiB of the game's data evicted so far
+Starting: '{HOME_UPPER}\Games\Lantern\engine\out\bb-probe.exe'
+Host fault 0xdeadbeef at lantern.dll+0x10 x
+Host fault 0xc0000094 at bb-probe.exe+0x99

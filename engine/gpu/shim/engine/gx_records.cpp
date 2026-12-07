@@ -4,12 +4,19 @@
 #include "hook_entries.h"
 #include "engine_hooks.h"
 #include "engine_state.h"
+#include "gx_body_hooks.h"
+#include "gx_tokens_hooks.h"
+#include "gx_skip_hooks.h"
 #include "gx_draws.h"
 #include "gx_objects.h"
 #include "gx_whole.h"
 #include "gx_whole_binds.h"
+#include "gx_whole_route.h"
+#include "gx_trace.h"
 #include "gx_record_hash.h"
-#include "pipe_census.h"
+#include "proof_box.h"
+#include "proof_capture.h"
+#include "../lantern_switches.h"
 #include "bbport_native_calls.h"
 #include <algorithm>
 #include <array>
@@ -59,7 +66,7 @@ constexpr std::size_t kDepthBounds = 0x578;
 constexpr std::size_t kShaderBinary = 0x100, kBinaryRegisters = 8, kBinaryUserWords = 3, kBinaryVertexOutputs = 0x24;
 constexpr std::size_t kBinaryVertexOutputCount = 0x25, kBinaryVertexTable = 0x28, kBinaryPixelInputCount = 0x38, kBinaryPixelTable = 0x3c;
 constexpr std::size_t kLayoutFetch = 0x10, kLayoutModifier = 0x40;
-constexpr std::size_t kContextOutput = 0xb558, kOutputDepthClear = 0xf8, kOutputStencilClear = 0xfc;
+constexpr std::size_t kContextOutput = 0xb558, kOutputDepthClear = 0xf8, kOutputStencilClear = 0xfc, kOutputTargetsOff = 0x147;
 constexpr u32 kWholePublishEvery = 256, kEvidenceBytes = 256;
 
 constexpr std::size_t kDynamicUpdate = 0x26adb90, kDefaultUpdate = 0x26b3560;
@@ -104,6 +111,7 @@ struct Current {
 };
 thread_local Current g_current;
 thread_local u64 g_taken_sequence = 0;
+thread_local u64 t_last_take = 0;
 
 struct Tally {
     u64 constants = 0, reused = 0, constants_checked = 0, constants_differ = 0;
@@ -290,11 +298,13 @@ void CaptureStage(GxBindings::State& state, GxBindings::Stage& stage, u64 pendin
         const u64 sampler = Peek<u64>(at + kBlockSamplers + 8 * u64(slot));
         stage.samplers[slot] = GxBindings::Add(state, reinterpret_cast<const void*>(sampler ? sampler : g_image + kDefaultSampler), 4);
     }
+    const bool homes = GxObjects::ConstantHomesOn();
     for (u64 bits = (other & kBufferMask) >> kBufferShift; bits; bits &= bits - 1) {
         const u32 slot = static_cast<u32>(__builtin_ctzll(bits));
         const u64 buffer = Peek<u64>(at + kBlockBuffers + 8 * u64(slot));
         if (!buffer) continue;
         const u64 address = static_cast<u64>(Call(g_image + kRename, context + kContextRenames, buffer + kBufferHolder));
+        if (homes && address && address == Peek<u64>(buffer + kResourceBase)) stage.constant_homes[slot] = GxObjects::HomeHandle(buffer);
         u32 words[4];
         GxBindings::ConstantWords(address, Peek<u32>(buffer + kBufferSize), words);
         stage.constants[slot] = GxBindings::Add(state, words, 4);
@@ -343,18 +353,26 @@ void CaptureWhole(GxBindings::Whole& whole, u64 pending, u64 context) {
     whole.captured = 1;
 }
 
-void Capture(GxBindings::State& state, u64 pending, u64 context, u64 bound) {
-    state.whole.captured = 0;
-    if (g_whole.load(std::memory_order_relaxed) != GxWhole::Mode::Off) CaptureWhole(state.whole, pending, context);
-    state.reason = GxBindings::Covered;
-    state.descriptors = 0;
-    state.num_view_keys = 0;
-    CaptureStage(state, state.stages[0], pending, context, kVertexBlock, bound, 0);
-    CaptureStage(state, state.stages[1], pending, context, kPixelBlock, bound, 1);
-    const u64 shared = bound ? GxDraws::SharedBlockCopy(bound) : 0;
-    state.shared_valid = shared != 0;
-    if (shared) std::memcpy(state.shared, reinterpret_cast<const void*>(shared), sizeof state.shared);
-    GxBindings::Render& render = state.render;
+void CaptureHandles(GxBindings::State& state, u64 pending, u64 bound, u64 index) {
+    if (!GxObjects::BufferHandlesOn()) return;
+    std::memset(state.vertex_handles, 0, sizeof state.vertex_handles);
+    state.index_handle = GxObjects::BufferHandle(index);
+    if (!bound || !state.vertex_count) return;
+    for (u32 slot = 0; slot < kVertexSlots; ++slot) {
+        const u64 buffer = Peek<u64>(pending + kVertexBuffers + 8 * u64(slot));
+        if (!buffer || Peek<std::uint8_t>(buffer + kResourceDynamic)) continue;
+        const u64 handle = GxObjects::BufferHandle(buffer);
+        if (!handle) continue;
+        const u32 range = Peek<u32>(bound + kSlotElements + 4 * u64(slot));
+        const u32 first = range & 0xff, count = (range >> 8) & 0xff;
+        for (u32 k = first; k < first + count && k < kElementCount; ++k) {
+            const u32 entry = Peek<u32>(bound + kElementTable + 4 * u64(k)) & 0xff;
+            if (entry < GxBindings::kMaxVertex) state.vertex_handles[entry] = handle;
+        }
+    }
+}
+
+void CaptureRender(GxBindings::Render& render, std::uint64_t* views, u64 pending, u64 context) {
     const u64 raster = Peek<u64>(pending + kRaster), blend = Peek<u64>(pending + kBlend), depth = Peek<u64>(pending + kDepthState);
     std::memcpy(render.raster, reinterpret_cast<const void*>(raster ? raster : g_image + kDefaultRaster), sizeof render.raster);
     std::memcpy(render.blend, reinterpret_cast<const void*>(blend ? blend : g_image + kDefaultBlend), sizeof render.blend);
@@ -367,27 +385,45 @@ void Capture(GxBindings::State& state, u64 pending, u64 context, u64 bound) {
     std::memcpy(render.viewport, reinterpret_cast<const void*>(pending + kViewports), sizeof render.viewport);
     std::memcpy(render.scissor, reinterpret_cast<const void*>(pending + kScissors), sizeof render.scissor);
     render.color_valid = 0;
-    state.objects_epoch = GxObjects::Epoch();
     for (int i = 0; i < 8; ++i) {
         const u64 view = Peek<u64>(pending + kTargets + 8 * i);
-        state.target_views[i] = view + 1 <= 1 ? 0 : view;
+        if (views) views[i] = view + 1 <= 1 ? 0 : view;
         render.color[i] = ViewBase(view);
         if (view + 1 <= 1 || !(Call(g_image + kTargetValid, view + kViewSharp) & 0xffffffff)) continue;
         render.color_valid |= 1u << i;
         std::memcpy(render.targets[i], reinterpret_cast<const void*>(view + kViewSharp), sizeof render.targets[i]);
     }
     const u64 depth_view = Peek<u64>(pending + kDepthTarget);
-    state.target_views[GxBindings::kTargetViews - 1] = depth_view + 1 <= 1 ? 0 : depth_view;
+    if (views) views[GxBindings::kTargetViews - 1] = depth_view + 1 <= 1 ? 0 : depth_view;
     render.depth = ViewBase(depth_view);
     render.depth_valid = depth_view + 1 > 1 && ((Call(g_image + kDepthValid, depth_view + kViewSharp) & 0xffffffff) ||
                                                  (Call(g_image + kStencilValid, depth_view + kViewSharp) & 0xffffffff));
     if (render.depth_valid) {
         std::memcpy(render.depth_target, reinterpret_cast<const void*>(depth_view + kViewSharp), sizeof render.depth_target);
     }
+    GxBindings::ApplyTargetsOff(render, Peek<std::uint8_t>(context + kContextOutput + kOutputTargetsOff));
     const u64 index = Peek<u64>(pending + kIndexBuffer);
     render.index_known = index && !Peek<std::uint8_t>(index + kResourceDynamic);
     render.index_format = Peek<u32>(pending + kIndexFormat);
     render.index_base = render.index_known ? Peek<u64>(index + kResourceBase) + Peek<u32>(pending + kIndexOffset) : 0;
+}
+
+void Capture(GxBindings::State& state, u64 pending, u64 context, u64 bound) {
+    state.whole.captured = 0;
+    state.body_skipped = 0;
+    if (g_whole.load(std::memory_order_relaxed) != GxWhole::Mode::Off || GxBody::Capturing()) CaptureWhole(state.whole, pending, context);
+    state.reason = GxBindings::Covered;
+    state.descriptors = 0;
+    state.num_view_keys = 0;
+    CaptureStage(state, state.stages[0], pending, context, kVertexBlock, bound, 0);
+    CaptureStage(state, state.stages[1], pending, context, kPixelBlock, bound, 1);
+    const u64 shared = bound ? GxDraws::SharedBlockCopy(bound) : 0;
+    state.shared_valid = shared != 0;
+    if (shared) std::memcpy(state.shared, reinterpret_cast<const void*>(shared), sizeof state.shared);
+    state.objects_epoch = GxObjects::Epoch();
+    CaptureRender(state.render, state.target_views, pending, context);
+    const u64 index = Peek<u64>(pending + kIndexBuffer);
+    const GxBindings::Render& render = state.render;
     state.vertex_first = state.vertex_count = 0;
     if (bound) {
         const u32 first = Peek<std::uint8_t>(bound + kVertexFirst), count = Peek<std::uint8_t>(bound + kVertexCount);
@@ -397,6 +433,7 @@ void Capture(GxBindings::State& state, u64 pending, u64 context, u64 bound) {
             std::memcpy(state.vertex[first], reinterpret_cast<const void*>(bound + kVertexTable + u64(first) * 16), u64(count) * 16);
         }
     }
+    CaptureHandles(state, pending, bound, render.index_known ? index : 0);
     std::memset(state.vertex_keys, 0, sizeof state.vertex_keys);
     state.index_key = 0;
     if (!g_updates.load(std::memory_order_relaxed)) return;
@@ -475,7 +512,117 @@ std::int64_t __attribute__((sysv_abi)) OnDefaultUpdate(std::uint64_t, std::uint6
     return 0;
 }
 
-std::int64_t __attribute__((sysv_abi)) OnDraw(std::uint64_t, std::uint64_t* saved) noexcept {
+constexpr std::size_t kContextCommands = 0x10, kCommandCursor = 0x10;
+constexpr std::size_t kOutputMergerFlush = 0x26d2230, kInputAssemblyFlush = 0x26bba30, kRasterizerFlush = 0x26d3370;
+constexpr std::size_t kCommandFlush = 0x26af700, kCommit = 0x26bc2e0, kPostDraw = 0x26cbd50;
+constexpr std::size_t kSetIndexOffset = 0x1074040, kSetNumInstances = 0x1075370, kDrawAuto = 0x10741b0, kDrawIndexOffset = 0x1074420;
+constexpr std::size_t kContextIndex = 0xb518, kContextRaster = 0xb528, kContextState = 0x50;
+constexpr std::size_t kOutputSetsWord = 0x188, kOutputColorCount = 0x146, kOutputSetsBase = 0x60, kOutputSetStride = 0x48;
+constexpr std::size_t kOutputDepthSet = 0xa0, kTextureFlags = 0x3b;
+constexpr u32 kColorSlotsMax = 8;
+
+thread_local bool t_flushes_skipped = false;
+thread_local std::unique_ptr<GxBindings::Whole> t_entry_whole;
+
+bool ClearMayRun(u64 context, u64 pending) {
+    const u64 om = context + kContextOutput;
+    GxBody::OutputView view;
+    view.sets = Peek<u32>(om + kOutputSetsWord);
+    view.color_targets = Peek<std::uint8_t>(om + kOutputColorCount);
+    const u32 targets = std::min<u32>(view.color_targets, kColorSlotsMax);
+    for (u32 i = 0; i < targets; ++i) {
+        view.recorded_color[i] = Peek<u64>(om + (view.sets & 1) * kOutputSetStride + kOutputSetsBase + i * 8);
+        view.bound_color[i] = Peek<u64>(pending + kTargets + i * 8);
+        if (GxBody::Replaced(view.recorded_color[i], view.bound_color[i])) {
+            const u64 texture = Peek<u64>(view.recorded_color[i] + 8);
+            view.color_flags[i] = texture ? Peek<u32>(texture + kTextureFlags) : 0;
+        }
+    }
+    view.recorded_depth = Peek<u64>(om + ((view.sets >> 1) & 1) * kOutputSetStride + kOutputDepthSet);
+    view.bound_depth = Peek<u64>(pending + kDepthTarget);
+    if (GxBody::Replaced(view.recorded_depth, view.bound_depth)) {
+        const u64 texture = Peek<u64>(view.recorded_depth + 8);
+        view.depth_flags = texture ? Peek<u32>(texture + kTextureFlags) : 0;
+    }
+    return GxBody::ClearMayRun(view);
+}
+
+constexpr bool Indexed(GxBody::Method method) {
+    return method == GxBody::Method::Indexed || method == GxBody::Method::IndexedInstanced;
+}
+
+GxBody::Gate EntryGate(GxBody::Method method, const std::uint64_t* saved, const Current& current, bool replace) {
+    GxBody::EntryFacts f;
+    f.on = true;
+    f.whole_feed = !replace || g_whole.load(std::memory_order_relaxed) == GxWhole::Mode::Feed;
+    f.records_used = !replace || g_used.load(std::memory_order_relaxed);
+    f.taken_off = replace && GxBody::EntryTakenOff(GxWholeRoute::Disabled(), GxBody::StageBTakenOff());
+    f.trace = GxTrace::On();
+    if (!t_entry_whole) t_entry_whole = std::make_unique<GxBindings::Whole>();
+    GxBindings::Whole& whole = *t_entry_whole;
+    whole.captured = 0;
+    CaptureWhole(whole, current.pending, current.context);
+    f.captured = whole.captured != 0;
+    f.bindings_covered = true;
+    f.vertex_shader = whole.vs_bound != 0;
+    f.plain_stages = GxBody::PlainStages(Peek<u32>(current.context + kContextState));
+    f.indexed = Indexed(method);
+    f.index_known = whole.index_bound != 0;
+    f.count = static_cast<u32>(saved[3]);
+    f.clear_may_run = ClearMayRun(current.context, current.pending);
+    return GxBody::GateOf(f);
+}
+
+void RunBody(GxBody::Method method, const std::uint64_t* saved, const Current& current, bool skip_flushes, bool shadow) {
+    const u64 context = current.context, pending = current.pending, commands = context + kContextCommands;
+    const GxBody::Args args{static_cast<u32>(saved[3]), static_cast<u32>(saved[2]), static_cast<u32>(saved[1]), static_cast<u32>(saved[0]), 0};
+    const BbNativeCalls::DrawRecord r = GxBody::RecordFor(method, args);
+    if (!skip_flushes) {
+        Call(g_image + kOutputMergerFlush, context + kContextOutput, context, pending);
+        Call(g_image + kInputAssemblyFlush, context + kContextIndex, context, pending, u64(Indexed(method)));
+        Call(g_image + kRasterizerFlush, context + kContextRaster, context, pending);
+    }
+    if (shadow) GxBody::Split(Peek<u64>(commands + kCommandCursor));
+    Call(g_image + kCommandFlush, commands);
+    Call(g_image + kCommit, context + kContextState, context, pending);
+    t_flushes_skipped = skip_flushes;
+    Call(g_image + kSetIndexOffset, commands, u64(r.base_vertex));
+    Call(g_image + kSetNumInstances, commands, u64(r.instances));
+    if (r.kind == BbNativeCalls::DrawIndexOffset) {
+        Call(g_image + kDrawIndexOffset, commands, u64(r.index_offset), u64(r.index_count));
+    } else {
+        Call(g_image + kDrawAuto, commands, u64(r.index_count));
+    }
+    t_flushes_skipped = false;
+    Call(g_image + kPostDraw, context + kContextState, context);
+    Call(g_image + kCommandFlush, commands);
+}
+
+thread_local std::unique_ptr<GxSkip::Call> t_skip_call;
+
+void SkipShadow(GxBody::Method method, const std::uint64_t* saved, const Current& current) {
+    if (!t_skip_call) t_skip_call = std::make_unique<GxSkip::Call>();
+    GxSkip::Call& call = *t_skip_call;
+    call.whole.captured = 0;
+    CaptureWhole(call.whole, current.pending, current.context);
+    CaptureRender(call.render, nullptr, current.pending, current.context);
+    const GxBody::Args args{static_cast<u32>(saved[3]), static_cast<u32>(saved[2]), static_cast<u32>(saved[1]), static_cast<u32>(saved[0]), 0};
+    call.draw = GxBody::RecordFor(method, args);
+    call.indexed = Indexed(method);
+    call.clear_due = ClearMayRun(current.context, current.pending);
+    GxSkip::EntryFacts f;
+    f.trace = GxTrace::On();
+    f.captured = call.whole.captured != 0;
+    f.vertex_shader = call.whole.vs_bound != 0;
+    f.plain_stages = GxBody::PlainStages(Peek<u32>(current.context + kContextState));
+    f.indexed = Indexed(method);
+    f.index_known = call.render.index_known != 0;
+    f.count = static_cast<u32>(saved[3]);
+    f.topology = call.whole.topology;
+    GxSkip::Enter(current.context, GxSkip::GateOf(f), call);
+}
+
+template <GxBody::Method M> std::int64_t __attribute__((sysv_abi)) OnDraw(std::uint64_t, std::uint64_t* saved) noexcept {
     Current& current = g_current;
     GxDraws::ForgetBound();
     current.pending = saved[4];
@@ -483,8 +630,27 @@ std::int64_t __attribute__((sysv_abi)) OnDraw(std::uint64_t, std::uint64_t* save
     current.record = RecordOf(current.pending);
     current.count = static_cast<u32>(saved[3]);
     current.set = current.record != 0;
-    return 0;
+    if (!current.set) return 0;
+    if (GxTokens::Writing()) GxTokens::Enter(current.context);
+    if (GxSkip::Shadowing()) SkipShadow(M, saved, current);
+    if (GxBody::Replacing()) {
+        GxBody::Gate gate = EntryGate(M, saved, current, true);
+        if (gate == GxBody::Gate::Take && !GxBody::MarkSkipped(current.context)) gate = GxBody::Gate::NoRoom;
+        GxBody::NoteGate(gate);
+        if (gate != GxBody::Gate::Take) return 0;
+        RunBody(M, saved, current, true, false);
+        return 1;
+    }
+    if (!GxBody::Shadowing()) return 0;
+    const GxBody::Gate gate = EntryGate(M, saved, current, false);
+    GxBody::Enter(current.context, gate);
+    if (gate != GxBody::Gate::Take) return 0;
+    RunBody(M, saved, current, false, true);
+    return 1;
 }
+
+constexpr std::array<Callback, 4> kDrawCallbacks = {OnDraw<GxBody::Method::Draw>, OnDraw<GxBody::Method::Indexed>,
+                                                     OnDraw<GxBody::Method::Instanced>, OnDraw<GxBody::Method::IndexedInstanced>};
 }
 
 bool On() {
@@ -523,17 +689,37 @@ void Stamp(std::uint64_t record_address, std::uint32_t count) {
     }
     u64 sequence = g_next.fetch_add(1, std::memory_order_relaxed) + 1;
     if (!static_cast<u32>(sequence)) sequence = g_next.fetch_add(1, std::memory_order_relaxed) + 1;
+    const GxBindings::State* captured = nullptr;
     if (g_pool) {
         Payload& payload = PayloadOf(sequence);
         payload.sequence.store(0, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);
         Capture(payload.state, current.pending, current.context, GxDraws::BoundState());
         payload.state.record = current.record;
+        payload.state.body_skipped = t_flushes_skipped;
         payload.sequence.store(sequence, std::memory_order_release);
+        captured = &payload.state;
     }
     const u32 key = stamp_slot ? static_cast<u32>(sequence) : BbNativeCalls::TokenKey(packet, stamp_slot, words);
     GxWhole::Publish(slot, record_address, current.record, sequence, key);
     if (stamp_slot) BbNativeCalls::Seal(packet, stamp_slot, words, key);
+    GxTokens::AtStamp(record_address, current.record, sequence);
+    if (GxBody::Capturing() || GxBody::Replacing()) GxBody::AtRecord(record_address, key, stamp_slot != 0, captured);
+}
+
+bool WouldTake(std::uint64_t record_address) {
+    if (!g_slots) return false;
+    const auto* packet = reinterpret_cast<const u32*>(record_address);
+    u32 stamp_slot = 0, words = 0;
+    if (!BbNativeCalls::RecordLayout(packet, stamp_slot, words)) return false;
+    const Slot& slot = SlotFor(record_address);
+    const u64 sequence = slot.sequence.load(std::memory_order_acquire);
+    const GxWhole::Key key = GxWhole::CheckKey(slot.address.load(std::memory_order_relaxed), sequence, slot.key.load(std::memory_order_relaxed),
+                                               record_address, BbNativeCalls::TokenKey(packet, stamp_slot, words));
+    if (key != GxWhole::Key::Taken) return false;
+    if (!g_pool) return true;
+    const Payload& payload = PayloadOf(sequence);
+    return payload.sequence.load(std::memory_order_acquire) == sequence && payload.state.whole.captured;
 }
 
 bool Pending(std::uint64_t record_address) {
@@ -544,6 +730,7 @@ bool Pending(std::uint64_t record_address) {
 
 std::uint64_t Take(std::uint64_t record_address) {
     g_taken_sequence = 0;
+    t_last_take = 0;
     Tally& t = g_tally;
     const auto* packet = reinterpret_cast<const u32*>(record_address);
     u32 stamp_slot = 0, words = 0;
@@ -558,8 +745,13 @@ std::uint64_t Take(std::uint64_t record_address) {
     }
     ++t.taken;
     if (!stamp_slot) ++t.weak_taken;
+    t_last_take = taking.sequence;
     if (g_pool) g_taken_sequence = taking.sequence;
     return taking.record;
+}
+
+std::uint64_t LastTakeSequence() {
+    return t_last_take;
 }
 
 const GxBindings::State* Taken(std::uint64_t record) {
@@ -679,7 +871,8 @@ void WriteLine(const char* text, int length) {
     if (std::fwrite(text, 1, bytes, stdout) != bytes) return;
 }
 
-void ReportWholeEvidence(WholeTally& t, std::span<const GxWhole::Difference> differences, u64 record, GxWhole::Mode mode) {
+void ReportWholeEvidence(WholeTally& t, std::span<const GxWhole::Difference> differences, u64 record, GxWhole::Mode mode,
+                         const GxBindings::State& state, std::span<const u32> registers) {
     for (const GxWhole::Difference& d : differences) {
         if (t.logged[d.field]) continue;
         t.logged[d.field] = true;
@@ -690,6 +883,8 @@ void ReportWholeEvidence(WholeTally& t, std::span<const GxWhole::Difference> dif
                                          static_cast<unsigned long long>(t.seen), static_cast<unsigned long long>(record),
                                          GxWhole::ModeNumber(mode));
         WriteLine(line, length);
+        const std::size_t target = GxWhole::FormatColorTarget(line, sizeof line, state.render, state.whole, registers, d.reg);
+        WriteLine(line, int(target));
     }
 }
 
@@ -704,6 +899,31 @@ void ReportKeptChanges(WholeTally& t, GxWhole::Mode mode) {
                                          static_cast<unsigned long long>(t.seen), GxWhole::ModeNumber(mode));
         WriteLine(line, length);
     }
+}
+
+void CaptureWhole(const GxBindings::State& state, u64 record, bool indexed, std::span<const u32> registers,
+                  std::span<const GxWhole::Value> values, bool differ) {
+    static_assert(sizeof(state.render) == ProofCapture::kRenderBytes && sizeof(state.whole) <= ProofCapture::kWholeBytes);
+    ProofCapture::WholeEvent e{};
+    e.record = record;
+    e.indexed = indexed;
+    e.game_differ = differ;
+    std::memcpy(e.render, &state.render, sizeof state.render);
+    std::memcpy(e.whole, &state.whole, sizeof state.whole);
+    std::array<ProofCapture::RegisterValue, ProofCapture::kMaxRegisters> list;
+    u32 n = 0;
+    const auto put = [&](u32 reg) {
+        if (reg < registers.size() && n < list.size()) list[n++] = {reg, registers[reg]};
+    };
+    for (const GxWhole::Value& v : values) put(v.reg);
+    for (u32 slot = 0; slot < GxWhole::kColorTargets; ++slot) {
+        for (u32 w = 0; w < 6; ++w) put(GxWhole::kColorFirst + GxWhole::kColorStride * slot + w);
+    }
+    put(GxWhole::kTargetMask);
+    put(GxWhole::kShaderMask);
+    e.registers = n;
+    ProofCapture::Note(ProofCapture::Kind::Whole, ProofCapture::Bytes(e),
+                       std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(list.data()), n * sizeof(ProofCapture::RegisterValue)));
 }
 
 void CompareWhole(WholeTally& t, const GxBindings::State& state, u64 record, bool indexed, std::span<const u32> registers, GxWhole::Mode mode) {
@@ -725,6 +945,9 @@ void CompareWhole(WholeTally& t, const GxBindings::State& state, u64 record, boo
     GxWhole::UnusedFound unused;
     const u32 differing = GxWhole::CompareRecord(registers, std::span<const GxWhole::Value>(values.data(), count), c, evidence, &state.render,
                                                  &unused);
+    if (ProofCapture::On()) [[unlikely]] {
+        CaptureWhole(state, record, indexed, registers, std::span<const GxWhole::Value>(values.data(), count), differing != 0);
+    }
     for (u32 u = 1; mode == GxWhole::Mode::Compare && u < GxWhole::kUnusedClasses; ++u) {
         if (!((unused.mask >> u) & 1) || t.unused_logged[u]) continue;
         t.unused_logged[u] = true;
@@ -738,7 +961,8 @@ void CompareWhole(WholeTally& t, const GxBindings::State& state, u64 record, boo
     }
     if (differing) {
         ++c.differ;
-        ReportWholeEvidence(t, std::span<const GxWhole::Difference>(evidence.data(), std::min(differing, GxWhole::kEvidencePerDraw)), record, mode);
+        ReportWholeEvidence(t, std::span<const GxWhole::Difference>(evidence.data(), std::min(differing, GxWhole::kEvidencePerDraw)), record, mode,
+                            state, registers);
     }
     if (GxWhole::CheckKept(registers, t.kept, true, c)) ReportKeptChanges(t, mode);
 }
@@ -749,7 +973,8 @@ bool WholeCounting() {
 }
 
 GxWhole::Mode WholeMode() {
-    return g_whole.load(std::memory_order_relaxed);
+    const GxWhole::Mode mode = g_whole.load(std::memory_order_relaxed);
+    return ProofBox::Live(mode);
 }
 
 GxWhole::Mode WholeRequested() {
@@ -758,7 +983,7 @@ GxWhole::Mode WholeRequested() {
 
 void NoteWhole(std::uint64_t record, bool indexed, std::span<const std::uint32_t> registers) {
     WholeTally& t = g_whole_tally;
-    const GxWhole::Mode mode = g_whole.load(std::memory_order_relaxed);
+    const GxWhole::Mode mode = WholeMode();
     if (mode == GxWhole::Mode::Compare) {
         const std::thread::id self = std::this_thread::get_id();
         if (t.writer == std::thread::id{}) t.writer = self;
@@ -771,7 +996,9 @@ void NoteWhole(std::uint64_t record, bool indexed, std::span<const std::uint32_t
         const GxBindings::State* state = record ? Taken(record) : nullptr;
         if (record && !state) ++c.no_payload;
         else if (state && !state->whole.captured) ++c.no_whole;
-        if (state && state->whole.captured) CompareWhole(t, *state, record, indexed, registers, mode);
+        const GxBody::WholeCheck check = state ? GxBody::WholeCheckOf(state->whole.captured != 0, state->body_skipped != 0) : GxBody::WholeCheck::Kept;
+        if (check == GxBody::WholeCheck::Compare) CompareWhole(t, *state, record, indexed, registers, mode);
+        else if (check == GxBody::WholeCheck::Skip) ++c.body_skipped;
         else GxWhole::CheckKept(registers, t.kept, false, c);
     }
     if (++t.unpublished >= kWholePublishEvery) {
@@ -807,7 +1034,7 @@ bool InstallRecords(std::uint8_t* image, std::size_t size, GxWhole::Mode whole) 
     bool ready = true;
     for (int i = 0; i < 4 && ready; ++i) {
         const std::span<const std::uint8_t> entry = i == 3 ? std::span<const std::uint8_t>(kPushesWide) : std::span<const std::uint8_t>(kPushes);
-        ready = Prepare(hooks[i], image, size, kDraws[i], SiteKind::Entry, entry, OnDraw);
+        ready = Prepare(hooks[i], image, size, kDraws[i], SiteKind::Entry, entry, kDrawCallbacks[i]);
     }
     if (!ready) {
         for (Hook& hook : hooks) Discard(hook);
@@ -847,7 +1074,10 @@ bool InstallRecords(std::uint8_t* image, std::size_t size, GxWhole::Mode whole) 
         }
     }
     g_slots = std::make_unique<Slot[]>(std::size_t(1) << kSlotBits);
-    if (compare || use || whole != GxWhole::Mode::Off) g_pool = std::make_unique<Payload[]>(std::size_t(1) << kPoolBits);
+    GxBody::Start(true);
+    GxTokens::Start(true);
+    GxSkip::Start(true);
+    if (compare || use || whole != GxWhole::Mode::Off || GxBody::Capturing()) g_pool = std::make_unique<Payload[]>(std::size_t(1) << kPoolBits);
     g_checked.store(compare, std::memory_order_relaxed);
     g_compared.store(compare, std::memory_order_relaxed);
     if (const WriteResult result = Commit(std::span<Hook>(hooks)); result != WriteResult::Applied) {
@@ -870,17 +1100,20 @@ bool Install(std::uint8_t* image, std::size_t size) {
     const bool records = InstallRecords(image, size, whole);
     if (GxWholeBinds::SealsForWhole(records, whole, BindsOff())) GxObjects::SealForWhole(GxWhole::ModeNumber(whole));
     if (!records) {
+        GxBody::Start(false);
+        GxTokens::Start(false);
+        GxSkip::Start(false);
         g_whole.store(GxWhole::Mode::Off, std::memory_order_relaxed);
         if (whole != GxWhole::Mode::Off) host_log("GX whole off: it needs GX records (LANTERN_GX_RECORDS=1, 2 or 3)");
         return false;
     }
-    g_whole_counting.store(whole != GxWhole::Mode::Off || PipeCensus::On(), std::memory_order_relaxed);
+    g_whole_counting.store(whole != GxWhole::Mode::Off || Lantern::DrawDiag(), std::memory_order_relaxed);
     if (whole == GxWhole::Mode::Compare) {
         host_log("GX whole: every covered draw's register fields compared with the record (LANTERN_GX_WHOLE=2), counts in the BB_FRAME_STATS log");
     } else if (whole == GxWhole::Mode::Feed) {
         host_log("GX whole: the record carries every field a covered draw reads, one covered draw in %u compared (LANTERN_GX_WHOLE=1)", GxWhole::kSampleEvery);
     } else if (WholeCounting()) {
-        host_log("GX whole: count only, covered and total draws (LANTERN_GX_WHOLE=0, BB_FRAME_STATS=1)");
+        host_log("GX whole: count only, covered and total draws (LANTERN_GX_WHOLE=0, BB_FRAME_STATS=1, BB_DRAW_DIAG=1)");
     }
     return true;
 }

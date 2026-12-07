@@ -133,15 +133,18 @@ struct WorldLight {
     float radius = 0;
     std::array<float, 3> colour{};
     float intensity = 0;
+    std::uint32_t flags = 0;
 };
-static_assert(sizeof(WorldLight) == 32);
+static_assert(sizeof(WorldLight) == 36);
+inline constexpr std::uint32_t LightGameShadow = 1u, LightMoving = 2u;
+inline constexpr std::uint32_t FeedWords = sizeof(WorldLight) / sizeof(std::uint32_t);
 
-inline constexpr std::uint32_t KindPoint = 1, KindSpot = 3;
+inline constexpr std::uint32_t KindPoint = 1, KindDirectional = 2, KindLine = 3;
 inline constexpr float MaxRadius = 1000.0f;
 
 inline bool Usable(std::uint32_t kind, std::uint8_t enabled, const std::array<float, 4>& position,
                    const std::array<float, 4>& diffuse, WorldLight& out) {
-    if (!enabled || (kind != KindPoint && kind != LANTERN_RT_LAMPS_PICK(22, 2u, KindSpot))) {
+    if (!enabled || (kind != KindPoint && LANTERN_RT_LAMPS_PICK(22, kind != KindLine, true))) {
         return false;
     }
     for (const float v : position) {
@@ -308,7 +311,14 @@ struct Placed {
     bool centred = false;
     std::array<float, 3> world{};
     bool placed_in_world = false;
+    std::uint32_t flags = 0;
 };
+
+inline constexpr std::uint32_t NoShadowAt = 13, NoShadowMark = 0x4e534844u;
+
+inline bool ShadowTraced(std::uint32_t flags, bool respect_game_shadow) {
+    return LANTERN_RT_LAMPS_PICK(47, true, !respect_game_shadow || (flags & LightGameShadow) != 0);
+}
 
 inline bool ScreenPoint(const std::array<float, 16>& proj, const Record& light, std::uint32_t width,
                         std::uint32_t height, std::array<float, 2>& out) {
@@ -327,7 +337,8 @@ inline bool ScreenPoint(const std::array<float, 16>& proj, const Record& light, 
 }
 
 inline std::vector<Placed> FrameLights(std::span<const WorldLight> world, const std::array<float, 12>& world_to_view,
-                                       const std::array<float, 16>& proj, std::uint32_t width, std::uint32_t height) {
+                                       const std::array<float, 16>& proj, std::uint32_t width, std::uint32_t height,
+                                       bool respect_game_shadow = false) {
     std::vector<Placed> out;
     out.reserve(world.size());
     for (const WorldLight& light : world) {
@@ -340,6 +351,10 @@ inline std::vector<Placed> FrameLights(std::span<const WorldLight> world, const 
         placed.centred = ScreenPoint(proj, placed.record, width, height, placed.centre);
         placed.world = light.position;
         placed.placed_in_world = true;
+        placed.flags = light.flags;
+        if (!ShadowTraced(light.flags, respect_game_shadow)) {
+            placed.record[NoShadowAt] = NoShadowMark;
+        }
         if (!placed.rect.Empty()) {
             out.push_back(placed);
         }
@@ -347,7 +362,9 @@ inline std::vector<Placed> FrameLights(std::span<const WorldLight> world, const 
     return out;
 }
 
-inline constexpr std::uint32_t ConeBit = 0x80000000u;
+inline constexpr std::uint32_t ConeBit = 0x80000000u, GameWeightBit = 0x40000000u, DirectBit = 0x20000000u,
+                               SoftBit = 0x10000000u;
+inline constexpr std::uint32_t TileFromListAt = 6;
 
 struct BatchCount {
     std::uint32_t outside = 0, matched = 0, elsewhere = 0, added = 0, dropped = 0, cells = 0, cells_cut = 0;
@@ -708,9 +725,9 @@ public:
         stamp.store(stamp_ms, std::memory_order_relaxed);
         mid();
         for (std::uint32_t i = 0; i < n; ++i) {
-            const auto values = std::bit_cast<std::array<std::uint32_t, 8>>(lights[i]);
-            for (std::uint32_t k = 0; k < 8; ++k) {
-                words[i * 8 + k].store(values[k], std::memory_order_relaxed);
+            const auto values = std::bit_cast<std::array<std::uint32_t, FeedWords>>(lights[i]);
+            for (std::uint32_t k = 0; k < FeedWords; ++k) {
+                words[i * FeedWords + k].store(values[k], std::memory_order_relaxed);
             }
         }
         sequence.store(s + 2, std::memory_order_release);
@@ -726,9 +743,9 @@ public:
         mid();
         std::vector<WorldLight> got(n);
         for (std::uint32_t i = 0; i < n; ++i) {
-            std::array<std::uint32_t, 8> values{};
-            for (std::uint32_t k = 0; k < 8; ++k) {
-                values[k] = words[i * 8 + k].load(std::memory_order_relaxed);
+            std::array<std::uint32_t, FeedWords> values{};
+            for (std::uint32_t k = 0; k < FeedWords; ++k) {
+                values[k] = words[i * FeedWords + k].load(std::memory_order_relaxed);
             }
             got[i] = std::bit_cast<WorldLight>(values);
         }
@@ -746,12 +763,122 @@ private:
     std::atomic<std::uint64_t> sequence{0};
     std::atomic<std::uint32_t> count{0};
     std::atomic<std::uint64_t> stamp{0};
-    std::array<std::atomic<std::uint32_t>, FeedCapacity * 8> words{};
+    std::array<std::atomic<std::uint32_t>, FeedCapacity * FeedWords> words{};
 };
 
 inline Feed& SharedFeed() {
     static Feed feed;
     return feed;
+}
+
+inline constexpr float HintCentimetres = 100.0f;
+inline constexpr int HintBits = 21;
+inline constexpr std::uint64_t HintValid = 1ull << 63, HintMask = (1ull << HintBits) - 1;
+inline constexpr float HintReach = float(1 << (HintBits - 1)) - 1.0f;
+
+inline std::uint64_t PackPosition(const std::array<float, 3>& p) {
+    std::uint64_t out = HintValid;
+    for (int i = 0; i < 3; ++i) {
+        const float v = p[std::size_t(i)] * HintCentimetres;
+        if (!std::isfinite(v) || std::abs(v) > HintReach) {
+            return 0;
+        }
+        const auto q = std::int64_t(std::lround(v)) + (1ll << (HintBits - 1));
+        out |= (std::uint64_t(q) & HintMask) << LANTERN_RT_LAMPS_PICK(48, 0, i * HintBits);
+    }
+    return out;
+}
+
+inline bool UnpackPosition(std::uint64_t word, std::array<float, 3>& out) {
+    if (LANTERN_RT_LAMPS_PICK(49, false, !(word & HintValid))) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        const auto q = std::int64_t((word >> (i * HintBits)) & HintMask) - (1ll << (HintBits - 1));
+        out[std::size_t(i)] = float(q) / HintCentimetres;
+    }
+    return true;
+}
+
+class CameraHint {
+public:
+    void Store(const std::array<float, 3>& world_position) {
+        word.store(PackPosition(world_position), std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::uint64_t Load() const {
+        return word.load(std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<std::uint64_t> word{0};
+};
+
+inline CameraHint& SharedCameraHint() {
+    static CameraHint hint;
+    return hint;
+}
+
+inline float Median(std::vector<float>& values) {
+    if (values.empty()) {
+        return 0.0f;
+    }
+    const auto mid = values.begin() + std::ptrdiff_t(values.size() / 2);
+    std::nth_element(values.begin(), mid, values.end());
+    return *mid;
+}
+
+inline float ColourLuma(const Record& light) {
+    return 0.299f * Word(light, 4) + 0.587f * Word(light, 5) + 0.114f * Word(light, 6);
+}
+
+struct ListProof {
+    std::uint32_t tile_lights = 0, found = 0;
+    std::vector<float> offsets;
+    std::vector<float> colour_ratios;
+    void Add(const ListProof& other) {
+        tile_lights += other.tile_lights;
+        found += other.found;
+        offsets.insert(offsets.end(), other.offsets.begin(), other.offsets.end());
+        colour_ratios.insert(colour_ratios.end(), other.colour_ratios.begin(), other.colour_ratios.end());
+    }
+    [[nodiscard]] float MedianMetres() {
+        return Median(offsets);
+    }
+    [[nodiscard]] float MedianColourRatio() {
+        return Median(colour_ratios);
+    }
+};
+
+inline ListProof ProveList(std::span<const Record> tile_lights, std::span<const Placed> listed) {
+    ListProof proof;
+    for (const Record& tile : tile_lights) {
+        if (!(Word(tile, 3) > 0.0f)) {
+            continue;
+        }
+        ++proof.tile_lights;
+        const float tolerance = SameLightTolerance(tile);
+        float best = std::numeric_limits<float>::infinity();
+        const Placed* nearest = nullptr;
+        for (const Placed& light : listed) {
+            const float dx = Word(tile, 0) - Word(light.record, 0), dy = Word(tile, 1) - Word(light.record, 1),
+                        dz = Word(tile, 2) - Word(light.record, 2);
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < best) {
+                best = d2;
+                nearest = &light;
+            }
+        }
+        if (LANTERN_RT_LAMPS_PICK(50, best < std::numeric_limits<float>::infinity(), best <= tolerance)) {
+            ++proof.found;
+            proof.offsets.push_back(std::sqrt(best));
+            const float decoded = ColourLuma(nearest->record);
+            const float ratio = LANTERN_RT_LAMPS_PICK(51, decoded / ColourLuma(tile), ColourLuma(tile) / decoded);
+            if (decoded > 0.0f && std::isfinite(ratio)) {
+                proof.colour_ratios.push_back(ratio);
+            }
+        }
+    }
+    return proof;
 }
 
 inline bool ProxyTargets(bool reduced_depth, bool eligible0, bool eligible1) {
@@ -762,13 +889,13 @@ inline bool LightTargetUsable(bool format_ok, bool proxied, bool storage, bool t
     return format_ok && (LANTERN_RT_LAMPS_PICK(41, true, proxied) || (storage && LANTERN_RT_LAMPS_PICK(42, true, transfer_src)));
 }
 
-inline constexpr std::uint64_t PointVtable = 0x53b7670, SpotVtable = 0x53b76d0, LineVtable = 0x53b7610;
+inline constexpr std::uint64_t PointVtable = 0x53b7670, DirectionalVtable = 0x53b76d0, LineVtable = 0x53b7610;
 
 inline std::uint32_t KindOfVtable(std::uint64_t offset) {
-    return offset == PointVtable                                          ? 1u
-           : offset == LANTERN_RT_LAMPS_PICK(43, PointVtable, SpotVtable) ? 2u
-           : offset == LineVtable                                         ? 3u
-                                                                          : 0u;
+    return offset == PointVtable                                                 ? KindPoint
+           : offset == LANTERN_RT_LAMPS_PICK(43, PointVtable, DirectionalVtable) ? KindDirectional
+           : offset == LineVtable                                                ? KindLine
+                                                                                 : 0u;
 }
 
 inline bool GameLightEntry(std::uint64_t vtable_offset, std::uint32_t kind) {
@@ -777,11 +904,11 @@ inline bool GameLightEntry(std::uint64_t vtable_offset, std::uint32_t kind) {
 }
 
 inline bool GameLightFeeds(std::uint64_t vtable_offset, std::uint32_t kind) {
-    return GameLightEntry(vtable_offset, kind) && LANTERN_RT_LAMPS_PICK(46, kind != 0, kind == 1u);
+    return GameLightEntry(vtable_offset, kind) && LANTERN_RT_LAMPS_PICK(46, kind != 0, kind == KindPoint);
 }
 
 #ifdef LANTERN_RT_LAMPS_MUTANTS
-inline constexpr int kMutants = 46;
+inline constexpr int kMutants = 51;
 #endif
 
 }

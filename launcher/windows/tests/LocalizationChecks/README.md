@@ -30,7 +30,7 @@ dotnet run --project launcher/tests/LocalizationChecks -- pt-BR --game-languages
 
 ## Adding a language
 
-Add `launcher/BloodborneLauncher/Localization/<code>.json` (English text to
+Add `launcher/LanternLauncher/Localization/<code>.json` (English text to
 translation, the keys of `zh-CN.json`) and one `(code, native name)` entry to
 `Localization.Languages` in `Core/Localization.cs`. Both launchers embed every
 file in that folder and show the list in **Settings > Appearance > Launcher

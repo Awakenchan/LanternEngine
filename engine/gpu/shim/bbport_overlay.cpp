@@ -11,6 +11,9 @@
 #include <cstdlib>
 #include <ctime>
 #include <mutex>
+#include <span>
+#include <optional>
+#include <filesystem>
 #include <cctype>
 #include <cfloat>
 #include <string>
@@ -24,12 +27,18 @@
 #include "lantern_frame_gen_pacing.h"
 #include "bbport_usage.h"
 #include "bbport_looks.h"
+#include "engine/camera_timing.h"
 #include "engine/cheats.h"
 #include "engine/fog_scale.h"
 #include "engine/fps_box.h"
+#include "engine/vram_line.h"
+#include "engine/clock_line.h"
 #include "engine/graphics.h"
 #include "engine/online_fixes.h"
+#include "engine/trophy_unlocks.h"
+#include "input/bindings.h"
 #include "input/input.h"
+#include "input/menu_key.h"
 #include "voice.h"
 #include "hud_gauge.h"
 #include "lantern_frame_clock.h"
@@ -143,6 +152,70 @@ std::atomic<bool> menu_open{false};
 bool l3_down = false, r3_down = false;
 std::atomic<bool> coop_open{false};
 std::atomic<bool> binding_talk_key{false};
+std::atomic<bool> binding_menu_key{false};
+
+struct MenuKeyNow {
+    bool fresh = false;
+    std::uint32_t saved_serial = 0;
+    std::uint64_t binds_serial = 0;
+    int talk_key = 0;
+    std::string asked;
+    std::string shown;
+    BbMenuKey::Resolved resolved;
+};
+MenuKeyNow menu_key_now;
+BbMenuKey::Verdict menu_key_refused = BbMenuKey::Verdict::Usable;
+std::string menu_key_refused_name;
+
+int TalkKeyForMenu() {
+    const auto& s = BbSettings::Get();
+    return s.voice_enabled && s.voice_push_to_talk ? s.voice_talk_key.load(std::memory_order_relaxed) : 0;
+}
+
+const MenuKeyNow& CurrentMenuKey() {
+    const std::uint32_t saved = BbSettings::MenuKeySerial();
+    const std::uint64_t binds = host_bindings_serial();
+    const int talk = TalkKeyForMenu();
+    MenuKeyNow& now = menu_key_now;
+    if (now.fresh && now.saved_serial == saved && now.binds_serial == binds && now.talk_key == talk) {
+        return now;
+    }
+    now.fresh = true;
+    now.saved_serial = saved;
+    now.binds_serial = binds;
+    now.talk_key = talk;
+    now.asked = BbSettings::MenuKeyName();
+    now.resolved = BbMenuKey::Resolve(now.asked, talk);
+    now.shown = BbMenuKey::NameOf(now.resolved.scancode);
+    if (now.shown.empty()) now.shown = BbMenuKey::kDefaultName;
+    return now;
+}
+
+const char* MenuKeyReason(BbMenuKey::Verdict verdict) {
+    switch (verdict) {
+    case BbMenuKey::Verdict::Unknown: return BbSettings::MenuText("not a key name", "это не название клавиши");
+    case BbMenuKey::Verdict::Modifier:
+        return BbSettings::MenuText("a modifier key alone", "одна клавиша-модификатор");
+    case BbMenuKey::Verdict::Escape: return BbSettings::MenuText("Esc closes menus", "Esc закрывает меню");
+    case BbMenuKey::Verdict::EngineKey:
+        return BbSettings::MenuText("this menu or the engine uses it", "её использует это меню или движок");
+    case BbMenuKey::Verdict::GameKey:
+        return BbSettings::MenuText("a game action is bound to it", "на неё назначено действие игры");
+    case BbMenuKey::Verdict::TalkKey:
+        return BbSettings::MenuText("it is the push-to-talk key", "это кнопка разговора");
+    case BbMenuKey::Verdict::Usable: break;
+    }
+    return "";
+}
+
+std::string WithMenuKey(const char* text) {
+    std::string out = text;
+    const MenuKeyNow& key = CurrentMenuKey();
+    if (key.resolved.scancode == BbMenuKey::kInsert) return out;
+    const std::string_view insert = BbMenuKey::kDefaultName;
+    if (const std::size_t at = out.find(insert); at != std::string::npos) out.replace(at, insert.size(), key.shown);
+    return out;
+}
 int coop_row = 0, coop_column = 0;
 std::string coop_armed;
 std::chrono::steady_clock::time_point coop_armed_at{};
@@ -170,6 +243,10 @@ void SetOpen(bool value) {
             const float density = PixelDensity(SDL_GetWindowID(window));
             ImGui::GetIO().AddMousePosEvent(x * density, y * density);
         }
+    }
+    if (!value) {
+        binding_menu_key = false;
+        menu_key_refused = BbMenuKey::Verdict::Usable;
     }
     if (!value && dirty) {
         dirty = false;
@@ -253,6 +330,36 @@ bool Slider(const char* label, std::atomic<float>& value, float lo, float hi,
     return changed;
 }
 
+void Choice(const char* label, std::atomic<int>& value, std::span<const int> values, std::span<const char* const> names) {
+    const int current = value.load(std::memory_order_relaxed);
+    int index = -1;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (values[i] == current) index = int(i);
+    }
+    char custom[32];
+    std::snprintf(custom, sizeof custom, "%d", current);
+    if (ImGui::BeginCombo(label, index >= 0 ? names[std::size_t(index)] : custom)) {
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            if (ImGui::Selectable(names[i], int(i) == index)) {
+                Store(value, values[i], true);
+            }
+        }
+        ImGui::EndCombo();
+    }
+}
+
+std::string WithSavedNote(const char* text) {
+    return std::string(text) + BbSettings::MenuText(
+        " Applies at once and is saved; the launcher shows the new value the next time it reads the settings.",
+        " Применяется сразу и сохраняется; лаунчер покажет новое значение, когда в следующий раз прочитает настройки.");
+}
+
+std::string WithRunOnlyNote(const char* text) {
+    return std::string(text) + BbSettings::MenuText(
+        " Applies at once, for this run only; the next start takes the variable's value again.",
+        " Применяется сразу, только до закрытия игры; следующий запуск снова берёт значение переменной.");
+}
+
 int custom_vials = 20, custom_bullets = 20;
 
 void Cheat(const char* label, std::atomic<int>& value, BbEngine::Cheats::Which which, int& custom) {
@@ -281,6 +388,32 @@ void Cheat(const char* label, std::atomic<int>& value, BbEngine::Cheats::Which w
         ImGui::TextDisabled("%s: %s", BbSettings::MenuText("Unavailable", "Недоступно"), BbSettings::MenuText(why));
     }
     ImGui::PopID();
+}
+
+void PathPartsLine(unsigned parts) {
+    struct Part {
+        unsigned bit;
+        const char* en;
+        const char* ru;
+    };
+    constexpr Part Parts[] = {{BbSettings::PathPartDirect, "direct light", "прямой свет"},
+                              {BbSettings::PathPartSun, "sun", "солнце"},
+                              {BbSettings::PathPartBounce, "bounce", "отражённый свет"},
+                              {BbSettings::PathPartBounceLights, "bounce lights", "лампы в отражённом свете"}};
+    std::string line = BbSettings::MenuText("Active: ", "Работает: ");
+    bool any = false;
+    for (const Part& part : Parts) {
+        if ((parts & part.bit) != 0u) {
+            line += any ? ", " : "";
+            line += BbSettings::MenuText(part.en, part.ru);
+            any = true;
+        }
+    }
+    if (!any) {
+        line += BbSettings::MenuText("nothing yet, the parts start with the ray traced scene",
+                                     "пока ничего, части включаются со сценой трассировки лучей");
+    }
+    ImGui::TextDisabled("%s", line.c_str());
 }
 
 ImVec2 last_hint{-1.0f, -1.0f};
@@ -471,19 +604,23 @@ const char* Item(const char* english, const char* russian = nullptr) {
 void HdrSection() {
     auto& s = BbSettings::Get();
     Section("HDR output", "Вывод HDR");
-    if (const char* label = Item("HDR output (restart required)", "Вывод HDR (после перезапуска)")) {
+    const bool hdr_restart = s.hdr_live_blocked.load();
+    if (const char* label = Item("HDR output", "Вывод HDR")) {
         Checkbox(label, s.hdr);
         Hint(BbSettings::MenuText(
             "Shows the game's SDR picture on an HDR display without washed-out colors, with optional "
             "highlight expansion. Windows HDR must be on (Settings > Display > Use HDR). Turning it "
-            "on or off applies after restarting the game.",
+            "on or off applies at once and is saved; with AMD FSR or DLSS frame generation loaded it applies "
+            "after restarting the game.",
             "Показывает SDR-картинку игры на HDR-дисплее без блёклых цветов, с необязательным "
             "расширением светлых участков. В Windows должен быть включён HDR (Параметры > Дисплей > "
-            "Использовать HDR). Включение и выключение применяются после перезапуска игры."));
+            "Использовать HDR). Включение и выключение применяются сразу и сохраняются; с загруженной "
+            "генерацией кадров AMD FSR или DLSS — после перезапуска игры."));
     }
     const int output = s.hdr_output.load();
     if (output == BbSettings::HdrOutputOff) {
-        if (s.startup_hdr && WholeSection() && Shown("HDR output", "Вывод HDR")) {
+        if (s.hdr && !BbSettings::HdrNeedsRestart(s.hdr, s.startup_hdr, hdr_restart) && WholeSection() &&
+            Shown("HDR output", "Вывод HDR")) {
             ImGui::PushTextWrapPos();
             ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f), "%s",
                                BbSettings::MenuText(
@@ -586,6 +723,48 @@ void HdrSection() {
             "half in HDR, to judge the settings above. Not saved.",
             "Левая половина экрана — как игру показывает SDR-дисплей (при белом SDR), правая — в HDR, "
             "чтобы оценить настройки выше. Не сохраняется."));
+    }
+}
+
+void PathQualityItem() {
+    auto& s = BbSettings::Get();
+    const char* label = Item("Path tracing quality", "Качество трассировки путей");
+    if (!label) {
+        return;
+    }
+    const char* names[] = {BbSettings::MenuText("Fast", "Быстрое"), BbSettings::MenuText("High", "Высокое")};
+    static_assert(std::size(names) == std::size(BbSettings::PathQualityChoices));
+    Choice(label, s.rt_path_quality, BbSettings::PathQualityChoices, names);
+    Hint(WithSavedNote(BbSettings::MenuText(
+        "LANTERN_RT_PATH_QUALITY. Fast traces lamp shadows as ray tracing does, the sun with 2 rays a pixel and the "
+        "bounce with 4. High gives every lamp a soft shadow traced each frame, the sun 4 rays and the bounce 8, at a "
+        "higher GPU cost. Needs Path tracing on.",
+        "LANTERN_RT_PATH_QUALITY. Быстрое трассирует тени ламп как трассировка лучей, солнце двумя лучами на пиксель "
+        "и отражённый свет четырьмя. Высокое даёт каждой лампе мягкую тень, трассируемую каждый кадр, солнцу 4 луча "
+        "и отражённому свету 8, ценой большей нагрузки на GPU. Нужна включённая трассировка путей.")).c_str());
+}
+
+void RtReflectionsItem() {
+    auto& s = BbSettings::Get();
+    const char* label = Item("Ray traced reflections (experimental)", "Трассированные отражения (эксперимент)");
+    if (!label) {
+        return;
+    }
+    Checkbox(label, s.rt_reflections);
+    Hint(WithSavedNote(BbSettings::MenuText(
+        "LANTERN_RT_REFLECTIONS: one traced reflection ray a glossy pixel under Ray traced lighting and Path "
+        "tracing; the game's reflections stay where a ray finds nothing. Turning it on for the first time while "
+        "the game runs needs a restart, because the game's reflection pass is enabled at start. Your "
+        "Screen-space reflections setting is not changed.",
+        "LANTERN_RT_REFLECTIONS: один трассированный луч отражения на глянцевый пиксель при трассировке "
+        "освещения и трассировке путей; где луч ничего не находит, остаются отражения игры. Первое включение во "
+        "время игры требует перезапуска: проход отражений игры включается при запуске. Настройка экранных "
+        "отражений не меняется.")).c_str());
+    const bool ray_scene = s.effects[BbSettings::EffectRayTracing].load(std::memory_order_relaxed) ||
+                           s.effects[BbSettings::EffectPathTracing].load(std::memory_order_relaxed);
+    if (s.rt_reflections.load(std::memory_order_relaxed) && !ray_scene) {
+        ImGui::TextDisabled("%s", BbSettings::MenuText("Needs Ray traced lighting or Path tracing on",
+                                                       "Нужно трассированное освещение или трассировка путей"));
     }
 }
 
@@ -693,20 +872,30 @@ void PictureSection() {
         const auto& effect = BbSettings::Effects[e];
         if (const char* label = Item(effect.label, effect.label_ru)) {
             Checkbox(label, s.effects[e]);
-            if (e == BbSettings::EffectRayTracing && !s.startup_effects[e]) {
-                Hint(BbSettings::MenuText("Turning it on applies when the game restarts; turning it off applies at once.",
-                                          "Включение применяется после перезапуска игры, выключение сразу."));
+            const int ray_reason = s.ray_unavailable.load(std::memory_order_relaxed);
+            if (BbSettings::IsRayEffect(e)) {
+                const bool start_only = ray_reason == BbSettings::RayStartOnly;
+                if (ray_reason > BbSettings::RayAvailable && ray_reason < BbSettings::RayUnavailableCount &&
+                    (!start_only || !s.startup_effects[e])) {
+                    const auto& reason = BbSettings::RayReasonTexts[ray_reason];
+                    Hint(BbSettings::MenuText(reason.text, reason.text_ru));
+                }
+                if (e == BbSettings::EffectPathTracing && s.path_tracing_blocked) {
+                    Hint(BbSettings::MenuText("Off for this run (BB_PATH_TRACING=0).",
+                                              "Выключено в этом запуске (BB_PATH_TRACING=0)."));
+                }
+                if (e == BbSettings::EffectPathTracing && s.effects[e].load(std::memory_order_relaxed) &&
+                    !s.path_tracing_blocked) {
+                    PathPartsLine(s.path_parts.load(std::memory_order_relaxed));
+                }
             }
-            if (!BbSettings::EffectIsLive(e) ||
-                (e == BbSettings::EffectRayTracing && !s.startup_effects[e])) {
-                if (!BbSettings::EffectIsLive(e)) {
-                    Hint(BbSettings::MenuText("Applied when the game restarts.", "Применяется после перезапуска игры."));
-                }
-                if (BbSettings::EffectChangeNeedsRestart(e, s.effects[e], s.startup_effects[e])) {
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("%s", BbSettings::MenuText("Applied when the game restarts.",
-                                                                   "Применяется после перезапуска игры."));
-                }
+            if (!BbSettings::EffectIsLive(e)) {
+                Hint(BbSettings::MenuText("Applied when the game restarts.", "Применяется после перезапуска игры."));
+            }
+            if (BbSettings::EffectChangeNeedsRestart(e, s.effects[e], s.startup_effects[e], ray_reason)) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", BbSettings::MenuText("Applied when the game restarts.",
+                                                               "Применяется после перезапуска игры."));
             }
             if (e == BbSettings::EffectModernSsr && s.effects[e] &&
                 !s.effects[BbSettings::EffectSsr]) {
@@ -716,6 +905,10 @@ void PictureSection() {
         }
         if (e == BbSettings::EffectGtao) {
             AoQualityItem();
+        }
+        if (e == BbSettings::EffectPathTracing) {
+            PathQualityItem();
+            RtReflectionsItem();
         }
     }
     if (const char* heading = Item("Looks", "Образы")) {
@@ -1305,9 +1498,11 @@ void DlssSection() {
         Checkbox(label, s.upscale_before_post);
         Hint(BbSettings::MenuText(
             "Outputs other than 1080p: the upscaler takes the HDR scene before the game's post-processing, as NVIDIA's "
-            "DLSS guide asks, and the post runs at the output size. Uses more GPU time and memory. Applies after a restart.",
+            "DLSS guide asks, and the post runs at the output size. Uses more GPU time and memory. Applies after a restart, "
+            "and only with Live resolution changes off.",
             "Вывод не 1080p: апскейлер берёт HDR-сцену до постобработки игры, как просит руководство NVIDIA по DLSS, а "
-            "постобработка идёт в разрешении вывода. Больше нагрузка на GPU и память. Применяется после перезапуска."));
+            "постобработка идёт в разрешении вывода. Больше нагрузка на GPU и память. Применяется после перезапуска и "
+            "только при выключенной смене разрешения на лету."));
     }
     if (const char* label = Item("DLSS: less wobble while turning (experimental)", "DLSS: меньше дрожания при поворотах (эксперимент)")) {
         Checkbox(label, s.dlss_jitter_fade);
@@ -1752,6 +1947,23 @@ void FpsSection() {
             "LANTERN_FRAME_START_PACING=0 запускает с выключенным. Сравните оба режима по строке "
             "Frame pacing+ при BB_FRAME_STATS=1."));
     }
+    if (const char* label = Item("Camera keeps 30 FPS feel", "Камера как при 30 FPS")) {
+        if (BbEngine::CameraTiming::Installed()) {
+            bool keep = BbEngine::CameraTiming::Live().load();
+            if (ImGui::Checkbox(label, &keep)) BbEngine::CameraTiming::Live().store(keep);
+        } else {
+            ImGui::TextDisabled("%s", label);
+        }
+        Hint(BbSettings::MenuText(
+            "Above 30 FPS the game's camera chases, turns and eases once a frame, so it follows faster the higher "
+            "the frame rate. On: each step follows the frame time, so the camera moves as at 30 FPS. Turn on "
+            "\"Camera keeps 30 FPS feel at high frame rates\" in the launcher before starting; then this switches "
+            "it during the run. Off: the game's own camera.",
+            "Выше 30 FPS камера игры догоняет, поворачивает и сглаживает раз за кадр, поэтому чем выше частота, "
+            "тем быстрее она следует. Вкл.: каждый шаг идёт по времени кадра, и камера движется как при 30 FPS. "
+            "Включите «Camera keeps 30 FPS feel at high frame rates» в лаунчере до запуска; тогда здесь это "
+            "переключается во время игры. Выкл.: камера игры."));
+    }
     if (const char* label = Item("Note while shaders build", "Надпись при сборке шейдеров")) {
         Checkbox(label, s.show_compile_note);
         Hint(BbSettings::MenuText(
@@ -1782,6 +1994,19 @@ void FpsSection() {
     }
     if (const char* label = Item("GPU usage", "Загрузка ГП")) {
         Checkbox(label, s.show_fps_gpu);
+    }
+    if (const char* label = Item("Video memory", "Видеопамять")) {
+        Checkbox(label, s.show_fps_vram);
+        Hint(BbSettings::MenuText(
+            "A line under the counter, read once a second: VRAM is the video memory the driver counts for "
+            "the game, the part in brackets the texture cache that is freed when memory runs short, and "
+            "Shared the system memory the graphics card uses, as Task Manager's dedicated and shared columns.",
+            "Строка под счётчиком, раз в секунду: VRAM — видеопамять, которую драйвер считает за игрой, в "
+            "скобках — часть кэша текстур, освобождаемая при нехватке памяти, Shared — системная память, "
+            "которую использует видеокарта, как выделенная и общая память в диспетчере задач."));
+    }
+    if (const char* label = Item("Clock", "Часы")) {
+        Checkbox(label, s.show_fps_clock);
     }
     if (const char* label = Item("Position", "Положение")) {
         const char* positions[] = {BbSettings::MenuText("Top right", "Сверху справа"),
@@ -1846,6 +2071,51 @@ void MouseSection() {
     }
 }
 
+void MenuKeySection() {
+    Section("In-game menu", "Внутриигровое меню");
+    const char* label = Item("Menu key", "Клавиша меню");
+    if (!label) {
+        return;
+    }
+    const MenuKeyNow& key = CurrentMenuKey();
+    const std::string current = binding_menu_key ? std::string(BbSettings::MenuText("Press a key...", "Нажмите клавишу..."))
+                                                 : key.shown;
+    if (ImGui::Button((current + "###menu_key").c_str())) {
+        binding_menu_key = true;
+        binding_talk_key = false;
+        menu_key_refused = BbMenuKey::Verdict::Usable;
+    }
+    ImGui::SameLine();
+    ImGui::TextUnformatted(label);
+    if (key.asked != BbMenuKey::kDefaultName) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton(BbSettings::MenuText("Back to Insert", "Вернуть Insert"))) {
+            BbSettings::SetMenuKeyName(BbMenuKey::kDefaultName);
+            BbSettings::Save();
+        }
+    }
+    Hint(BbSettings::MenuText(
+        "Opens and closes this menu. Press the button, then the new key; Esc keeps the old one. The launcher has the "
+        "same setting. A key the game, this menu or the engine already uses is refused, and Insert always works when "
+        "the saved key cannot.",
+        "Открывает и закрывает это меню. Нажмите кнопку, затем новую клавишу; Esc оставляет прежнюю. Та же "
+        "настройка есть в лаунчере. Клавиша, которую уже использует игра, это меню или движок, не принимается, а "
+        "Insert работает всегда, когда сохранённая клавиша не может."));
+    char line[256];
+    if (menu_key_refused != BbMenuKey::Verdict::Usable) {
+        std::snprintf(line, sizeof line,
+                      BbSettings::MenuText("%s cannot be the menu key: %s.", "%s не может быть клавишей меню: %s."),
+                      menu_key_refused_name.c_str(), MenuKeyReason(menu_key_refused));
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s", line);
+    } else if (key.resolved.verdict != BbMenuKey::Verdict::Usable) {
+        std::snprintf(line, sizeof line,
+                      BbSettings::MenuText("The saved key %s cannot open the menu (%s): Insert opens it.",
+                                           "Сохранённая клавиша %s не может открыть меню (%s): его открывает Insert."),
+                      key.asked.c_str(), MenuKeyReason(key.resolved.verdict));
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s", line);
+    }
+}
+
 void VoiceSection() {
     auto& s = BbSettings::Get();
     Section("Voice chat", "Голосовой чат");
@@ -1863,7 +2133,10 @@ void VoiceSection() {
     if (const char* label = Item("Talk key", "Кнопка разговора")) {
         const std::string current = binding_talk_key ? std::string(BbSettings::MenuText("Press a key or mouse button...", "Нажмите кнопку..."))
                                                      : BbVoice::KeyName(s.voice_talk_key);
-        if (ImGui::Button((current + "###talk_key").c_str())) binding_talk_key = true;
+        if (ImGui::Button((current + "###talk_key").c_str())) {
+            binding_talk_key = true;
+            binding_menu_key = false;
+        }
         ImGui::SameLine();
         ImGui::TextUnformatted(label);
         Hint(BbSettings::MenuText("Press it, then the key or mouse button you want to hold while talking. Esc keeps the old one.",
@@ -2152,6 +2425,141 @@ const char* TabTitle(int tab) {
     }
 }
 
+void EngineLookSection() {
+    auto& s = BbSettings::Get();
+    Section("Engine", "Движок");
+    if (const char* label = Item("Texture filtering", "Фильтрация текстур")) {
+        const char* names[] = {"16x", "8x", "4x", "2x", BbSettings::MenuText("Game's own", "Как в игре")};
+        static_assert(std::size(names) == std::size(BbSettings::AnisoChoices));
+        Choice(label, s.aniso, BbSettings::AnisoChoices, names);
+        Hint(WithSavedNote(BbSettings::MenuText(
+            "Anisotropic filtering forced on the game's textures: ground and walls seen at an angle stay sharp. Lower values "
+            "cost a little less GPU time; Game's own leaves the game's filtering as it is.",
+            "Анизотропная фильтрация для текстур игры: земля и стены под углом остаются чёткими. Меньшие значения чуть "
+            "легче для GPU; «Как в игре» оставляет фильтрацию игры.")).c_str());
+    }
+    if (const char* label = Item("Steady sunlight color", "Ровный цвет солнечного света")) {
+        Checkbox(label, s.volumetric_steady);
+        Hint(WithSavedNote(BbSettings::MenuText(
+            "Keeps the sunlight fog's color steady: it ignores the game's default white light and fades to new colors, so "
+            "it does not flicker as the camera moves. Off: the original color. Needs Volumetric sunlight on.",
+            "Держит цвет солнечного тумана ровным: белый свет игры по умолчанию не учитывается, новые цвета появляются "
+            "плавно, без мерцания при движении камеры. Выкл.: исходный цвет. Нужен объёмный солнечный свет.")).c_str());
+    }
+    if (const char* label = Item("Steady lamp fog", "Ровный туман ламп")) {
+        Checkbox(label, s.point_fog_steady);
+        Hint(WithSavedNote(BbSettings::MenuText(
+            "Keeps each lamp's fog on after the game stops listing the lamp, with slow fades, so it does not flicker as the "
+            "camera moves. Off: the original fog, from the first 64 lights the game lists. Needs Fog around lamps on.",
+            "Туман лампы остаётся и после того, как игра перестала её перечислять, с плавным угасанием, без мерцания при "
+            "движении камеры. Выкл.: исходный туман первых 64 источников игры. Нужен туман вокруг ламп.")).c_str());
+    }
+    if (const char* label = Item("No motion blur smear with upscalers", "Без размытия движения при апскейлере")) {
+        static int last_on = 0;
+        const int now = s.upscaler_no_blur.load(std::memory_order_relaxed);
+        if (now > 0) last_on = now;
+        bool held = now != 0;
+        if (ImGui::Checkbox(label, &held)) {
+            Store(s.upscaler_no_blur, BbSettings::NoBlurAfterToggle(now, held, last_on), true);
+        }
+        Hint(WithSavedNote(BbSettings::MenuText(
+            "With an upscaler at an output other than 1920x1080 the game's motion blur is left out: the upscaler would "
+            "smear it over the whole picture. The Motion blur setting is not changed.",
+            "С апскейлером при выводе не 1920x1080 размытие движения игры не рисуется: апскейлер размазал бы его по всей "
+            "картинке. Настройка размытия движения не меняется.")).c_str());
+    }
+}
+
+void EngineDisplaySection() {
+    auto& s = BbSettings::Get();
+    Section("Performance", "Производительность");
+    if (const char* label = Item("Frame rate in the background", "Частота кадров в фоне")) {
+        const char* names[] = {"10 FPS", "15 FPS", "30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "240 FPS",
+                               BbSettings::MenuText("No limit", "Без ограничения")};
+        static_assert(std::size(names) == std::size(BbSettings::BackgroundFpsChoices));
+        Choice(label, s.background_fps, BbSettings::BackgroundFpsChoices, names);
+        Hint(WithSavedNote(BbSettings::MenuText(
+            "The frame-rate limit while the game window is in the background or minimized, to save power and heat. Online "
+            "play is never limited.",
+            "Ограничение частоты кадров, пока окно игры в фоне или свёрнуто, ради тишины и меньшего нагрева. Сетевая игра "
+            "не ограничивается.")).c_str());
+    }
+    if (const char* label = Item("Presentation mode", "Режим показа кадров")) {
+        static constexpr int values[] = {BbSettings::PresentMailbox, BbSettings::PresentFifo,
+                                         BbSettings::PresentFifoRelaxed, BbSettings::PresentImmediate};
+        const char* names[] = {"Mailbox",
+                               BbSettings::MenuText("VSync (FIFO)", "Вертикальная синхронизация (FIFO)"),
+                               BbSettings::MenuText("VSync, tears when late (FIFO relaxed)",
+                                                    "Синхронизация, разрыв при опоздании (FIFO relaxed)"),
+                               BbSettings::MenuText("Immediate (tearing)", "Сразу (с разрывами)")};
+        static_assert(std::size(names) == std::size(values));
+        Choice(label, s.present_mode, values, names);
+        Hint(WithSavedNote(BbSettings::MenuText(
+            "How finished frames reach the display. The window's swapchain is made again at the next frame, as after a "
+            "resize; a mode the display does not offer falls back to one it does.",
+            "Как готовые кадры попадают на экран. Цепочка показа окна создаётся заново на следующем кадре, как после "
+            "изменения размера; режим, которого нет у дисплея, заменяется доступным.")).c_str());
+    }
+    if (const char* label = Item("Low latency", "Низкая задержка")) {
+        Checkbox(label, s.low_latency);
+        Hint(WithSavedNote(BbSettings::MenuText(
+            "Less input lag: the game no longer prepares its next frame while the GPU draws the last one, at most one frame "
+            "waits to be shown, and a frame counts as shown only after it is. Can lower the frame rate. A change takes "
+            "effect at the next flip.",
+            "Меньше задержка ввода: игра не готовит следующий кадр, пока GPU рисует предыдущий, в очереди не больше "
+            "одного кадра, и кадр считается показанным только после показа. Может снизить частоту кадров. Изменение "
+            "действует со следующего кадра.")).c_str());
+    }
+}
+
+void RtTuningSection() {
+    auto& s = BbSettings::Get();
+    Section("Ray tracing tuning");
+    const auto slider = [&](const char* english, std::atomic<int>& value, int lo, int hi, const char* hint) {
+        if (const char* label = Item(english)) {
+            int v = value.load(std::memory_order_relaxed);
+            if (ImGui::SliderInt(label, &v, lo, hi, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+                Store(value, v, true);
+            }
+            Hint(WithRunOnlyNote(BbSettings::MenuText(hint)).c_str());
+        }
+    };
+    slider("Scene memory (MB)", s.rt_scene_mb, BbSettings::RtSceneMbMin, BbSettings::RtSceneMbMax,
+           "LANTERN_RT_SCENE_MB: the cap on ray tracing scene memory. Lowering it frees meshes at the end of the frame.");
+    slider("Sun rays a pixel", s.rt_shadow_rays, 1, BbSettings::RtShadowRaysMax,
+           "LANTERN_RT_SHADOW_RAYS: sun shadow rays traced for each pixel.");
+    slider("New-entry budget (us)", s.rt_new_budget_us, 0, 5000,
+           "LANTERN_RT_NEW_BUDGET: time a frame may spend making new scene meshes; 0 turns the budget off.");
+    const auto toggle = [&](const char* english, std::atomic<bool>& value, const char* hint) {
+        if (const char* label = Item(english)) {
+            Checkbox(label, value);
+            Hint(WithRunOnlyNote(BbSettings::MenuText(hint)).c_str());
+        }
+    };
+    toggle("Camera map", s.rt_camera_map, "LANTERN_RT_CAMERA_MAP: cameras found through a map instead of a linear search. Switches at the end of the frame.");
+    toggle("Keep previous", s.rt_keep_previous,
+           "LANTERN_RT_KEEP_PREVIOUS: a mesh over budget keeps its last BLAS for up to 4 frames.");
+    toggle("Eviction hold", s.rt_evict_hold,
+           "LANTERN_RT_EVICT_HOLD: above 7/8 of the scene memory, meshes seen in the last 90 frames are spared.");
+    toggle("Rigid motion", s.rt_rigid,
+           "LANTERN_RT_RIGID: a mesh whose bones moved is captured again and refit. Turning it off rebuilds the meshes it "
+           "marked.");
+    toggle("Bounce motion", s.rt_bounce_motion,
+           "LANTERN_RT_BOUNCE_MOTION: the bounce history follows object motion. A change starts the history again.");
+    toggle("Game lights", s.rt_game_lights,
+           "LANTERN_RT_GAME_LIGHTS: ray traced lamps also read the game's light list. Needs ray tracing on at the start.");
+    const auto saved_toggle = [&](const char* english, const char* russian, std::atomic<bool>& value,
+                                  const char* hint, const char* hint_ru) {
+        if (const char* label = Item(english, russian)) {
+            Checkbox(label, value);
+            Hint(WithSavedNote(BbSettings::MenuText(hint, hint_ru)).c_str());
+        }
+    };
+    saved_toggle("Reflection sun light", "Солнце в отражениях", s.rt_reflections_sun,
+                 "LANTERN_RT_REFLECTIONS_SUN: reflected points off the screen are lit by the sun with a shadow ray.",
+                 "LANTERN_RT_REFLECTIONS_SUN: отражённые точки за пределами экрана освещаются солнцем с лучом тени.");
+}
+
 void DrawTab(int tab) {
     tab_title = TabTitle(tab);
     ImGui::PushID(tab);
@@ -2166,9 +2574,11 @@ void DrawTab(int tab) {
     case TabDisplay:
         OutputSection();
         HdrSection();
+        EngineDisplaySection();
         break;
     case TabPicture:
         PictureSection();
+        EngineLookSection();
         EffectsSection();
         break;
     case TabGameplay:
@@ -2182,9 +2592,11 @@ void DrawTab(int tab) {
         break;
     case TabSteps:
         StepsSection();
+        RtTuningSection();
         break;
     default:
         FpsSection();
+        MenuKeySection();
         break;
     }
     section_title = nullptr;
@@ -2218,9 +2630,15 @@ void Menu() {
     ImGui::SetNextWindowSize(ImVec2(640.0f * base_scale, std::min(max_height, 820.0f * base_scale)),
                              ImGuiCond_Appearing);
     bool keep_open = true;
+    const char* title = BbSettings::MenuText("Bloodborne - Graphics  (Insert / L3+R3)###bbport_settings",
+                                             "Bloodborne — настройки  (Insert / L3+R3)###bbport_settings");
+    std::string keyed_title;
+    if (CurrentMenuKey().resolved.scancode != BbMenuKey::kInsert) {
+        keyed_title = WithMenuKey(title);
+        title = keyed_title.c_str();
+    }
     if (!ImGui::Begin(
-            BbSettings::MenuText("Bloodborne - Graphics  (Insert / L3+R3)###bbport_settings",
-                                 "Bloodborne — настройки  (Insert / L3+R3)###bbport_settings"),
+            title,
             &keep_open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
         ImGui::End();
         return;
@@ -2304,28 +2722,13 @@ void Menu() {
     }
 
     const float footer_top = ImGui::GetCursorPosY();
-    bool restart =
-        s.object_motion != s.startup_object_motion || s.model_lod != s.startup_model_lod ||
-        s.live_resolution != s.startup_live_resolution || s.hdr != s.startup_hdr ||
-        s.graphics_motion_blur_quality != s.startup_motion_blur_quality ||
-        s.graphics_ao_quality != s.startup_ao_quality ||
-        s.graphics_shadow_resolution != s.startup_shadow_resolution ||
-        s.graphics_local_shadow_resolution != s.startup_local_shadow_resolution ||
-        BbSettings::FrameGenNeedsRestart(s.frame_gen, s.startup_frame_gen, s.fsr_fg_running) ||
-        BbSettings::ResolutionNeedsRestart();
-    for (int e = 0; e < BbSettings::EffectCount; ++e) {
-        restart |= BbSettings::EffectChangeNeedsRestart(e, s.effects[e], s.startup_effects[e]);
-    }
-    restart |= Vulkan::OptiScaler::Detect().loaded &&
-               (s.optiscaler_compat != s.startup_optiscaler.compat ||
-                s.optiscaler_ngx_lock != s.startup_optiscaler.ngx_lock ||
-                s.optiscaler_clean_thread != s.startup_optiscaler.clean_thread ||
-                s.optiscaler_sync_submit != s.startup_optiscaler.sync_submit);
-    if (restart) {
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s",
-                           BbSettings::MenuText("Changes apply after restarting the game",
-                                                "Изменения применятся после перезапуска игры"));
-        ImGui::SameLine();
+    const std::uint64_t restart_rows = BbSettings::RestartRows(Vulkan::OptiScaler::Detect().loaded);
+    if (restart_rows != 0) {
+        const std::string rows = std::string(BbSettings::MenuText("Restart needed for: ", "Нужен перезапуск: ")) +
+                                 BbSettings::RestartRowList(restart_rows);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.3f, 1.0f));
+        ImGui::TextWrapped("%s", rows.c_str());
+        ImGui::PopStyleColor();
         if (ImGui::Button(
                 BbSettings::MenuText("Apply and restart game", "Применить и перезапустить игру"))) {
             BbSettings::Save();
@@ -2631,7 +3034,7 @@ void Announcement() {
 
 void FpsCounter() {
     const auto& s = BbSettings::Get();
-    char text[192];
+    char text[192 + BbEngine::ClockLine::kTextSize + BbEngine::VramLine::kTextSize];
     int n = 0;
     if (s.show_fps_rate) {
         const float game = s.frame_gen_game_fps.load(), shown = s.frame_gen_shown_fps.load();
@@ -2661,6 +3064,40 @@ void FpsCounter() {
         if (s.show_fps_gpu && use.gpu >= 0.0f) {
             n += std::snprintf(text + n, sizeof(text) - n, "%sGPU %.0f%%", n ? "  " : "", use.gpu);
         }
+    }
+    static char clock_line[BbEngine::ClockLine::kTextSize] = "";
+    static BbEngine::VramLine::Clock clock_reading;
+    if (s.show_fps_clock) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (BbEngine::VramLine::Due(clock_reading, std::int64_t(ms))) {
+            BbEngine::ClockLine::FormatNow(clock_line, sizeof(clock_line), std::time(nullptr));
+        }
+        if (clock_line[0] && n < int(sizeof(text))) {
+            n += std::snprintf(text + n, sizeof(text) - n, "%s%s", n ? "  " : "", clock_line);
+        }
+    } else {
+        clock_reading = {};
+        clock_line[0] = '\0';
+    }
+    static char vram_line[BbEngine::VramLine::kTextSize] = "";
+    static BbEngine::VramLine::Clock vram_clock;
+    if (s.show_fps_vram) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (BbEngine::VramLine::Due(vram_clock, std::int64_t(ms))) {
+            u64 vram = 0, cache = 0, shared = 0;
+            vram_line[0] = '\0';
+            if (Vulkan::VideoMemoryGlance(vram, cache, shared)) {
+                BbEngine::VramLine::Format(vram_line, sizeof(vram_line), vram, cache, shared);
+            }
+        }
+        if (vram_line[0] && n < int(sizeof(text))) {
+            n += std::snprintf(text + n, sizeof(text) - n, "%s%s", n ? "\n" : "", vram_line);
+        }
+    } else {
+        vram_clock = {};
+        vram_line[0] = '\0';
     }
     if (n == 0) {
         return;
@@ -2871,6 +3308,121 @@ void PortraitToast() {
     const float px = ImGui::GetFontSize() * 1.1f;
     const ImVec2 t = font->CalcTextSizeA(px, FLT_MAX, 0.0f, text);
     draw->AddText(font, px, ImVec2(a.x + (size - t.x) * 0.5f, a.y + size + 8.0f * k), IM_COL32(226, 216, 192, 255), text);
+}
+
+ImU32 Faded(int r, int g, int b, int a, float opacity) {
+    return IM_COL32(r, g, b, int(float(a) * opacity));
+}
+
+ImU32 GradeColour(BbEngine::TrophyBook::Grade grade, float opacity) {
+    switch (grade) {
+    case BbEngine::TrophyBook::Grade::Platinum: return Faded(0xB9, 0xD3, 0xEE, 255, opacity);
+    case BbEngine::TrophyBook::Grade::Gold: return Faded(0xE3, 0xB3, 0x41, 255, opacity);
+    case BbEngine::TrophyBook::Grade::Silver: return Faded(0xC4, 0xC8, 0xD0, 255, opacity);
+    default: return Faded(0xC8, 0x84, 0x4B, 255, opacity);
+    }
+}
+
+void Cup(ImDrawList* draw, ImVec2 centre, float size, ImU32 colour) {
+    const float w = size * 0.62f, top = centre.y - size * 0.42f, bowl = size * 0.46f;
+    draw->AddRectFilled(ImVec2(centre.x - w * 0.5f, top), ImVec2(centre.x + w * 0.5f, top + bowl * 0.45f), colour);
+    draw->AddCircleFilled(ImVec2(centre.x, top + bowl * 0.45f), w * 0.5f, colour, 20);
+    draw->AddCircle(ImVec2(centre.x - w * 0.5f, top + bowl * 0.38f), size * 0.13f, colour, 12, size * 0.07f);
+    draw->AddCircle(ImVec2(centre.x + w * 0.5f, top + bowl * 0.38f), size * 0.13f, colour, 12, size * 0.07f);
+    draw->AddRectFilled(ImVec2(centre.x - size * 0.06f, top + bowl), ImVec2(centre.x + size * 0.06f, top + bowl + size * 0.2f), colour);
+    draw->AddRectFilled(ImVec2(centre.x - size * 0.24f, top + bowl + size * 0.2f), ImVec2(centre.x + size * 0.24f, top + bowl + size * 0.3f),
+                        colour, size * 0.03f);
+}
+
+std::string Ellipsized(ImFont* font, float px, const char* text, float width) {
+    std::string out = text;
+    if (font->CalcTextSizeA(px, FLT_MAX, 0.0f, out.c_str()).x <= width) return out;
+    while (!out.empty()) {
+        do out.pop_back();
+        while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80);
+        if (!out.empty()) out.pop_back();
+        if (font->CalcTextSizeA(px, FLT_MAX, 0.0f, (out + "\xE2\x80\xA6").c_str()).x <= width) return out + "\xE2\x80\xA6";
+    }
+    return out;
+}
+
+ImTextureData* TrophyIconTexture(int id, const BbEngine::Trophies::Icon& icon) {
+    static std::map<int, std::pair<const BbEngine::Trophies::Icon*, ImTextureData*>> cache;
+    auto& entry = cache[id];
+    if (entry.second && entry.first == &icon) return entry.second;
+    if (icon.rgba.size() != std::size_t(icon.width) * std::size_t(icon.height)) return nullptr;
+    if (!entry.second) {
+        entry.second = IM_NEW(ImTextureData)();
+        entry.second->Create(ImTextureFormat_RGBA32, icon.width, icon.height);
+        ImGui::RegisterUserTexture(entry.second);
+    } else if (entry.second->Width != icon.width || entry.second->Height != icon.height || entry.second->Status != ImTextureStatus_OK) {
+        return entry.second->Status == ImTextureStatus_OK ? nullptr : entry.second;
+    } else {
+        const ImTextureRect all{0, 0, std::uint16_t(icon.width), std::uint16_t(icon.height)};
+        entry.second->Updates.push_back(all);
+        entry.second->UpdateRect = all;
+        entry.second->SetStatus(ImTextureStatus_WantUpdates);
+    }
+    std::memcpy(entry.second->GetPixels(), icon.rgba.data(), icon.rgba.size() * 4);
+    entry.first = &icon;
+    return entry.second;
+}
+
+void TrophyToast() {
+    const auto shown = BbEngine::Trophies::CurrentToast(std::chrono::steady_clock::now());
+    if (!shown || !shown->trophy || shown->opacity <= 0.0f) return;
+    using BbEngine::Trophies::Corner;
+    const float k = base_scale, o = shown->opacity;
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    ImFont* font = name_font ? name_font : ImGui::GetFont();
+    const std::string name_text(shown->name);
+    const std::string earned_text(shown->earned);
+    const char* name = name_text.c_str();
+    const char* earned = earned_text.c_str();
+    const float name_px = 17.0f * k, earned_px = 13.5f * k, tile = 46.0f * k, cup = 15.0f * k;
+    const std::string title = Ellipsized(font, name_px, name, 330.0f * k);
+    const ImVec2 name_size = font->CalcTextSizeA(name_px, FLT_MAX, 0.0f, title.c_str());
+    const ImVec2 earned_size = font->CalcTextSizeA(earned_px, FLT_MAX, 0.0f, earned);
+    const float text_w = std::max(cup + 7.0f * k + name_size.x, earned_size.x);
+    const float width = std::max(9.0f * k + tile + 14.0f * k + text_w + 26.0f * k, 380.0f * k);
+    const float height = std::max(tile, name_size.y + 2.0f * k + earned_size.y) + 18.0f * k;
+    const float edge = 30.0f * k;
+    const bool right = shown->corner == Corner::TopRight || shown->corner == Corner::BottomRight;
+    const bool bottom = shown->corner == Corner::BottomLeft || shown->corner == Corner::BottomRight;
+    const float x = (right ? viewport->WorkPos.x + viewport->WorkSize.x - width - edge : viewport->WorkPos.x + edge) + shown->slide * k;
+    const float y = bottom ? viewport->WorkPos.y + viewport->WorkSize.y - height - edge : viewport->WorkPos.y + edge;
+    const ImVec2 a(x, y), b(x + width, y + height);
+    for (int i = 4; i >= 1; --i) {
+        const float spread = float(i) * 3.5f * k;
+        draw->AddRectFilled(ImVec2(a.x - spread, a.y - spread + 2.0f * k), ImVec2(b.x + spread, b.y + spread + 2.0f * k),
+                            Faded(0, 0, 0, 0x99 / (i + 2), o), 3.0f * k + spread);
+    }
+    const float mid = a.y + height * 0.45f;
+    draw->AddRectFilledMultiColor(a, ImVec2(b.x, mid), Faded(0x4A, 0x4D, 0x52, 0xEE, o), Faded(0x4A, 0x4D, 0x52, 0xEE, o),
+                                  Faded(0x2C, 0x2E, 0x32, 0xEE, o), Faded(0x2C, 0x2E, 0x32, 0xEE, o));
+    draw->AddRectFilledMultiColor(ImVec2(a.x, mid), b, Faded(0x2C, 0x2E, 0x32, 0xEE, o), Faded(0x2C, 0x2E, 0x32, 0xEE, o),
+                                  Faded(0x1C, 0x1D, 0x20, 0xF2, o), Faded(0x1C, 0x1D, 0x20, 0xF2, o));
+    draw->AddRect(a, b, Faded(0xC8, 0xCC, 0xD2, 0x66, o), 3.0f * k, 0, 1.0f * k);
+    const ImVec2 ta(a.x + 9.0f * k, a.y + (height - tile) * 0.5f), tb(ta.x + tile, ta.y + tile);
+    draw->AddRectFilledMultiColor(ta, tb, Faded(0x5A, 0x5D, 0x62, 255, o), Faded(0x5A, 0x5D, 0x62, 255, o), Faded(0x33, 0x35, 0x39, 255, o),
+                                  Faded(0x33, 0x35, 0x39, 255, o));
+    draw->AddRect(ta, tb, Faded(0xFF, 0xFF, 0xFF, 0x50, o), 2.0f * k, 0, 1.0f * k);
+    if (ImTextureData* picture = shown->icon ? TrophyIconTexture(shown->trophy->id, *shown->icon) : nullptr) {
+        const float w = float(shown->icon->width), h = float(shown->icon->height);
+        const float side = std::min(w, h);
+        const ImVec2 uv0((w - side) * 0.5f / w, (h - side) * 0.5f / h), uv1(1.0f - uv0.x, 1.0f - uv0.y);
+        draw->AddRectFilled(ta, tb, Faded(0, 0, 0, 255, o));
+        draw->AddImage(picture->GetTexRef(), ImVec2(ta.x + 1.0f * k, ta.y + 1.0f * k), ImVec2(tb.x - 1.0f * k, tb.y - 1.0f * k), uv0, uv1,
+                       Faded(255, 255, 255, 255, o));
+    } else {
+        Cup(draw, ImVec2((ta.x + tb.x) * 0.5f, (ta.y + tb.y) * 0.5f), 24.0f * k, Faded(0xF2, 0xF2, 0xF2, 255, o));
+    }
+    const float tx = tb.x + 14.0f * k;
+    const float ty = a.y + (height - (name_size.y + 2.0f * k + earned_size.y)) * 0.5f;
+    Cup(draw, ImVec2(tx + cup * 0.5f, ty + name_size.y * 0.5f + 1.0f * k), cup, GradeColour(shown->trophy->grade, o));
+    draw->AddText(font, name_px, ImVec2(tx + cup + 7.0f * k, ty), Faded(0xF4, 0xF4, 0xF4, 255, o), title.c_str());
+    draw->AddText(font, earned_px, ImVec2(tx, ty + name_size.y + 2.0f * k), Faded(0xC9, 0xCB, 0xCF, 255, o), earned);
 }
 
 void SpectatorBanner() {
@@ -3123,6 +3675,30 @@ static OverlayKeys MenuKeys() {
     return keys;
 }
 
+std::optional<std::string> SystemFontFor(const std::string& language) {
+#ifdef _WIN32
+    const char* root = std::getenv("SystemRoot");
+    const std::filesystem::path folder = std::filesystem::path(root && *root ? root : "C:\\Windows") / "Fonts";
+    const std::vector<const char*> names = language == "ja"      ? std::vector<const char*>{"YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"}
+                                         : language == "ko"      ? std::vector<const char*>{"malgun.ttf", "gulim.ttc"}
+                                         : language == "zh-TW"   ? std::vector<const char*>{"msjh.ttc", "mingliu.ttc"}
+                                         : language == "zh-CN"   ? std::vector<const char*>{"msyh.ttc", "simsun.ttc"}
+                                                                 : std::vector<const char*>{};
+#else
+    const std::filesystem::path folder = "/usr/share/fonts";
+    const std::vector<const char*> names = language == "ja" || language == "ko" || language == "zh-TW" || language == "zh-CN"
+                                               ? std::vector<const char*>{"opentype/noto/NotoSansCJK-Regular.ttc", "noto-cjk/NotoSansCJK-Regular.ttc",
+                                                                          "google-noto-cjk/NotoSansCJK-Regular.ttc", "OTF/NotoSansCJK-Regular.ttc"}
+                                               : std::vector<const char*>{};
+#endif
+    for (const char* name : names) {
+        std::error_code error;
+        const std::filesystem::path file = folder / name;
+        if (std::filesystem::is_regular_file(file, error)) return file.string();
+    }
+    return std::nullopt;
+}
+
 void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) {
     BbRoom::SetWarpRequests(BbSettings::Get().coop_warp_requests);
     BbRoom::SetOpenRoom(BbSettings::Get().coop_open_room);
@@ -3165,6 +3741,11 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
                                    &name_fallback);
     io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(bb_font_cjk), int(bb_font_cjk_end - bb_font_cjk), 18.0f,
                                    &cjk_config);
+    if (const std::optional<std::string> system = SystemFontFor(BbSettings::SavedValue("launcher_language", "en"))) {
+        ImFontConfig system_config;
+        system_config.MergeMode = true;
+        io.Fonts->AddFontFromFileTTF(system->c_str(), 18.0f, &system_config);
+    }
 
     const vk::Instance vk_instance = instance.GetInstance();
     ImGui_ImplVulkan_LoadFunctions(
@@ -3198,9 +3779,17 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
         return;
     }
     initialized = true;
-    std::printf("Overlay: menu ready (%s)\n", MenuKeys() == OverlayKeys::Both     ? "Insert or L3+R3"
-                                             : MenuKeys() == OverlayKeys::Insert ? "Insert; L3+R3 off"
-                                                                                 : "shortcuts off");
+    const MenuKeyNow& key = CurrentMenuKey();
+    if (MenuKeys() == OverlayKeys::Off) {
+        std::printf("Overlay: menu ready (shortcuts off)\n");
+    } else {
+        std::printf("Overlay: menu ready (%s%s)\n", key.shown.c_str(),
+                    MenuKeys() == OverlayKeys::Both ? " or L3+R3" : "; L3+R3 off");
+    }
+    if (key.resolved.verdict != BbMenuKey::Verdict::Usable) {
+        std::printf("Overlay: menu_key '%s' cannot open the menu (%s); Insert opens it\n", key.asked.c_str(),
+                    MenuKeyReason(key.resolved.verdict));
+    }
 }
 
 void UpdateTextInput(SDL_Window* window) {
@@ -3237,6 +3826,24 @@ bool HandleEvent(const SDL_Event& event) {
             BbSettings::Save();
             return true;
         }
+        if (binding_menu_key && down && !event.key.repeat) {
+            binding_menu_key = false;
+            if (is_open) {
+                if (event.key.key != SDLK_ESCAPE) {
+                    const BbMenuKey::Resolved picked =
+                        BbMenuKey::ResolveScancode(int(event.key.scancode), TalkKeyForMenu());
+                    const std::string name = BbMenuKey::StorableName(picked.asked);
+                    if (picked.verdict == BbMenuKey::Verdict::Usable && !name.empty()) {
+                        BbSettings::SetMenuKeyName(name);
+                        BbSettings::Save();
+                    } else {
+                        menu_key_refused = name.empty() ? BbMenuKey::Verdict::Unknown : picked.verdict;
+                        menu_key_refused_name = name.empty() ? std::to_string(int(event.key.scancode)) : name;
+                    }
+                }
+                return true;
+            }
+        }
         if (!is_open && down && !event.key.repeat && event.key.key == SDLK_F2) {
             coop_open = !coop_open;
             coop_armed.clear();
@@ -3253,10 +3860,13 @@ bool HandleEvent(const SDL_Event& event) {
             }
             return true;
         }
+        const bool menu_key_down =
+            BbMenuKey::TogglesMenu(CurrentMenuKey().resolved.scancode, int(event.key.scancode),
+                                   event.key.key == SDLK_INSERT, is_open, io.WantTextInput);
         if (down && !event.key.repeat &&
-            ((event.key.key == SDLK_INSERT && (is_open || MenuKeys() != OverlayKeys::Off)) ||
+            ((menu_key_down && (is_open || MenuKeys() != OverlayKeys::Off)) ||
              (is_open && event.key.key == SDLK_ESCAPE && !io.WantTextInput))) {
-            SetOpen(event.key.key == SDLK_INSERT ? !is_open : false);
+            SetOpen(menu_key_down ? !is_open : false);
             return true;
         }
         if (!is_open) {
@@ -3365,7 +3975,8 @@ bool HandleEvent(const SDL_Event& event) {
 
 bool Visible() {
     return initialized && (menu_open || prompt_active || BbSettings::Get().show_fps || CompileNoteActive() || RelayNoteActive() || RefusalNoteActive() || SummonNoteActive() || AnnouncementActive() || ReconnectNoteActive() || !ShownPartyLines().empty() || coop_open ||
-                           !BbEngine::OnlineFixes::PartyRows().empty() || BbEngine::OnlineFixes::Spectating() || BbFaceShot::JustTaken());
+                           !BbEngine::OnlineFixes::PartyRows().empty() || BbEngine::OnlineFixes::Spectating() || BbFaceShot::JustTaken() ||
+                           BbEngine::Trophies::ToastPending());
 }
 
 bool MenuOpen() {
@@ -3792,6 +4403,7 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         SpectatorBanner();
         PortraitToast();
     }
+    TrophyToast();
     if (coop_open && !menu_open) {
         CoopMenu();
     }

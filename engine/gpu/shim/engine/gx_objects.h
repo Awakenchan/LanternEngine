@@ -4,6 +4,10 @@
 #include <cstdint>
 #include <unordered_map>
 
+namespace BbEngine::GxConstantHomes {
+class Table;
+}
+
 namespace BbEngine::GxObjects {
 enum Kind : std::uint8_t {
     Buffer,
@@ -122,6 +126,15 @@ struct SealedExtent {
 };
 void SealedFindAll(const std::uint64_t* addresses, const std::uint64_t* sizes, std::uint32_t count, SealedExtent* out);
 bool SealedValid(std::uint32_t id, std::uint32_t generation);
+bool SealedDescribe(std::uint32_t id, std::uint32_t generation, std::uint64_t* base, std::uint64_t* bytes);
+bool BufferHandlesOn();
+std::uint64_t BufferHandle(std::uint64_t holder);
+bool ConstantHomesOn();
+std::uint32_t HomeHandle(std::uint64_t holder);
+GxConstantHomes::Table* HomesTable();
+void HomesCopyWindow(std::uint64_t address, std::uint64_t size);
+void NoteHomesUnmap(std::uint64_t address, std::uint64_t size);
+std::uint64_t SealsRefreshed();
 void NoteCpuWrite(std::uint64_t address, std::uint64_t size, std::uint8_t retired_by);
 void NoteGpuWrite(std::uint64_t address, std::uint64_t size);
 bool SealedAt(std::uint64_t address);

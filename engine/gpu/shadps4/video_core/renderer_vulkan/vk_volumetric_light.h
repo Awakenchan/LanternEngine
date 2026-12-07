@@ -30,6 +30,11 @@ public:
     void Scene(VideoCore::ImageId color);
     void AddPointLights(const u32* constants, const u32* lights, u32 count);
     void SetCamera(const LampFog::Camera& camera) { fog_camera = camera; }
+    void SetTracedScene(bool replace, vk::AccelerationStructureKHR scene, u32 generation) {
+        traced_replace = replace;
+        traced_scene = scene;
+        traced_generation = generation;
+    }
     void Composite(VideoCore::ImageId fallback = {}, const char* where = "HDR post");
 
 private:
@@ -51,14 +56,20 @@ private:
     VideoCore::TextureCache& texture_cache;
     Runtime& runtime;
     SceneTargets& scene_targets;
-    Pass integrate, repair, tint, filter, composite, point, point_falloff;
+    Pass integrate, repair, tint, filter, composite, point, point_falloff, point_traced;
+    bool point_traced_ready = false;
+    bool traced_replace = false;
+    bool traced_logged = false;
+    vk::AccelerationStructureKHR traced_scene{};
+    u32 traced_generation = 0;
+    u32 traced_tried = ~0u;
     bool point_falloff_ready = false;
     std::unique_ptr<VideoCore::Buffer> tint_state;
     std::chrono::steady_clock::time_point tint_time{};
     std::unique_ptr<VideoCore::Buffer> fog_data;
     std::array<u32, 16> fog_matrix{};
     LampFog::FrameLights fog_lights;
-    bool fog_mode_logged = false;
+    int fog_mode_logged = -1;
     LampFog::Memory fog_memory;
     LampFog::Camera fog_camera;
     std::chrono::steady_clock::time_point fog_memory_time{};

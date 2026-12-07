@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/path_util.h"
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/frontend/opcodes.h"
@@ -32,11 +33,11 @@ static_assert(std::is_trivially_copyable_v<Profile>);
 
 /// BB_SHADER_CAPTURE_DIR, else "shaders" beside the session log (BB_LOG_FILE), else logs\shaders.
 std::filesystem::path CaptureDir() {
-    if (const char* dir = std::getenv("BB_SHADER_CAPTURE_DIR"); dir && dir[0]) {
+    if (std::filesystem::path dir = Common::FS::EnvPath("BB_SHADER_CAPTURE_DIR"); !dir.empty()) {
         return dir;
     }
-    if (const char* log = std::getenv("BB_LOG_FILE"); log && log[0]) {
-        return std::filesystem::path(log).parent_path() / "shaders";
+    if (const std::filesystem::path log = Common::FS::EnvPath("BB_LOG_FILE"); !log.empty()) {
+        return log.parent_path() / "shaders";
     }
     return std::filesystem::path("logs") / "shaders";
 }

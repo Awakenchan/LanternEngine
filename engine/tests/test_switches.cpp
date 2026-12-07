@@ -128,6 +128,7 @@ void FrameStatsEverywhere() {
     const auto& s = Load(env);
     Expect(!s.frame_stats, "BB_FRAME_STATS=0 is off in the switches object");
     Expect(!BbEngine::VertexCensus::On(), "vertex census reads it as off");
+    Expect(!Lantern::DrawDiag(), "the draw diagnostics read it as off");
     Expect(!LanternPacingStats::Enabled(), "pacing stats read it as off");
     Expect(!BbStats::enabled, "BbStats reads it as off");
     Expect(!Shader::CompileStats::Enabled(), "compile stats read it as off");
@@ -136,12 +137,48 @@ void FrameStatsEverywhere() {
     Expect(lantern_switch_c(LANTERN_SW_ID_frame_stats) == 0, "the C reader reads it as off");
     env.vars = {{"BB_FRAME_STATS", "1"}};
     Load(env);
-    Expect(BbEngine::VertexCensus::On() && LanternPacingStats::Enabled() && BbStats::enabled &&
-               Shader::CompileStats::Enabled() && BbEngine::PipeCensus::On(),
-           "BB_FRAME_STATS=1 is on at every reader");
+    Expect(LanternPacingStats::Enabled() && BbStats::enabled && Shader::CompileStats::Enabled() &&
+               BbEngine::PipeCensus::On(),
+           "BB_FRAME_STATS=1 is on at every reader of the cheap report lines");
+    Expect(!BbEngine::VertexCensus::On() && !Lantern::DrawDiag(),
+           "BB_FRAME_STATS=1 alone leaves the per-draw diagnostics off");
     Expect(lantern_switch_c(LANTERN_SW_ID_frame_stats) == 1, "the C reader reads 1");
     env.vars = {{"BB_FRAME_STATS", "y"}};
     Expect(!Load(env).frame_stats, "BB_FRAME_STATS=y is not understood and takes the default");
+}
+
+void DrawDiagSplit() {
+    const auto& row = Lantern::Row(Lantern::SwitchId::draw_diag);
+    Expect(row.name == "BB_DRAW_DIAG" && row.kind == Lantern::SwitchKind::Bool && row.def == "0" && !row.step &&
+               row.live == Lantern::Liveness::StartOnly,
+           "BB_DRAW_DIAG is a start-only Bool row, off by default");
+    FakeEnv env;
+    Load(env);
+    Expect(!Lantern::Switches::Get().draw_diag && !Lantern::DrawDiag() && !BbEngine::VertexCensus::On(),
+           "unset, the draw diagnostics are off");
+    env.vars = {{"BB_DRAW_DIAG", "1"}};
+    Load(env);
+    Expect(Lantern::Switches::Get().draw_diag && !Lantern::DrawDiag() && !BbEngine::VertexCensus::On(),
+           "BB_DRAW_DIAG=1 without BB_FRAME_STATS has no report to feed and stays off");
+    env.vars = {{"BB_FRAME_STATS", "1"}, {"BB_DRAW_DIAG", "1"}};
+    Load(env);
+    Expect(Lantern::DrawDiag() && BbEngine::VertexCensus::On() && BbStats::enabled && BbEngine::PipeCensus::On(),
+           "BB_FRAME_STATS=1 with BB_DRAW_DIAG=1 brings back every per-draw census");
+    env.vars = {{"BB_FRAME_STATS", "1"}};
+    Load(env, "BB_DRAW_DIAG=1\n");
+    Expect(Lantern::DrawDiag(), "BB_DRAW_DIAG=1 in lantern.ini works like the environment");
+    env.vars = {{"BB_FRAME_STATS", "1"}, {"BB_DRAW_DIAG", "0"}};
+    Load(env, "BB_DRAW_DIAG=1\n");
+    Expect(!Lantern::DrawDiag(), "BB_DRAW_DIAG=0 in the environment wins over lantern.ini");
+    env.vars = {{"BB_FRAME_STATS", "1"}, {"BB_DRAW_DIAG", "y"}};
+    Load(env);
+    Expect(!Lantern::DrawDiag(), "BB_DRAW_DIAG=y is not understood and takes the default, off");
+    env.vars = {{"LANTERN_BATCH", "1"}, {"BB_FRAME_STATS", "1"}};
+    Load(env);
+    Expect(!Lantern::DrawDiag(), "LANTERN_BATCH leaves BB_DRAW_DIAG alone");
+    Expect(Lantern::DrawDiagRule(true, true) && !Lantern::DrawDiagRule(true, false) &&
+               !Lantern::DrawDiagRule(false, true) && !Lantern::DrawDiagRule(false, false),
+           "the draw diagnostics need both switches");
 }
 
 void GroupModes() {
@@ -306,6 +343,11 @@ void SpeedDefaults() {
     Expect(s.ring_constants == Lantern::Mode::Off && s.job_lock == Lantern::Mode::Off &&
                s.job_node_cache == Lantern::Mode::Off && s.main_jobs_barrier == Lantern::Mode::Off,
            "each speed switch at 0 turns it off");
+    Expect(on.loading_unpaced && on.loading_present_limit, "fast loading screens are on with nothing set");
+    FakeEnv slow;
+    slow.vars = {{"LANTERN_LOADING_UNPACED", "0"}, {"LANTERN_LOADING_PRESENT_LIMIT", "0"}};
+    const auto& paced = Load(slow);
+    Expect(!paced.loading_unpaced && !paced.loading_present_limit, "each loading switch at 0 brings back paced loading screens");
 }
 
 void LogChannels() {
@@ -339,13 +381,14 @@ void Table() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--mutants") == 0) {
-        std::printf("1\n");
+        std::printf("1 20 21\n");
         return 0;
     }
     if (argc == 3 && std::strcmp(argv[1], "--mutant") == 0) lantern_mutant = std::atoi(argv[2]);
     ParserValues();
     Order();
     FrameStatsEverywhere();
+    DrawDiagSplit();
     GroupModes();
     StartLine();
     ReceivedLine();

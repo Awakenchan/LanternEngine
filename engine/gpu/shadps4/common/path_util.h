@@ -105,6 +105,8 @@ constexpr auto LOG_FILE = "shad_log.txt";
  */
 void SetUserPath(PathType user_path, const std::filesystem::path& new_path);
 
+[[nodiscard]] std::filesystem::path EnvPath(const char* name);
+
 /**
  * Recursively searches for an installed game by its ID.
  * Limits search depth to prevent excessive filesystem traversal.

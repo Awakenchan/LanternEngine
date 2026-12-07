@@ -22,11 +22,13 @@ scan() {
                 n = split(name, parts, /[[:space:]*&]+/)
                 fn = parts[n]
             }
-            $0 ~ ENVIRON["GX_READER_PATTERN"] { print F "|" fn }' || return 1
+            $0 ~ ENVIRON["GX_READER_PATTERN"] { print F "|" fn }
+            ENVIRON["GX_READER_BLOCK"] != "" && $0 ~ /DrawFields[(]/ { print "block|" F "|" fn }' || return 1
     done < <(find gpu/shadps4/video_core/renderer_vulkan gpu/shadps4/video_core/amdgpu gpu/shim/engine -type f -name '*.cpp' | LC_ALL=C sort)
 }
-scanned=$(scan) || fail "scan failed"
-found=$(LC_ALL=C sort -u <<< "$scanned" | grep . || true)
+scanned=$(GX_READER_BLOCK=1 scan) || fail "scan failed"
+blocks=$(sed -n 's/^block|//p' <<< "$scanned" | LC_ALL=C sort -u)
+found=$(grep -v '^block|' <<< "$scanned" | LC_ALL=C sort -u | grep . || true)
 listed=$(tr -d '\r' < "$table" | grep -vE '^[[:space:]]*$' | cut -d'|' -f1,2 | LC_ALL=C sort -u || true)
 bad=0
 while IFS= read -r line; do
@@ -39,7 +41,7 @@ while IFS= read -r line; do
 done <<< "$listed"
 while IFS='|' read -r file fn fix rest; do
     [[ -z $file ]] && continue
-    case $fix in record|carried|fallback|off|none) ;; *) echo "check-gx-readers: FAIL $file|$fn has fix '$fix'" >&2; bad=1 ;; esac
+    case $fix in record|carried|fallback|off|none) ;; block) grep -qxF "$file|$fn" <<< "$blocks" || { echo "check-gx-readers: FAIL $file|$fn is marked block but does not read DrawFields" >&2; bad=1; } ;; *) echo "check-gx-readers: FAIL $file|$fn has fix '$fix'" >&2; bad=1 ;; esac
 done < <(tr -d '\r' < "$table")
 [[ $bad == 0 ]] || exit 1
 echo "check-gx-readers: ok, $(grep -c . <<< "$found") readers listed"

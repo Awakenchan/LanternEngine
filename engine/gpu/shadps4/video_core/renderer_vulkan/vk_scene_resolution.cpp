@@ -472,6 +472,7 @@ SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
     }
     auto& entry = entries[key];
     original.scene_proxy = true;
+    BbEngine::GxTextureViews::Moved(original.view_entry);
     if (!entry) {
         entry = std::make_unique<Entry>();
         entry->source = id;

@@ -3,6 +3,7 @@
 #include "pad.h"
 #include "gpu/bbgpu.h"
 #include "host_sync.h"
+#include "gpu/shim/input/overlay_hold.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -29,7 +30,8 @@ typedef struct {
 _Static_assert(sizeof(PadControllerInfo) == 28, "PadControllerInfo is 28 bytes");
 
 static HostMutex lock = HOST_MUTEX_INIT;
-static int initialized, opened, holding_after_overlay;
+static int initialized, opened;
+static OverlayHold overlay_hold;
 static size_t reads;
 
 uint64_t pad_now_us(void) {
@@ -61,21 +63,21 @@ static void number_touches(PadData *pad) {
 }
 
 static void sample(PadData *pad) {
-    pad_host_sample(pad);
-    if (bbgpu_overlay_captures_input()) {
-        holding_after_overlay = 1;
-        return;
+    const int captured = bbgpu_overlay_captures_input();
+    pad_host_sample(pad, captured);
+    if (!captured) {
+        pad_script_record(pad);
+        pad_script_buttons(pad);
     }
-    pad_script_record(pad);
-    pad_script_buttons(pad);
-    if (holding_after_overlay) {
-        if (pad->buttons) {
-            pad->buttons = 0;
-            pad->l2 = pad->r2 = 0;
-        } else {
-            holding_after_overlay = 0;
-        }
-    }
+    const OverlayHoldChange change = overlay_hold_step(&overlay_hold, captured, pad->timestamp, &pad->buttons);
+    if (change == OVERLAY_HOLD_TAKEN) puts("Input: overlay took the input, the game reads an idle pad until it closes");
+    if (change == OVERLAY_HOLD_RELEASED)
+        printf("Input: overlay released the input, the game reads the pad again; buttons held then (%#x) pass once let go "
+               "or after 500 ms\n",
+               (unsigned)overlay_hold.latched);
+    if (captured) return;
+    pad->l2 = overlay_hold_trigger(&overlay_hold, PAD_L2, pad->l2);
+    pad->r2 = overlay_hold_trigger(&overlay_hold, PAD_R2, pad->r2);
     pad_script_overrides(pad);
     number_touches(pad);
 }

@@ -45,6 +45,7 @@
 #include <thread>
 #include <vector>
 #include <vk_mem_alloc.h>
+#include "video_core/renderer_vulkan/vk_vram_owners.h"
 
 namespace Vulkan {
 
@@ -158,6 +159,7 @@ static void GrabFace(const Instance& instance, Scheduler& scheduler, vk::Image i
     if (vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &buffer, &allocation, &info) != VK_SUCCESS) {
         return;
     }
+    Vulkan::VramOwners::Note(BbEngine::VramOwners::Owner::Presenter, instance.GetAllocator(), allocation);
     scheduler.EndRendering();
     const vk::CommandBuffer cmdbuf = scheduler.CommandBuffer();
     const vk::MemoryBarrier2 before{
@@ -184,7 +186,7 @@ static void GrabFace(const Instance& instance, Scheduler& scheduler, vk::Image i
     scheduler.DeferPriorityOperation([allocator = instance.GetAllocator(), buffer, allocation, info, w, h, bgra] {
         vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
         BbFaceShot::Deliver(static_cast<const std::uint8_t*>(info.pMappedData), w, h, w * 4, bgra);
-        vmaDestroyBuffer(allocator, buffer, allocation);
+        Vulkan::VramOwners::DestroyBuffer(allocator, buffer, allocation);
     });
 }
 
@@ -359,14 +361,14 @@ Presenter::~Presenter() {
 
     const vk::Device device = instance.GetDevice();
     for (auto& frame : present_frames) {
-        vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
+        Vulkan::VramOwners::DestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
         device.destroyImageView(frame.image_view);
         device.destroyFence(frame.present_done);
     }
     frame_gen.reset();
     for (auto& frame : generated_frames) {
         if (frame.image) {
-            vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
+            Vulkan::VramOwners::DestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
             device.destroyImageView(frame.image_view);
         }
         device.destroyFence(frame.present_done);
@@ -374,7 +376,7 @@ Presenter::~Presenter() {
     dlss_fg.reset();
     for (auto& frame : dlss_hudless_frames) {
         if (frame.image) {
-            vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
+            Vulkan::VramOwners::DestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
             device.destroyImageView(frame.image_view);
         }
     }
@@ -411,6 +413,9 @@ void Presenter::CreateHdrTarget(HdrTarget& target, vk::Extent2D extent, const ch
     const VkImageCreateInfo unsafe_image_info = static_cast<VkImageCreateInfo>(image_info);
     const VkResult result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info,
                                            &alloc_info, &image, &target.allocation, nullptr);
+    if (result == VK_SUCCESS) {
+        Vulkan::VramOwners::Note(BbEngine::VramOwners::Owner::Presenter, instance.GetAllocator(), target.allocation);
+    }
     if (result != VK_SUCCESS) [[unlikely]] {
         LOG_CRITICAL(Render_Vulkan, "Failed allocating the HDR output image with error {}",
                      vk::to_string(vk::Result{result}));
@@ -431,7 +436,7 @@ void Presenter::DestroyHdrTarget(const HdrTarget& target) {
         instance.GetDevice().destroyImageView(target.view);
     }
     if (target.image) {
-        vmaDestroyImage(instance.GetAllocator(), target.image, target.allocation);
+        Vulkan::VramOwners::DestroyImage(instance.GetAllocator(), target.image, target.allocation);
     }
 }
 
@@ -738,7 +743,7 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
         device.destroyImageView(frame->image_view);
     }
     if (frame->image) {
-        vmaDestroyImage(instance.GetAllocator(), frame->image, frame->allocation);
+        Vulkan::VramOwners::DestroyImage(instance.GetAllocator(), frame->image, frame->allocation);
     }
 
     const vk::Format format = swapchain.GetSurfaceFormat().format;
@@ -768,6 +773,9 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
 
     VkResult result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &alloc_info,
                                      &unsafe_image, &frame->allocation, nullptr);
+    if (result == VK_SUCCESS) {
+        Vulkan::VramOwners::Note(BbEngine::VramOwners::Owner::Presenter, instance.GetAllocator(), frame->allocation);
+    }
     if (result != VK_SUCCESS) [[unlikely]] {
         LOG_CRITICAL(Render_Vulkan, "Failed allocating texture with error {}",
                      vk::to_string(vk::Result{result}));
@@ -1316,9 +1324,21 @@ bool Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         return bail();
     }
     // Recreate the swapchain if the window was resized (or was minimised at the last try).
+    const bool present_choice = swapchain.PresentChoiceChanged();
+    auto& live = BbSettings::Get();
+    const bool hdr_blocked = swapchain.UsesFsrFrameGen() || live.fsr_fg_running.load(std::memory_order_relaxed) ||
+                             live.streamline_loaded.load(std::memory_order_relaxed);
+    live.hdr_live_blocked.store(hdr_blocked, std::memory_order_relaxed);
+    const bool hdr_choice = swapchain.HdrChoiceChanged() && BbSettings::HdrLive(hdr_blocked);
     if (window.GetWidth() != swapchain.GetWidth() || window.GetHeight() != swapchain.GetHeight() ||
-        !swapchain.IsPresentable()) {
+        !swapchain.IsPresentable() || present_choice || hdr_choice) {
         dlss_fg->BeforeSwapchainChange();
+        if (present_choice) {
+            swapchain.FollowPresentChoice();
+        }
+        if (hdr_choice) {
+            swapchain.FollowHdrChoice();
+        }
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
         if (!swapchain.IsPresentable()) {
             return bail();
@@ -1561,6 +1581,15 @@ bool Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     }
     note_real();
     return presented;
+}
+
+void Presenter::ReleaseFrame(Frame* frame) {
+    if (Frame* generated = std::exchange(frame->generated, nullptr)) {
+        generated_busy[size_t(generated - generated_frames.data())].store(false, std::memory_order_release);
+    }
+    std::scoped_lock fl{free_mutex};
+    free_queue.push(frame);
+    free_cv.notify_one();
 }
 
 Frame* Presenter::GetRenderFrame() {
