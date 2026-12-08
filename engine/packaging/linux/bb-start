@@ -17,6 +17,28 @@ export BB_PREBUILT=1
 export BB_DATA_DIR=${BB_DATA_DIR:-$package}
 export BB_CONFIG=${BB_CONFIG:-$BB_DATA_DIR/lantern.ini}
 [[ -f $BB_CONFIG ]] || cp "$engine/lantern.default.ini" "$BB_CONFIG"
+# Shipped settings missing from lantern.ini are added to it: a key the file lacks falls back to the
+# engine's built-in value, not the shipped one (an older lantern.ini after an update that ships a new
+# key, or one another program made with only some of the settings), as bb-start.exe does.
+if [[ -f $engine/lantern.default.ini ]]; then
+    declare -A have=()
+    missing=''
+    while IFS= read -r line || [[ -n $line ]]; do
+        key=${line%%=*}
+        key=${key//[[:space:]]/}
+        if [[ $line == *=* && -n $key ]]; then have[$key]=1; fi
+    done < "$BB_CONFIG"
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        key=${line%%=*}
+        key=${key//[[:space:]]/}
+        if [[ $line == *=* && -n $key && $key != [\#\;]* && -z ${have[$key]:-} ]]; then missing+=$line$'\n'; fi
+    done < "$engine/lantern.default.ini"
+    if [[ -n $missing ]]; then
+        if [[ -s $BB_CONFIG && -n $(tail -c1 "$BB_CONFIG") ]]; then echo >> "$BB_CONFIG"; fi
+        printf '%s' "$missing" >> "$BB_CONFIG"
+    fi
+fi
 # The shader and pipeline caches in user/cache, as bb-start.exe keeps them on Windows.
 export BB_GPU_USER_DIR=${BB_GPU_USER_DIR:-$BB_DATA_DIR/user}
 mkdir -p "$BB_GPU_USER_DIR"
