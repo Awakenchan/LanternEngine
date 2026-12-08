@@ -432,6 +432,24 @@ int Main(std::vector<std::wstring> arguments) {
                 if (!ec) Log("Settings: lantern.ini restored from bbport.ini (an update had put the shipped settings in it)");
             }
         }
+        // Shipped settings missing from lantern.ini are added to it: a key the file lacks falls back to
+        // the engine's built-in value, not the shipped one (an older lantern.ini after an update that
+        // ships a new key, or one another program made with only some of the settings).
+        if (fs::is_regular_file(ini, ec) && fs::is_regular_file(shipped, ec)) {
+            const auto current = ReadSettings(ini);
+            std::string missing;
+            for (const std::string& line : Split(ReadText(shipped), '\n')) {
+                const std::string text = Trim(line);
+                const auto equals = text.find('=');
+                if (text.empty() || text[0] == '#' || text[0] == ';' || equals == std::string::npos) continue;
+                if (!current.count(Trim(text.substr(0, equals)))) missing += text + "\n";
+            }
+            if (!missing.empty()) {
+                const std::string old = ReadText(ini);
+                std::ofstream(ini, std::ios::binary | std::ios::app) << (old.empty() || old.back() == '\n' ? "" : "\n") << missing;
+                Log("Settings: the shipped settings missing from lantern.ini were added");
+            }
+        }
     }
     if (!Env("BB_CONFIG")) SetEnv("BB_CONFIG", Utf8(data / "lantern.ini"));
     const fs::path config = Path(*Env("BB_CONFIG"));
