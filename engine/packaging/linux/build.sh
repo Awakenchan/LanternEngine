@@ -7,7 +7,8 @@
 #
 # The package mirrors the Windows one: the launcher ("Lantern Engine", the Avalonia launcher
 # published for linux-x64, when its folder is given), lantern.sh (starts the game from a terminal),
-# lantern.ini (shipped settings, also kept as engine/lantern.default.ini), and engine/ with run.sh,
+# engine/lantern.default.ini (the shipped settings, copied to lantern.ini at the first start),
+# and engine/ with run.sh,
 # its Python start scripts, the patches and FSR 4 shaders, and engine/out with bb-start, bb-probe,
 # its GPU library and SDL3. The player's system gives Vulkan, X11 or Wayland, Python 3 and
 # OpenSSL 3; saves, mods and logs stay next to lantern.sh.
@@ -53,7 +54,9 @@ for item in fsr4_shaders shader-catalog gamecontrollerdb.txt lamp2lamp.bin lamp2
     [[ ! -e $template/engine/$item ]] || cp -r "$template/engine/$item" "$root/engine/"
 done
 cp "$template/lantern.ini" "$root/engine/lantern.default.ini"
-cp "$template/lantern.ini" "$template/LICENSE" "$template/NOTICE" "$root/"
+# No lantern.ini on top: an update would replace the player's. bb-start makes it from
+# engine/lantern.default.ini when it's missing, as on Windows.
+cp "$template/LICENSE" "$template/NOTICE" "$root/"
 install -m755 packaging/linux/lantern.sh "$root/lantern.sh"
 cp packaging/linux/README-linux.txt "$root/README.txt"
 if [[ -n $launcher ]]; then
