@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <unordered_map>
 #include "common/logging/log.h"
@@ -84,10 +86,24 @@ static std::optional<std::filesystem::path> GetBundleParentDirectory() {
 }
 #endif
 
+std::filesystem::path EnvPath(const char* name) {
+#ifdef _WIN32
+    const std::wstring wide(name, name + std::strlen(name));
+    if (const wchar_t* value = _wgetenv(wide.c_str()); value != nullptr && value[0] != L'\0') {
+        return std::filesystem::path(value);
+    }
+#else
+    if (const char* value = std::getenv(name); value != nullptr && value[0] != '\0') {
+        return std::filesystem::path(value);
+    }
+#endif
+    return {};
+}
+
 static auto UserPaths = [] {
     // bbport: the port keeps GPU caches where BB_GPU_USER_DIR points.
-    const char* port_dir = std::getenv("BB_GPU_USER_DIR");
-    auto user_dir = port_dir ? std::filesystem::path(port_dir) : std::filesystem::current_path() / PORTABLE_DIR;
+    const std::filesystem::path port_dir = EnvPath("BB_GPU_USER_DIR");
+    auto user_dir = !port_dir.empty() ? port_dir : std::filesystem::current_path() / PORTABLE_DIR;
     if (!std::filesystem::exists(user_dir)) {
         // If it doesn't exist, use the standard path for the platform instead.
         // NOTE: On Windows we currently just create the portable directory instead.

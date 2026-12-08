@@ -1,0 +1,130 @@
+(Details) or restart the PC. Otherwise set the page file to System managed size (Windows Settings › System › About › 
+(a resolution patch above 1080p, for example). Turn it off and choose the resolution in Display → Output resolution instead.
+(the session log could not be read: 
+({0} → {1} MiB committed, peak {2} MiB); 
+A frame reached the screen out of order (a timing race in the engine; Precise frame pacing makes it likelier).
+Acquire a Caryll Rune that endows hunters with special strength.
+Acquire a blood gem that imbues hunter weapons with special strength.
+Acquire a weapon of the highest level.
+Acquire all hunter weapons.
+Acquire all old hunter weapons.
+Acquire all special hunter tools.
+Acquire an extremely precious Caryll Rune.
+Acquire an extremely precious blood gem.
+Acquire the Chalice of Ailing Loran that seals the tragic land lost to the sands.
+Acquire the Chalice of Pthumeru that seals the catacombs that form a web deep below Yharnam.
+Acquire the Great Chalice of Isz that seals the home of the cosmic kin.
+Advanced system settings › Performance Settings › Advanced › Virtual memory › Change), close other 
+All trophies acquired. Hats off!
+Amygdala
+Blood Gem Contact
+Blood Gem Master
+Blood-starved Beast
+Cainhurst
+Captivated by the moon presence, you pledge to watch over the hunter's dream.
+Celestial Emissary
+Chalice of Ailing Loran
+Chalice of Isz
+Chalice of Pthumeru
+Childhood's Beginning
+Cleric Beast
+Darkbeast Paarl
+Defeat Blood-starved Beast.
+Defeat Cleric Beast.
+Defeat Darkbeast Paarl.
+Defeat Great One: Amygdala.
+Defeat Great One: Celestial Emissary.
+Defeat Great One: Ebrietas, Daughter of the Cosmos.
+Defeat Great One: Mergo's Wet Nurse.
+Defeat Great One: Orphan of Kos.
+Defeat Great One: Rom, the Vacuous Spider.
+Defeat Lady Maria of the Astral Clocktower.
+Defeat Martyr Logarius.
+Defeat Micolash, Host of the Nightmare.
+Defeat Yharnam, Blood Queen of the Old Labyrinth.
+Defeat the One Reborn.
+Defeat the Shadow of Yharnam.
+Defeat the Witch of Hemwick.
+Defeat the beast that once was Father Gascoigne.
+Defeat the beast that once was Vicar Amelia.
+Defeat the beast that was once Laurence, the First Vicar.
+Defeat the beast that was once Ludwig, the Holy Blade.
+Defeat the failed attempts to become Great Ones.
+Discover the abandoned old workshop, the source of the hunter's dream.
+Ebrietas, Daughter of the Cosmos
+Exit code 0x{0:X}: {1}
+Experimental: 
+FPS {0}, live resolution {1}, mods {2}
+Father Gascoigne
+Gain entry into the Byrgenwerth lecture building, that drifts within the realm of nightmare.
+Gain entry to Cainhurst, the lost and ruined castle.
+Gain entry to the realm of the Choir, the high stratum of the Healing Church.
+Honoring Wishes
+Hunter's Craft
+Hunter's Essence
+Lady Maria of the Astral Clocktower
+Last {0} lines of logs\\last_session.log (repeats folded):
+Laurence, the First Vicar
+Let Windows manage the page file: Windows Settings › System › About › Advanced system settings › Performance Settings › Advanced › Virtual memory › Change › System managed size.
+Living Failures
+Ludwig, the Holy Blade
+Martyr Logarius
+Mergo's Wet Nurse
+Micolash, Host of the Nightmare
+Nightmare Lecture Building
+Old Hunter's Essence
+OptiScaler {0} was loaded with its own frame generation on ({1}); on Vulkan it runs through a D3D12 bridge that loses the GPU. Set Frame Generation to none in OptiScaler's menu (FGOutput=nofg in OptiScaler.ini) and use the launcher's frame generation instead.
+OptiScaler {0} was loaded: it hooks the game's GPU submissions and runs DLSS itself. Keep Engine › OptiScaler compatibility on; if the crash comes back, take OptiScaler's files out of engine\\out to rule it out.
+Orphan of Kos
+PC {0} of {1} MiB free, {2} MiB commit left
+RAM plus page file). A game left running in the background holds it: end bb-probe.exe in Task Manager 
+RAM: game {0} MiB at the start, {1} MiB at the end 
+Rom, the Vacuous Spider
+Rune Contact
+Rune Master
+Shadow of Yharnam
+The Choir
+The One Reborn
+The Source of the Dream
+The Witch of Hemwick
+The engine crashed in {0} ({1}).
+The engine crashed on a bad memory access (0xC0000005).
+The engine ran out of stack (0xC00000FD).
+The engine stopped itself on an error (exit code 23); the report has the details.
+The engine stopped on a failed safety check (0xC0000409).
+The engine stopped on an internal check: 
+The game closed unexpectedly (0x{0:X8}).
+The game closed unexpectedly (exit code {0}).
+The game could not load one of its files and stopped itself (FileTransferTask). A damaged or incomplete game 
+The game did not start: 
+The game ran out of its memory pool: a patch from Mods → Third-party patches enlarges the game's memory 
+The game's own code crashed ({0}), usually a rare timing race in the game.
+The game's own files are missing (dvdroot_ps4\\shader, dvdroot_ps4\\other): the game folder is incomplete. 
+The graphics card ran out of video memory. A lower output resolution or upscaler preset (Graphics), 
+The graphics card stopped answering for a minute, so the engine ended the game (exit code 24).
+The graphics driver stopped responding: the GPU hung or lost the game's memory.
+This card has under 3 GB of VRAM, less than the game needs in busy scenes even at 1280 × 720.
+This room is full ({0} of {1} hunters)
+To lower: the render resolution (Display → Output resolution, and the upscaler preset), textures ("Use more VRAM for textures" off, no texture mods) and the game's heaps (no resolution or heap patches in Mods → Third-party patches).
+Turn Mods off and start again; if it still crashes, dump or extract the game again (base game plus the 1.09 update).
+Upscaler {0}, preset {1}, output {2}, 
+VRAM then: {0} of {1} MiB budget in use, {2} MiB of the game's data evicted so far.
+Vicar Amelia
+Weapon Master
+Windows could not give the game its memory at start (about 10 GB for a scene above 1080p, else 6 GB, 
+Windows was nearly out of memory ({0} MiB of {1} MiB free, {2} MiB commit left): closing other programs or a larger page file helps.
+Yharnam Sunrise
+Yharnam, Pthumerian Queen
+You became an infant Great One, lifting humanity into its next childhood.
+You have earned a trophy!
+You lived through the hunt, and saw another day.
+bad memory access
+division by zero
+fewer texture or model mods, and closing other programs (browsers, recorders) leave it more room; 
+folder does this: dump or extract the game again (base game plus the 1.09 update), keep it out of OneDrive, and 
+illegal instruction
+keep "Use more VRAM for textures" off on cards with 4-6 GB.
+programs, or turn Live resolution On (Display) or choose a lower upscaler preset: a scene up to 1080p needs about 4 GB less.
+turn Mods off to rule them out. A "Runtime: reading ... failed" line in the log names the file.
+{0}  (x{1})
+{0}, {1} GB RAM, Windows {2}

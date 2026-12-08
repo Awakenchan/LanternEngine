@@ -18,6 +18,9 @@ static uintptr_t space_start, space_end;
 static int lazy;
 static unsigned char *pool_view;
 static uint64_t pool_bytes;
+enum { RESET_SHIFT = 14 };
+static uint64_t *reset_dirty;
+static volatile LONG64 reset_bytes, reset_zeroed_late, reset_zeroed_at_once;
 typedef struct { uintptr_t start, end; uint64_t phys; } View;
 static View *views;
 static size_t view_count, view_capacity;
@@ -73,6 +76,14 @@ int win_mem_section(uint64_t size, void **backing) {
     *backing = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, size);
     if (!*backing) { report("mapping the memory pool", 0, size); return -1; }
     pool_view = *backing;
+    const char *reset_env = getenv("LANTERN_POOL_RESET");
+    if (reset_env && reset_env[0] == '1') {
+        reset_dirty = calloc((size_t)(((size >> RESET_SHIFT) + 63) / 64), sizeof(*reset_dirty));
+        fprintf(stderr, reset_dirty ? "Runtime: memory the game releases goes back to Windows at once and is zeroed when "
+                                      "the game takes it again (LANTERN_POOL_RESET=1)\n"
+                                    : "Runtime: LANTERN_POOL_RESET=1 has no memory for its page map; released memory is "
+                                      "zeroed at once\n");
+    }
     if (lazy) {
         fprintf(stderr, "Runtime: the game's memory (%llu MiB) is committed as it is mapped "
                         "(BB_POOL_LAZY=1)\n", (unsigned long long)(size >> 20));
@@ -89,6 +100,7 @@ int win_mem_commit(uint64_t phys, uint64_t size) {
     return -1;
 }
 void win_mem_zero(uint64_t phys, uint64_t size) {
+    InterlockedAdd64(&reset_zeroed_at_once, (LONG64)size);
     if (!lazy) { memset(pool_view + phys, 0, size); return; }
     MEMORY_BASIC_INFORMATION info;
     for (uint64_t at = phys, end = phys + size; at < end;) {
@@ -98,6 +110,66 @@ void win_mem_zero(uint64_t phys, uint64_t size) {
         if (info.State == MEM_COMMIT) memset(pool_view + at, 0, next - at);
         at = next;
     }
+}
+static void reset_mark(uint64_t phys, uint64_t size, int dirty) {
+    for (uint64_t page = phys >> RESET_SHIFT, end = (phys + size) >> RESET_SHIFT; page < end; ++page) {
+        if (dirty) reset_dirty[page / 64] |= UINT64_C(1) << (page % 64);
+        else reset_dirty[page / 64] &= ~(UINT64_C(1) << (page % 64));
+    }
+}
+void win_mem_retire(uint64_t phys, uint64_t size) {
+    if (!reset_dirty || !pool_view || phys >= pool_bytes || (phys | size) & ((UINT64_C(1) << RESET_SHIFT) - 1)) {
+        win_mem_zero(phys, size);
+        return;
+    }
+    if (size > pool_bytes - phys) size = pool_bytes - phys;
+    MEMORY_BASIC_INFORMATION info;
+    for (uint64_t at = phys, end = phys + size; at < end;) {
+        if (!VirtualQuery(pool_view + at, &info, sizeof(info))) return;
+        uint64_t next = (uint64_t)((unsigned char *)info.BaseAddress + info.RegionSize - pool_view);
+        if (next > end) next = end;
+        if (info.State == MEM_COMMIT) {
+            if (VirtualAlloc(pool_view + at, next - at, MEM_RESET, PAGE_READWRITE)) {
+                reset_mark(at, next - at, 1);
+                InterlockedAdd64(&reset_bytes, (LONG64)(next - at));
+            } else {
+                memset(pool_view + at, 0, next - at);
+                InterlockedAdd64(&reset_zeroed_at_once, (LONG64)(next - at));
+            }
+        }
+        at = next;
+    }
+}
+void win_mem_reuse(uint64_t phys, uint64_t size) {
+    if (!reset_dirty || !pool_view || phys >= pool_bytes) return;
+    if (size > pool_bytes - phys) size = pool_bytes - phys;
+    const uint64_t granule = UINT64_C(1) << RESET_SHIFT;
+    uint64_t page = phys >> RESET_SHIFT, last = (phys + size + granule - 1) >> RESET_SHIFT;
+    while (page < last) {
+        if (!reset_dirty[page / 64]) {
+            page = (page / 64 + 1) * 64;
+            continue;
+        }
+        if (!(reset_dirty[page / 64] >> (page % 64) & 1)) {
+            ++page;
+            continue;
+        }
+        uint64_t run = page;
+        while (run < last && (reset_dirty[run / 64] >> (run % 64) & 1)) ++run;
+        uint64_t from = page << RESET_SHIFT, to = run << RESET_SHIFT;
+        if (from < phys) from = phys;
+        if (to > phys + size) to = phys + size;
+        memset(pool_view + from, 0, to - from);
+        InterlockedAdd64(&reset_zeroed_late, (LONG64)(to - from));
+        if (from == page << RESET_SHIFT && to == run << RESET_SHIFT) reset_mark(from, to - from, 0);
+        page = run;
+    }
+}
+void win_mem_reset_counts(uint64_t *reset, uint64_t *zeroed_late, uint64_t *zeroed_at_once, int *on) {
+    *reset = (uint64_t)reset_bytes;
+    *zeroed_late = (uint64_t)reset_zeroed_late;
+    *zeroed_at_once = (uint64_t)reset_zeroed_at_once;
+    *on = reset_dirty != NULL;
 }
 static DWORD page_mode(int prot) {
     switch (prot & 7) {

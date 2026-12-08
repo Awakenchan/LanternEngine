@@ -11,17 +11,45 @@
 #include <thread>
 #include "common/recursive_lock.h"
 #include "engine/ring_constants.h"
+#include "engine/const_skip.h"
+#include "engine/texset_light.h"
+#include "engine/gx_texture_bind.h"
+#include "engine/gx_texture_views.h"
+#include "engine/range_by_object.h"
+#include "engine/target_run.h"
+#include "engine/const_submit.h"
+#include "engine/gx_index_handle.h"
+#include "engine/gx_buffer_handles.h"
+#include "engine/gx_constant_homes.h"
 #include "engine/batch.h"
+#include "engine/gx_whole_census.h"
+#include "engine/gx_whole_stageb.h"
+#include "engine/gx_whole_targets.h"
+#include "engine/gx_body_hooks.h"
+#include "engine/gx_draw_state_hooks.h"
+#include "engine/gx_whole_binds.h"
+#include "engine/gx_whole_owed_blocks.h"
+#include "engine/gx_whole_proof.h"
+#include "engine/proof_box.h"
+#include "engine/dispatch_census.h"
+#include "engine/gx_dispatch_bind.h"
+#include "engine/gx_dispatch_tokens_hooks.h"
+#include "engine/gx_copy_tokens_hooks.h"
+#include "engine/texset_static.h"
+#include "engine/stageb_counts.h"
+#include "engine/presolve.h"
 #include "common/shared_first_mutex.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_bind_helper.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_contact_shadow.h"
+#include "video_core/renderer_vulkan/rt_live_rules.h"
 #include "video_core/renderer_vulkan/vk_rt_shadow.h"
 #include "video_core/renderer_vulkan/vk_point_shadow.h"
 #include "video_core/renderer_vulkan/vk_ssgi.h"
 #include "video_core/renderer_vulkan/vk_ao_spatial.h"
+#include "video_core/renderer_vulkan/vk_rt_reflections.h"
 #include "video_core/renderer_vulkan/vk_ssr_temporal.h"
 #include "video_core/renderer_vulkan/vk_volumetric_light.h"
 #include "video_core/renderer_vulkan/vk_constant_ring.h"
@@ -87,6 +115,12 @@ public:
 
     void DispatchDirect();
     void DispatchIndirect(VAddr address, u32 offset, u32 size);
+    u32 DispatchReads() const noexcept {
+        return dispatch_reads;
+    }
+    const BbEngine::GxCopyTokens::Partner& CopyPartner() const noexcept {
+        return copy_partner;
+    }
 
     /// bbport (GPU command thread): a ZPASS_DONE dump of `pipes` DBs to `va`, handed to the
     /// recording side in order; false when the real counts are off (the caller writes the fake).
@@ -96,6 +130,14 @@ public:
     /// bbport (GPU command thread): a guest submission starts: a predication region left open
     /// by the previous one is closed.
     void OcclusionSubmissionStart();
+    void ConstantsSubmissionStart() {
+        ++const_submission;
+    }
+    void NoteConstantsWritten() {
+        if (const_submit != BbEngine::ConstSubmit::Off) {
+            const_gpu_writes.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     /// bbport (GPU command thread, drained): dumps wait for the submission being recorded.
     bool OcclusionUnsubmitted() const;
 
@@ -322,6 +364,11 @@ public:
     }
 
     std::thread::id GetGpuCommandProcessorThread();
+    BbEngine::GxWholeCensus::Verdict TakeGxWholeVerdict() {
+        const BbEngine::GxWholeCensus::Verdict verdict = gx_whole_verdict;
+        gx_whole_verdict = {};
+        return verdict;
+    }
 #ifdef __linux__
     u32 GetGpuCommandProcessorThreadId();
 #endif
@@ -394,6 +441,8 @@ private:
     void UpdateViewportScissorState() const;
     vk::Rect2D DrawScissor(u32 viewport) const;
     void EffectsOnFrameEnd();
+    void FollowRayScene();
+    [[nodiscard]] bool BindCaptureAddresses(const GraphicsPipeline* pipeline);
     void EffectsCaptureDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline, bool is_indexed,
                             u32 index_offset);
     void EffectsBeforeTargets(const GraphicsPipeline* pipeline);
@@ -401,6 +450,7 @@ private:
     void EffectsBlendedScene();
     void EffectsBeforeUpscaler(u64 compute_hash);
     void EffectsBeforeResources(const GraphicsPipeline* pipeline);
+    void LogWaterDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline, u64 hash);
     void EffectsBeforeBind(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline, bool is_indexed,
                            u32 index_offset, u32 first_vertex);
     vk::Rect2D EffectTile(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline, bool is_indexed,
@@ -425,6 +475,73 @@ private:
     std::array<GxRegister, 160> gx_registers{};
     u32 num_gx_registers = 0;
     const void* gx_state = nullptr;
+    BbEngine::GxWholeCensus::Verdict gx_whole_verdict;
+    static constexpr u8 WholeNotCounted = 0xff;
+    u8 whole_cover = WholeNotCounted;
+    BbEngine::GxWholeStageB::Carried whole_carried{};
+    struct WholeStageB {
+        BbEngine::GxWholeStageB::Counts counts{};
+        BbEngine::GxWholeStageB::Counts shown{};
+        std::array<BbEngine::GxWholeStageB::Saved, BbEngine::GxWholeStageB::kMaxValues> saved{};
+        std::array<bool, BbEngine::GxWhole::kFields> logged{};
+        std::array<bool, BbEngine::GxWhole::kUnusedClasses> unused_logged{};
+        std::thread::id writer{};
+        u64 covered_index = 0;
+        u64 next_report_frame = 0;
+        bool take_off = false;
+        const BbEngine::GxWholeStageB::Carried* draw_carried = nullptr;
+        BbEngine::GxWholeStageB::Action draw_action = BbEngine::GxWholeStageB::Action::Register;
+    };
+    WholeStageB whole_b;
+    struct WholeTargetsState {
+        BbEngine::GxWholeTargets::Chain chain{};
+        BbEngine::GxWholeTargets::Counts counts{};
+        BbEngine::GxWholeTargets::Counts shown{};
+        bool hit = false;
+        u64 report_tsc = 0;
+        std::chrono::steady_clock::time_point report_time{};
+    };
+    WholeTargetsState whole_t;
+    struct WholeBindsState {
+        BbEngine::GxWholeBinds::VertexKey key{};
+        BbEngine::GxWholeBinds::VertexChain chain{};
+        u64 motion_geometry = 0;
+        bool index_valid = false;
+        BbEngine::GxWholeBinds::IndexKey index_key{};
+        const VideoCore::Buffer* index_buffer = nullptr;
+        u64 index_offset = 0;
+        bool index_in_place = false;
+        BbEngine::GxWholeBinds::SealCache index_seals{};
+        BbEngine::GxWholeBinds::Counts counts{};
+        BbEngine::GxWholeBinds::Counts shown{};
+    };
+    WholeBindsState whole_v;
+    void ResolveVertexBuffersRegister(const GraphicsPipeline* pipeline, const PreparedDraw* prepared);
+    void WholeVertexBinds(const GraphicsPipeline* pipeline, const PreparedDraw* prepared);
+    void WholeIndexBind(VAddr address, u32 bytes, vk::IndexType type);
+    BbEngine::GxWholeBinds::Miss WholeTakeMiss(std::span<const BbEngine::GxWholeBinds::Stream> streams,
+                                               std::span<const BbEngine::GxWholeBinds::Range> ranges,
+                                               BbEngine::GxWholeBinds::SealCache& seals);
+    void FindTargets(const GraphicsPipeline* pipeline);
+    void LookUpTargets(const GraphicsPipeline* pipeline);
+    void RunTargets(const GraphicsPipeline* pipeline);
+    void TakeRunTargets(u32 colors);
+    BbEngine::TargetRun::Answer TargetAnswer(u32 colors);
+    void WholeTargets(const GraphicsPipeline* pipeline);
+    bool WholeBeginFast(const GraphicsPipeline* pipeline);
+    bool BeginScalarsSame(const GraphicsPipeline* pipeline) const;
+    void WholeTakeOff(const char* what);
+    u8 CarryWhole(u64 gx_record);
+    u32 WholeBefore(AmdGpu::Regs& regs, u8 cover, const BbEngine::GxWholeStageB::Carried* carried, bool is_indexed,
+                    u8 withheld);
+    void FlushOwedBlocks();
+    void WholeVerifyWithheld(const AmdGpu::Regs& regs, const AmdGpu::Regs& live, const AmdGpu::Regs& sent,
+                             const BbEngine::GxWholeStageB::Carried& carried, bool is_indexed, const u8* gx_list,
+                             u32 gx_count);
+    void WholeAfter(AmdGpu::Regs& regs, u32 overlaid);
+    void WholeReport(BbEngine::GxWhole::Mode mode);
+    BbEngine::GxWholeProof::Totals WholeProofTotals() const;
+    void WholeProofReport(BbEngine::GxWhole::Mode mode, char* line, std::size_t size);
     void ApplyGxRecord(const GraphicsPipeline* pipeline, const PreparedDraw*& used_prepared, u64 gx_record,
                        bool is_indexed_draw);
     static void SwapGxRegisters(AmdGpu::Regs& regs, GxRegister* list, u32 count);
@@ -467,6 +584,7 @@ private:
     struct RingBinding;
     void CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
                              boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out);
+    void CompareRingCopy(VAddr address, u64 size);
     void PrintPipeStats();
     struct RunCensus {
         enum Cut : u32 {
@@ -499,6 +617,9 @@ private:
     RunCensus census;
     /// The registers of the draw being recorded: stage B's copy there, else Liverpool's.
     const AmdGpu::Regs& Regs() const;
+    void BuildDrawState() const;
+    const BbEngine::GxDrawState::State* DrawFields(BbEngine::GxDrawState::Reader reader) const;
+    static inline thread_local BbEngine::GxDrawState::State draw_state{};
     AmdGpu::CbDbExtent CbExtent(u32 index) const;
     AmdGpu::CbDbExtent DbExtent() const;
 
@@ -515,6 +636,7 @@ private:
     bool BindResources(const Pipeline* pipeline);
     void ForceAnisotropy(AmdGpu::Sampler& sharp, bool is_depth) const;
     float SmoothUiSampler(AmdGpu::Sampler& sharp, bool is_depth, bool ui_replaced) const;
+    static void ApplyForcedAnisotropy(AmdGpu::Sampler& sharp, bool is_depth, bool compute);
     void BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                       Shader::Backend::Bindings& binding, u32& write_index, bool ui_replaced);
     /// bbport: whether stage reads reduced scene proxies through their native images instead:
@@ -533,6 +655,7 @@ private:
         size_t lru_id = 0;
         u64 generation = ~0ull;   ///< TextureCache::SamplerGeneration when looked up
         u64 touched_tick = ~0ull; ///< TextureCache::GcTick of the last LRU touch
+        u64 serial = 0;
     };
     std::array<SamplerMemoEntry, 1024> sampler_memo{};
     u64 sampler_memo_hits = 0, sampler_memo_misses = 0;
@@ -561,6 +684,7 @@ private:
         std::array<u64, MaxImages> hashes{};
         std::array<TextureSetEntry, MaxImages> entries{};
         std::array<u64, MaxImages> found_uids{}; ///< image uids of entries[].found
+        std::uint16_t held_mask = 0;
     };
     std::array<TextureSet, 32768> texture_sets{};
     u64 texture_set_hits = 0, texture_set_misses = 0;
@@ -572,6 +696,12 @@ private:
     /// (ImageDescCacheEntry) outside them.
     u64 texture_set_revalidated = 0, texture_lookups_revalidated = 0;
     bool RevalidateTextureSet(TextureSet& set, u64 generation);
+    BbEngine::TexsetStatic::Tally texset_static{};
+    u32 texset_static_frame = 0;
+    std::thread::id texset_static_writer{};
+    void CountStaticSet(const TextureSet& set, u32 moved_mask);
+    bool TransitSetImage(VideoCore::Image& image, vk::ImageLayout layout, const VideoCore::SubresourceRange& range);
+    std::uint16_t HeldMask(const TextureSet& set);
     /// Returns true when the stage's images were bound from the memo.
     bool BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
                              u32 first_image_idx, bool& barrier, TextureSet*& slot);
@@ -592,6 +722,57 @@ private:
                          TrySetInfos& infos);
     std::array<u64, static_cast<u32>(TrySet::Count)> try_set_counts{};
     u64 try_set_differ = 0;
+    struct TextureObjectFacts {
+        VideoCore::ImageId id{};
+        vk::ImageView view{};
+        vk::ImageView own_view{};
+        vk::ImageLayout layout{};
+        VideoCore::SubresourceRange range{};
+        bool filled = false;
+        bool exact = false;
+        bool storage = false;
+        bool target = false;
+        bool force_general = false;
+        bool proxy = false;
+        bool ui = false;
+        bool depth_redirect = false;
+    };
+    struct TextureObjectJudged {
+        std::array<vk::DescriptorImageInfo, BbEngine::GxTextureBind::kMaxImages> infos{};
+        std::array<VideoCore::ImageId, BbEngine::GxTextureBind::kMaxImages> ids{};
+        std::array<u32, BbEngine::GxTextureBind::kMaxImages> versions{};
+        u64 start = 0;
+    };
+    TextureObjectJudged texture_object_judged{};
+    using TextureObjects = std::array<BbEngine::GxTextureBind::Object, BbEngine::GxTextureBind::kSlots>;
+    std::unique_ptr<TextureObjects> texture_objects;
+    using TextureViews = std::array<BbEngine::GxTextureViews::Entry, BbEngine::GxTextureBind::kSlots>;
+    using TextureViewProofs = std::array<BbEngine::GxTextureViews::Proof, BbEngine::GxTextureBind::kSlots>;
+    std::unique_ptr<TextureViews> texture_views;
+    std::unique_ptr<TextureViewProofs> texture_view_proofs;
+    BbEngine::GxTextureViews::Mode texture_views_mode = BbEngine::GxTextureViews::Off;
+    BbEngine::GxTextureViews::Tally texture_view_counts{}, texture_view_shown{};
+    u64 texture_view_moves_shown = 0;
+    u32 texture_view_hash_turn = 0;
+    bool texture_view_first_logged = false;
+    bool texture_view_bytes_logged = false;
+    std::array<std::pair<u32, u64>, BbEngine::GxTextureBind::kMaxImages> texture_view_checks{};
+    u32 texture_view_check_count = 0;
+    void CompareTextureViews(const Shader::Info& stage, u32 first_image_idx);
+    u64 TextureViewGuestHash(const VideoCore::Image& image) const;
+    BbEngine::Batch::Step* texture_bind_step = nullptr;
+    std::array<TextureObjectFacts, BbEngine::GxTextureBind::kMaxImages> texture_object_facts{};
+    bool texture_object_collect = false;
+    BbEngine::GxTextureBind::Tally texture_object_counts{}, texture_object_shown{};
+    bool texture_object_first_logged = false;
+    BbEngine::GxTextureBind::Mode TextureObjectMode(const Shader::Info& stage, const PreparedStage* images,
+                                                    bool on_helper) const;
+    bool JudgeTextureObjects(const Shader::Info& stage, const PreparedStage& images, TextureObjectJudged& judged);
+    void ApplyTextureObjects(const Shader::Info& stage, const TextureObjectJudged& judged);
+    void CompareTextureObjects(const Shader::Info& stage, const PreparedStage& images, u32 first_image_idx,
+                               const TextureObjectJudged& judged);
+    void SettleTextureObjects(const Shader::Info& stage, const PreparedStage& images);
+    u32 texture_object_frame = 0;
     /// The prepared sharps of `stage` in the current prepared draw, if they fit it.
     const PreparedStage* FindPreparedStage(const Shader::Info& stage) const;
     /// The same for any prepared draw (the lookahead thread).
@@ -646,7 +827,11 @@ private:
     std::unique_ptr<ScreenSpaceGI> ssgi;
     std::unique_ptr<SpatialAo> spatial_ao; // bbport: graphics_ao_quality=1 (High GTAO)
     std::unique_ptr<SsrTemporal> ssr_temporal;
+    std::unique_ptr<RtReflections> rt_reflections;
     std::unique_ptr<RtShadow> rt_shadow;
+    RtLive::State rt_live;
+    u64 capture_unbound = 0;
+    bool capture_waiting = false;
     std::unique_ptr<ContactShadow> contact_shadow;
     std::unique_ptr<PointShadow> point_shadow;
     std::unique_ptr<VolumetricLight> volumetric_light;
@@ -690,6 +875,7 @@ private:
         u64 copied = 0;
     } ubo_stats;
     void ReportUboStats();
+    void ReportSealedBinds();
 
 
     // bbport: bindings point at their description instead of copying it (a hot spot): into
@@ -718,6 +904,12 @@ private:
         VideoCore::TextureCache::ViewMemo view_memo;
     };
     std::array<ImageDescCacheEntry, 4096> image_desc_cache{};
+    std::unique_ptr<BbEngine::DispatchCensus::Table> dispatch_census;
+    u64 dispatch_census_frame = 0;
+    u64 dispatch_census_tsc = 0;
+    std::chrono::steady_clock::time_point dispatch_census_time{};
+    void DispatchCensusReport();
+    void NoteDispatchHeld(BbEngine::DispatchCensus::Row& row, VideoCore::ImageId image_id);
     u64 desc_use_counter = 0;
     /// Entries replacing pinned cache slots during one BindTextures call.
     u64 bind_epoch = 0;
@@ -817,6 +1009,18 @@ private:
     static inline thread_local const AmdGpu::ComputeProgram* stage_cs = nullptr;
     AmdGpu::Regs pipe_regs{};
     bool pipe_synced = false;
+    std::unique_ptr<AmdGpu::Regs> whole_sent;
+    std::unique_ptr<BbEngine::GxWholeOwedBlocks::Coverage> whole_coverage;
+    std::unique_ptr<BbEngine::GxWholeOwedBlocks::Coverage> whole_verify_coverage;
+    std::array<u32, AmdGpu::RegDirty::NumBlocks> whole_withheld_blocks{};
+    u32 whole_withheld_count = 0;
+    u64 whole_judged = 0;
+    BbEngine::GxWholeOwedBlocks::Counts whole_owed{};
+    std::atomic<bool> whole_withhold_off{false};
+    u64 whole_takeoff_limit = 0;
+    u64 whole_late_withheld = 0;
+    u32 whole_verify_reports = 0;
+    bool whole_proof_final = false;
     /// Stage A: small read-only guest buffers copied into the constant ring for a packet.
     struct RingBinding {
         u32 index;  ///< buffer resource of the stage
@@ -905,12 +1109,27 @@ private:
         u64 hash;
     };
     std::array<ConstantCopy, 4096> constant_copies{};
+    BbEngine::ConstSubmit::Mode const_submit = BbEngine::ConstSubmit::Off;
+    BbEngine::Batch::Step* const_submit_step = nullptr;
+    std::unique_ptr<std::array<BbEngine::ConstSubmit::Entry, BbEngine::ConstSubmit::kSlots>> const_submit_entries;
+    BbEngine::ConstSubmit::Tally const_submit_tally{};
+    BbEngine::ConstSubmit::Counts const_submit_shown{};
+    u64 const_submission = 0;
+    std::atomic<u64> const_gpu_writes{0};
+    bool const_submit_first_shown = false;
     std::vector<u64> gpu_written_granules = std::vector<u64>(1u << 14);
     u64 constant_checks = 0;
     bool const_census = false;
     std::uint8_t ring_constants = 0;
     BbEngine::RingConstants::Ring gx_ring;
-    std::deque<BbEngine::RingConstants::QueuedWrite> ring_writes;
+    bool ring_watch = false;
+    bool ring_counting = false;
+    BbEngine::RingConstants::Tally ring_tally;
+    std::unique_ptr<BbEngine::RingConstants::QueuedWrites<BbEngine::RingConstants::kQueuedWrites>> ring_writes;
+    BbEngine::ConstSkip::Mode const_skip = BbEngine::ConstSkip::Off;
+    BbEngine::Batch::Step* const_skip_step = nullptr;
+    std::unique_ptr<std::array<BbEngine::ConstSkip::Memo, BbEngine::ConstSkip::kMemos>> const_skip_memos;
+    BbEngine::ConstSkip::Tally const_skip_tally;
     PendingReads pending_write_table; ///< the same per granule for GPU writes queued (NotePendingGpuWrite)
     u64 untracked_reads_packet = 0; ///< newest packet reading guest memory it does not list
     u64 constram_waits_skipped = 0; ///< statistics: CPU writes that did not have to wait
@@ -949,6 +1168,75 @@ private:
     BbEngine::Batch::Mode vertex_memo_mode = BbEngine::Batch::Off;
     BbEngine::Batch::Step* vertex_memo_step = nullptr;
     BbEngine::Batch::Step* vertex_memo_races = nullptr;
+    BbEngine::Batch::Mode fill_runs_mode = BbEngine::Batch::Off;
+    BbEngine::Batch::Step* fill_runs_step = nullptr;
+    BbEngine::TexsetLight::Mode texset_light = BbEngine::TexsetLight::Off;
+    BbEngine::Batch::Step* texset_light_step = nullptr;
+    struct TexsetLightCounts {
+        u64 skipped = 0, transits = 0, checked = 0, differ = 0;
+        bool first_reported = false;
+    };
+    TexsetLightCounts texset_light_counts{}, texset_light_shown{};
+    BbEngine::TargetRun::Mode target_run = BbEngine::TargetRun::Off;
+    BbEngine::Batch::Step* target_run_step = nullptr;
+    BbEngine::TargetRun::Saved target_run_saved{};
+    BbEngine::TargetRun::Tally target_run_tally{};
+    BbEngine::TargetRun::Counts target_run_shown{};
+    bool target_run_first_shown = false;
+    BbEngine::GxDispatchBind::Mode dispatch_bind = BbEngine::GxDispatchBind::Off;
+    u32 dispatch_reads = 0xffff;
+    void NoteDispatchReads(const ComputePipeline* pipeline);
+    BbEngine::GxCopyTokens::Partner copy_partner;
+    void NoteCopyPartner(const ComputePipeline* pipeline);
+    BbEngine::Batch::Step* dispatch_bind_step = nullptr;
+    BbEngine::GxDispatchBind::Counts dispatch_bind_counts;
+    BbEngine::GxDispatchBind::Counts dispatch_bind_shown;
+    std::atomic<bool> dispatch_bind_off{false};
+    u64 dispatch_bind_index = 0;
+    u64 dispatch_bind_frame = 0;
+    BbEngine::GxDispatchBind::Action DispatchByObject(const ImageDescCacheEntry& entry, bool memoizable, bool first);
+    void DispatchBindChecked(VideoCore::ImageId served, u64 served_uid, VideoCore::ImageId found, u64 found_uid, VAddr address);
+    void DispatchBindReport();
+    BbEngine::RangeByObject::Mode range_by_object = BbEngine::RangeByObject::Off;
+    BbEngine::Batch::Step* range_by_object_step = nullptr;
+    std::unique_ptr<std::array<BbEngine::RangeByObject::Entry, BbEngine::RangeByObject::kSlots>> range_by_object_entries;
+    BbEngine::RangeByObject::Tally range_by_object_tally;
+    BbEngine::RangeByObject::Counts range_by_object_shown;
+    BbEngine::GxIndexHandle::Mode index_handle = BbEngine::GxIndexHandle::Off;
+    BbEngine::Batch::Step* index_handle_step = nullptr;
+    std::unique_ptr<std::array<BbEngine::GxIndexHandle::Entry, BbEngine::GxIndexHandle::kSlots>> index_handle_entries;
+    BbEngine::GxIndexHandle::Tally index_handle_tally;
+    BbEngine::GxIndexHandle::Counts index_handle_shown;
+    bool index_coverage_written = false;
+    std::chrono::steady_clock::time_point index_coverage_start{};
+    void IndexCoverageAtClose();
+    bool index_handle_stopped = false;
+    bool IndexByHandle(VAddr address, u32 bytes, vk::IndexType type);
+    BbEngine::GxBufferHandles::Mode buffer_handles = BbEngine::GxBufferHandles::Off;
+    BbEngine::Batch::Step* buffer_handles_step = nullptr;
+    std::unique_ptr<BbEngine::GxBufferHandles::Table> buffer_handle_table;
+    BbEngine::GxBufferHandles::Tally buffer_handle_tally;
+    BbEngine::GxBufferHandles::Counts buffer_handle_shown;
+    bool buffer_handles_stopped = false;
+    bool BindByHandle(bool vertex, u64 handle, VAddr address, u64 bytes, const VideoCore::Buffer*& buffer, u64& offset);
+    BbEngine::GxConstantHomes::Mode constant_homes = BbEngine::GxConstantHomes::Off;
+    BbEngine::GxConstantHomes::Table* homes = nullptr;
+    BbEngine::Batch::Step* constant_homes_step = nullptr;
+    std::unique_ptr<BbEngine::GxConstantHomes::ByIndex<BbEngine::GxConstantHomes::Mirror>> home_mirrors;
+    std::unique_ptr<BbEngine::GxConstantHomes::ByIndex<BbEngine::GxConstantHomes::Upload>> home_uploads;
+    std::vector<std::unique_ptr<VideoCore::Buffer>> home_blocks;
+    std::vector<u32> home_queue;
+    BbEngine::GxConstantHomes::Tally homes_tally_a, homes_tally_b;
+    BbEngine::GxConstantHomes::Window homes_shown;
+    void NoteHomes(BbEngine::GxConstantHomes::Tally& tally, BbEngine::GxConstantHomes::Counter counter);
+    void CheckHome(u32 handle, VAddr address, u64 size, bool plain);
+    void HomesCopyIn(VAddr dst, u32 num_bytes, const void* source, bool fill, u32 value);
+    void HomesWrittenOnGpu(VAddr dst, u64 num_bytes);
+    const VideoCore::Buffer* HomeBlock(u32 block);
+    bool UploadHome(const BbEngine::GxConstantHomes::Decision& decision);
+    std::pair<vk::Buffer, u64> BindRingHome(const RingBinding& ring, u64 alignment);
+    void FlushHomes();
+    std::pair<const VideoCore::Buffer*, u64> BindRangeByObject(u64 key, VAddr base, u64 size);
     std::pair<const VideoCore::Buffer*, u64> BindVertexMemo(VAddr base, u64 size);
     struct SealedBind {
         VAddr base = 0;
@@ -957,12 +1245,26 @@ private:
         u64 layout = 0;
         const VideoCore::Buffer* buffer = nullptr;
         u64 offset = 0;
+        bool in_place = false;
+        bool streamed = false;
     };
     std::array<SealedBind, 4096> sealed_binds{};
     BbEngine::Batch::Mode own_buffers_mode = BbEngine::Batch::Off;
     BbEngine::Batch::Step* own_buffers_step = nullptr;
     BbEngine::Batch::Step* own_buffers_share = nullptr;
-    u64 sealed_hits = 0, sealed_misses = 0, sealed_draws = 0, unsealed_draws = 0;
+    BbEngine::Batch::Step* own_streams_share = nullptr;
+    u64 sealed_not_clean = 0, sealed_split_draws = 0, sealed_streamed = 0;
+    std::atomic<u64> torn_vsharps{0};
+    u64 sealed_hits = 0, sealed_misses = 0, sealed_past_end = 0, sealed_draws = 0, unsealed_draws = 0;
+    bool stageb_counts = false;
+    bool readbacks_precise = false;
+    BbEngine::StageBCounts::Report stageb_report;
+    const void* GuestHashSource(VAddr address, u64 size);
+    std::unique_ptr<BbEngine::StageBCounts::ShareTable> const_share_a;
+    void NoteConstUpload(BbEngine::StageBCounts::ShareTable& table,
+                         std::atomic<u64> (&to)[BbEngine::StageBCounts::kShareCounters], const void* source,
+                         u64 size, u64 copy_cycles);
+    void NoteDrawBinds(vk::Pipeline handle, bool is_indexed);
     bool SealedLookup(VAddr base, u64 size, const VideoCore::Buffer*& buffer, u64& offset);
     static constexpr u64 RangeBindKey = 0x52414e4745ull;
     u64 range_binds = 0, range_hits = 0, range_checked = 0, range_differ = 0;
@@ -989,17 +1291,23 @@ private:
         AmdGpu::CbDbExtent pipe_db_extent{};
         float sampler_lod_bias = 0.0f;
         bool pipeline_is_compute = false;
+        BbEngine::DispatchCensus::Row* dispatch_row = nullptr;
         bool ui_movie_draw = false;
         bool ui_additive = false;
         std::array<RingStage, Shader::MaxStageTypes> ring_stages{};
         u32 num_ring_stages = 0;
         std::span<const AmdGpu::Buffer> packet_vsharps;
         std::span<const u64> packet_vkeys;
+        std::span<const u64> packet_vhandles;
+        u64 packet_index_handle = 0;
         std::span<const u64> packet_view_keys;
         u64 packet_index_key = 0;
         VertexBinds vertex_binds;
         IndexBind index_bind{};
         DrawInputs draw_inputs{};
+        std::unique_ptr<BbEngine::StageBCounts::ShareTable> const_share;
+        BbEngine::StageBCounts::BindState bind_counts;
+        BbEngine::StageBCounts::BindSample bind_sample;
     };
     std::unique_ptr<DrawContext> main_context = std::make_unique<DrawContext>();
     static inline thread_local DrawContext* thread_context = nullptr;
@@ -1026,6 +1334,15 @@ private:
     /// bbport: real occlusion query results (vk_occlusion.h); null with BB_OCCLUSION=0. Before
     /// the draw pipe: its thread (which runs the dumps) stops first.
     std::unique_ptr<Occlusion> occlusion;
+    BbEngine::Presolve::Mode presolve_mode = BbEngine::Presolve::Off;
+    std::atomic<bool> presolve_off{false};
+    BbEngine::Presolve::PinGate presolve_gate;
+    std::unique_ptr<BbEngine::Presolve::Record[]> presolve_records;
+    BbEngine::Presolve::Tally presolve_tally;
+    BbEngine::Presolve::Sink presolve_stage_b;
+    bool presolve_noting = false;
+    std::atomic<u32> presolve_scene_bias{0};
+    BbEngine::Batch::Step* presolve_step = nullptr;
     std::unique_ptr<DrawPipe> draw_pipe;
     /// bbport BB_DRAWREC_WORKERS=1 (docs/parallel-stageb.md): the lookahead thread bb:DrawAhead
     /// walks the draw pipe a few packets ahead of stage B and asks the cache for the lines its
@@ -1039,6 +1356,14 @@ private:
     bool PrefetchPacket(const u8* data, u32 size);
     u32 PrefetchDraw(const u8* data, u32 size);
     std::jthread lookahead_thread;
+    void StartPresolve();
+    void PresolveLoop(std::stop_token stop);
+    void PresolveDraw(const u8* data, u32 size, BbEngine::Presolve::Sink& sink);
+    void PresolveTake(u64 position);
+    void PresolveCompare(u64 position);
+    void NotePresolveSampler(const AmdGpu::Sampler& sharp, bool is_depth, float lod_bias, u64 serial);
+    void PrintPresolve() const;
+    std::jthread presolve_thread;
 
     /// BB_HONEST_LABELS (SignalAfterGpu). Last: its thread stops before the scheduler goes.
     struct GpuSignal {

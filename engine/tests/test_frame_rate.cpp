@@ -7,6 +7,11 @@
 #include <malloc.h>
 #endif
 
+std::int64_t g_test_realtime_us = 0;
+extern "C" std::uint64_t host_realtime_ns(void) {
+    return std::uint64_t(g_test_realtime_us) * 1000u;
+}
+
 namespace BbEngine {
 void host_log(const char* format, ...) {
     va_list args;
@@ -46,6 +51,7 @@ std::uint8_t* Image(std::size_t size) {
 #endif
     std::memset(image, 0, size);
     std::memcpy(image + kFrameTimeCave, kFrameTimeCaveCode, sizeof kFrameTimeCaveCode);
+    std::memcpy(image + kAiStep, BbEngine::FrameRateRules::kAiStepCode, sizeof BbEngine::FrameRateRules::kAiStepCode);
     for (const Site& s : kSites) {
         if (s.checked) std::memcpy(image + s.offset - 4, s.prefix, 4);
         const std::uint32_t bits = Value(s.kind, 60.0f);
@@ -55,6 +61,9 @@ std::uint8_t* Image(std::size_t size) {
     SetFloat(image, kSlopeSites[1].offset, 0.65f);
     return image;
 }
+
+std::int64_t g_test_deadline = 0;
+void TestWait(std::int64_t deadline) { g_test_deadline = deadline; }
 
 const Site* First(SiteKind kind, bool code) {
     for (const Site& s : kSites)
@@ -137,7 +146,21 @@ int main() {
         if (w.list == Ninety || w.list == Sprint) std::memcpy(fresh + w.offset, kListBlob + w.at, w.size);
     g_target = 120.0f;
     g_uncapped = false;
-    ApplyLists(fresh, size);
+    const ListCounts counts = ApplyLists(fresh, size);
+    int entries = 0, repeats = 0;
+    for (std::size_t i = 0; i < std::size(kListWrites); ++i) {
+        const ListWrite& w = kListWrites[i];
+        if (w.list != Ninety && w.list != Sprint) continue;
+        ++entries;
+        for (std::size_t j = 0; j < i; ++j)
+            if ((kListWrites[j].list == Ninety || kListWrites[j].list == Sprint) && kListWrites[j].offset == w.offset) {
+                ++repeats;
+                break;
+            }
+    }
+    Check(repeats == 1, "the 90 FPS list names one site twice (0x18bc511)");
+    Check(counts.written == entries - repeats && counts.already == repeats && counts.kept == 0,
+          "a site the list names twice is written once and counted as already in place, as one write after another did");
     bool all = true;
     for (const ListWrite& w : kListWrites)
         if ((w.list == Ninety || w.list == Sprint) && std::memcmp(fresh + w.offset, kListBlob + w.at + w.size, w.size) != 0)
@@ -160,8 +183,8 @@ int main() {
     Check(ApplyWallSpeed(sixty, size) == 0, "the wall check is written once");
     std::free(sixty);
 
-    std::uint8_t* world = static_cast<std::uint8_t*>(std::calloc(size, 1));
     const std::uint8_t* game_room = GameBytes(kWorldCave, kWorldCaveSize);
+    std::uint8_t* world = static_cast<std::uint8_t*>(std::calloc(size, 1));
     Check(game_room != nullptr, "the game's bytes of the world step's spare room are known");
     if (game_room) {
         std::memcpy(world + kWorldCave, game_room, kWorldCaveSize);
@@ -191,6 +214,235 @@ int main() {
         Check(!ApplyWorldStep(world, size), "a world step room that is not the game's is left");
     }
     std::free(world);
+
+    {
+        constexpr std::uint8_t kGameWorldStep[] = {0xc0, 0x00, 0x00, 0x00, 0x00, 0xc7, 0x45, 0xb8,
+                                                   0x89, 0x88, 0x08, 0x3d, 0x49, 0x8b, 0x85, 0xc8};
+        constexpr std::uint8_t kGameLockFail[] = {0x0f, 0x85, 0xc5, 0x00, 0x00, 0x00};
+        constexpr std::uint8_t kGameLongestStep[] = {0x89, 0x88, 0x08, 0x3d};
+        g_code.clear();
+        g_data.clear();
+        std::uint8_t* real = Image(size);
+        std::memcpy(real + kWorldStep - 5, kGameWorldStep, sizeof kGameWorldStep);
+        std::memcpy(real + kWorldLockFail, kGameLockFail, sizeof kGameLockFail);
+        std::memcpy(real + kLongestStep, kGameLongestStep, sizeof kGameLongestStep);
+        if (game_room) std::memcpy(real + kWorldCave, game_room, kWorldCaveSize);
+        const std::vector<std::uint8_t> jump = WorldJump();
+        const std::uint8_t* uncapped_jump = nullptr;
+        for (const ListWrite& w : kListWrites)
+            if (w.list == Uncapped && w.offset == kWorldStep && w.size == jump.size()) uncapped_jump = kListBlob + w.at + w.size;
+        Check(uncapped_jump && std::memcmp(uncapped_jump, jump.data(), jump.size()) == 0,
+              "the engine's world step jump is the uncapped list's bytes");
+        Check(BbEngine::FrameRate::Install(real, size), "native frame rate installs over the game's 1/30 world step");
+        Check(std::memcmp(real + kWorldStep, jump.data(), jump.size()) == 0, "the world step jump stays in place of the step value");
+        Check(std::fabs(FloatAt(real, code_step->offset) - 1.0f / 120) < 1e-7f, "with the world step, code steps at 1/120");
+        Check(std::fabs(FloatAt(real, data_step->offset) - 1.0f / 120) < 1e-7f, "with the world step, data steps at 1/120");
+    }
+
+    {
+        const std::size_t timer_size = kFlipper + 8;
+        auto* paced = static_cast<std::uint8_t*>(std::calloc(timer_size, 1));
+        alignas(8) std::uint8_t timer[0x300] = {};
+        const std::uintptr_t timer_at = reinterpret_cast<std::uintptr_t>(timer);
+        std::memcpy(paced + kFlipper, &timer_at, sizeof timer_at);
+        const float target = 1.0f / 120;
+        std::memcpy(timer + kTimerTarget, &target, 4);
+        std::uint8_t* saved_image = g_image;
+        g_image = paced;
+        g_target = 120.0f;
+        LanternFrameClock::SetWaiter(TestWait);
+        g_last_start = 0;
+        const std::int64_t vblank = 8333333;
+        const auto stamp = [&] {
+            std::int64_t v;
+            std::memcpy(&v, timer + kTimerStamp, 8);
+            return v;
+        };
+        g_test_realtime_us = 5000000000;
+        PaceFrameStart();
+        Check(stamp() == 0, "no flip clock published: the game's stamp is left");
+        LanternFrameClock::Publish(LanternFrameClock::SteadyNs() + 1000000, vblank, vblank);
+        PaceFrameStart();
+        Check(g_last_start != 0 && stamp() == g_test_realtime_us - 8333, "first paced frame: one period");
+        bool whole = true, steady = true;
+        std::int64_t previous = g_last_start;
+        for (int i = 0; i < 50; ++i) {
+            g_test_realtime_us += 8333;
+            PaceFrameStart();
+            const std::int64_t step = g_test_realtime_us - stamp();
+            whole = whole && step == 8333;
+            if (i >= 20) steady = steady && g_last_start - previous == vblank;
+            previous = g_last_start;
+        }
+        const std::int64_t anchor = [] {
+            LanternFrameClock::Grid grid;
+            LanternFrameClock::Current(grid);
+            return grid.anchor;
+        }();
+        Check(whole, "every step the game measures is one display period");
+        Check(steady, "once settled, frames start one display period apart");
+        Check(LanternFrameClock::FloorDiv(g_last_start - anchor, vblank) * vblank == g_last_start - anchor,
+              "an early frame settles onto a flip slot");
+        Check(g_test_deadline == g_last_start, "the wait is for the frame's own start");
+        const float slow = 1.0f / 30;
+        std::memcpy(timer + kTimerTarget, &slow, 4);
+        std::memset(timer + kTimerStamp, 0, 8);
+        PaceFrameStart();
+        Check(stamp() == 0 && g_last_start == 0, "a game target other than the frame rate keeps the game's own limiter");
+        LanternFrameClock::Clear();
+        LanternFrameClock::SetWaiter(nullptr);
+        g_image = saved_image;
+        std::free(paced);
+    }
+
+    {
+        const auto release = [](std::uint8_t* image) {
+#ifdef _WIN32
+            _aligned_free(image);
+#else
+            std::free(image);
+#endif
+        };
+        const auto uncapped_image = [&](const char* limit) {
+#ifdef _WIN32
+            _putenv_s("BB_FPS", "uncap");
+            _putenv_s("BB_FPS_LIMIT", limit);
+#else
+            setenv("BB_FPS", "uncap", 1);
+            setenv("BB_FPS_LIMIT", limit, 1);
+#endif
+            g_code.clear();
+            g_data.clear();
+            std::uint8_t* image = Image(size);
+            for (const ListWrite& w : kListWrites)
+                if (w.list == Uncapped) std::memcpy(image + w.offset, kListBlob + w.at + w.size, w.size);
+            SetFloat(image, kLongestStep, 1.0f / 30);
+            return image;
+        };
+        std::uint8_t* open = uncapped_image("0");
+        const std::vector<std::uint8_t> cave = WorldCave(), jump = WorldJump();
+        Check(std::memcmp(open + kWorldCave, UncappedListBytes(kWorldCave, kWorldCaveSize), kWorldCaveSize) == 0,
+              "the uncapped list's world step room is in place before the install");
+        Check(BbEngine::FrameRate::Install(open, size), "native frame rate installs over the uncapped list");
+        Check(std::fabs(g_target - 60.0f) < 1e-6f, "uncapped with no display refresh sets its steps for 60, as bbhost");
+        Check(std::memcmp(open + kWorldCave, cave.data(), cave.size()) == 0,
+              "uncapped: the physics world steps with the characters' frame time, not the list's at most 1/60");
+        Check(std::memcmp(open + kWorldStep, jump.data(), jump.size()) == 0, "uncapped: the world step jump stays");
+        const auto targets = [&](std::uint8_t* image, float want) {
+            int found = 0;
+            bool all = true;
+            for (const Site& s : kSites) {
+                if (s.kind != SiteKind::FrameModeTime) continue;
+                ++found;
+                all = all && std::fabs(FloatAt(image, s.offset) - want) < 1e-9f;
+            }
+            return found == 4 && all;
+        };
+        Check(targets(open, 1.0f / 60), "uncapped with no display refresh paces itself at 60, as bbhost's Display-Limited headless");
+        const Site* step = First(SiteKind::Step, false);
+        for (const float fps : {30.0f, 45.0f, 60.0f, 144.0f}) {
+            const float frame = std::max(1.0f / fps, 1.0f / 60);
+            SetFloat(open, kFrameTime, frame);
+            BbEngine::FrameRate::Tick();
+            Check(std::fabs(FloatAt(open, step->offset) - frame) < 1e-7f,
+                  "the data steps take the frame time the held pace gives");
+        }
+        SetFloat(open, kFrameTime, 0.0f);
+        BbEngine::FrameRate::Tick();
+        Check(std::fabs(FloatAt(open, step->offset) - 1.0f / 60) < 1e-7f, "a zero frame time changes nothing");
+        release(open);
+
+        BbEngine::FrameRate::SetDisplayRefresh(360);
+        std::uint8_t* fast = uncapped_image("0");
+        Check(BbEngine::FrameRate::Install(fast, size) && std::fabs(g_target - 360.0f) < 1e-6f,
+              "uncapped on a 360 Hz display sets its steps for 360");
+        Check(targets(fast, 1.0f / 360), "uncapped on a 360 Hz display paces at 360");
+        SetFloat(fast, kFrameTime, 1.0f / 360);
+        BbEngine::FrameRate::Tick();
+        Check(std::fabs(FloatAt(fast, step->offset) - 1.0f / 360) < 1e-7f, "at 360 FPS the data steps take 1/360");
+        release(fast);
+        BbEngine::FrameRate::SetDisplayRefresh(480);
+        std::uint8_t* faster = uncapped_image("0");
+        Check(BbEngine::FrameRate::Install(faster, size) && targets(faster, 1.0f / 480), "a 480 Hz display paces at 480");
+        release(faster);
+        BbEngine::FrameRate::SetDisplayRefresh(0);
+
+        std::uint8_t* custom = uncapped_image("144");
+        Check(BbEngine::FrameRate::Install(custom, size), "native frame rate installs with a custom limit");
+        Check(std::fabs(g_target - 144.0f) < 1e-6f, "a custom limit sets the steps for it");
+        Check(targets(custom, 1.0f / 144), "a custom limit paces at that limit");
+        release(custom);
+
+#ifdef _WIN32
+        _putenv_s("BB_FPS", "120");
+        _putenv_s("BB_FPS_LIMIT", "");
+#else
+        setenv("BB_FPS", "120", 1);
+        unsetenv("BB_FPS_LIMIT");
+#endif
+        g_code.clear();
+        g_data.clear();
+        std::uint8_t* fixed = Image(size);
+        const std::uint8_t listed[16] = {0xc7, 0x85, 0x7c, 0xff, 0xff, 0xff, 0xcd, 0xcc, 0x4c, 0x3c,
+                                         0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+        std::memcpy(fixed + kCharacterStep, listed, sizeof listed);
+        for (const FrameTimeSite& site : kFrameTimeSites)
+            std::memcpy(fixed + site.offset, site.before.data(), site.before.size());
+        fixed[kFrameTimeSites[3].offset] ^= 0xff;
+        Check(BbEngine::FrameRate::Install(fixed, size) && targets(fixed, 1.0f / 120), "a fixed rate paces at 1/target");
+        Check(std::memcmp(fixed + kCharacterStep, BbEngine::FrameRateRules::kCharacterStepLoad, 16) == 0,
+              "at 120 the character step reads the character's frame time, not the 90 list's 0.0125");
+        bool loads = true;
+        for (std::size_t i = 0; i < 3; ++i)
+            loads = loads && std::memcmp(fixed + kFrameTimeSites[i].offset, kFrameTimeSites[i].after.data(),
+                                         kFrameTimeSites[i].after.size()) == 0;
+        Check(loads, "the lock-on refresh, the clip drive's first path and the wind force read the frame's time");
+        Check(fixed[kFrameTimeSites[3].offset] == (kFrameTimeSites[3].before[0] ^ 0xff),
+              "a frame-time load whose code is not the game's is left");
+        const FrameTimeCounts again = ApplyFrameTimeSites(fixed, size);
+        Check(again.written == 0 && again.already == 3 && again.left == 1, "written loads are counted as in place");
+        Check(std::memcmp(fixed + kAiStep, BbEngine::FrameRateRules::kAiStepCode, 24) == 0 &&
+                  std::fabs(FloatAt(fixed, kAiStep + 24) - 1.0f / 120) < 1e-9f,
+              "by default the AI world step keeps the game's code at 1/target");
+        release(fixed);
+
+        const std::uint8_t bbhost_ai[] = {0x48, 0x8d, 0x0d, 0x7a, 0x40, 0x4c, 0x03, 0x48, 0x89, 0x8d, 0x40, 0xfe, 0xff, 0xff,
+                                          0x8b, 0x0d, 0x35, 0xec, 0x52, 0x03, 0x89, 0x8d, 0x48, 0xfe, 0xff, 0xff, 0x66, 0x90};
+        const std::vector<std::uint8_t> ai_code = AiStepCode();
+        Check(ai_code.size() == kAiStepSize && std::memcmp(ai_code.data(), bbhost_ai, sizeof bbhost_ai) == 0,
+              "the AI step's load is bbhost's bytes at our addresses");
+#ifdef _WIN32
+        _putenv_s("LANTERN_FRAMERATE_AI_STEP", "1");
+#else
+        setenv("LANTERN_FRAMERATE_AI_STEP", "1", 1);
+#endif
+        g_code.clear();
+        g_data.clear();
+        std::uint8_t* ai = Image(size);
+        Check(BbEngine::FrameRate::Install(ai, size), "native frame rate installs with the AI step switch on");
+        Check(std::memcmp(ai + kAiStep, ai_code.data(), ai_code.size()) == 0,
+              "LANTERN_FRAMERATE_AI_STEP=1 points the AI world step at the frame-time slot");
+        Check(ApplyAiStep(ai, size) == AiStepResult::Already, "a written AI step is counted as in place");
+        bool kept = true;
+        for (const Site* s : g_code) kept = kept && s->offset != kAiStep + 24;
+        Check(kept, "the rewritten AI step is not written over as a code step");
+        release(ai);
+        std::uint8_t* other = Image(size);
+        other[kAiStep + 3] ^= 0xff;
+        g_code.clear();
+        g_data.clear();
+        BbEngine::FrameRate::Install(other, size);
+        std::uint8_t changed[24];
+        std::memcpy(changed, BbEngine::FrameRateRules::kAiStepCode, sizeof changed);
+        changed[3] ^= 0xff;
+        Check(std::memcmp(other + kAiStep, changed, sizeof changed) == 0, "an AI step whose code is not the game's is left");
+        release(other);
+#ifdef _WIN32
+        _putenv_s("LANTERN_FRAMERATE_AI_STEP", "");
+#else
+        unsetenv("LANTERN_FRAMERATE_AI_STEP");
+#endif
+    }
 
     if (failures) return 1;
     std::puts("frame rate: ok");

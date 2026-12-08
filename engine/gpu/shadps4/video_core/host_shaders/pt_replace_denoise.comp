@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(push_constant) uniform Constants {
+    vec4 proj;
+    vec4 reproject[3];
+    vec2 size;
+    vec2 jitter;
+    vec2 prev_jitter;
+    vec2 prev_proj;
+    uint frame;
+    uint history;
+    float strength;
+    float radius;
+    float feedback;
+    float ao_amount;
+    float albedo_on;
+    float step_size;
+};
+
+#define gi_size (floor((size + 1.0) * 0.5))
+
+const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+const float FIREFLY_SIGMA = 8.0;
+const float FIREFLY_RELATIVE = 3.0;
+const float LUMA_SIGMA = 4.0;
+const float LUMA_RELATIVE = 1.0;
+const float LUMA_FROM_SPACING = 4.0;
+const float LUMA_EPSILON = 0.0001;
+const float PLANE_SCALE = 0.02;
+const float PLANE_FLOOR = 0.001;
+const float NORMAL_POWER = 16.0;
+const float STABLE_KEEP = 0.85;
+const float HISTORY_TOLERANCE = 0.04;
+const uint STABLE_HISTORY = 128u;
+
+layout(binding = 0) uniform texture2D geo_tex;
+layout(binding = 1) uniform texture2D src_tex;
+#if defined(STABLE)
+layout(binding = 2) uniform texture2D prev_tex;
+layout(binding = 3, rgba16f) uniform writeonly image2D dst_img;
+#else
+layout(binding = 2, rgba16f) uniform writeonly image2D dst_img;
+#endif
+
+vec3 viewPos(vec2 pixel, float z) {
+    const vec2 ndc = (pixel - jitter) / size * 2.0 - 1.0;
+    return vec3(ndc.x * z / proj.x, ndc.y * z / proj.y, z);
+}
+
+ivec2 fullPixel(ivec2 h) {
+    return min(h * 2, ivec2(size) - 1);
+}
+
+bool inside(ivec2 t) {
+    return all(greaterThanEqual(t, ivec2(0))) && all(lessThan(t, ivec2(gi_size)));
+}
+
+float pairWeight(vec4 g, vec3 p, ivec2 t) {
+    const ivec2 ft = fullPixel(t);
+    const vec4 gt = texelFetch(geo_tex, ft, 0);
+    if (gt.w <= 0.0 || !(g.w > 0.0)) {
+        return 0.0;
+    }
+    const vec3 pt = viewPos(vec2(ft) + 0.5, gt.w);
+    const float plane = abs(dot(g.xyz, pt - p));
+    return exp(-plane / (PLANE_SCALE * g.w + PLANE_FLOOR)) * pow(max(dot(g.xyz, gt.xyz), 0.0), NORMAL_POWER);
+}
+
+vec3 moments(ivec2 h, vec4 g, vec3 p, bool with_centre) {
+    vec3 m = vec3(0.0);
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            const ivec2 t = h + ivec2(x, y);
+            if ((x == 0 && y == 0 && !with_centre) || !inside(t)) {
+                continue;
+            }
+            const float w = pairWeight(g, p, t);
+            if (w > 0.0) {
+                const float l = dot(texelFetch(src_tex, t, 0).rgb, LUMA);
+                m += vec3(w, w * l, w * l * l);
+            }
+        }
+    }
+    return m;
+}
+
+float meanOf(vec3 m) {
+    return m.x > 1e-4 ? m.y / m.x : 0.0;
+}
+
+float sdOf(vec3 m) {
+    if (!(m.x > 1e-4)) {
+        return 0.0;
+    }
+    const float mean = m.y / m.x;
+    return sqrt(max(m.z / m.x - mean * mean, 0.0));
+}
+
+#if defined(FIREFLY)
+
+void main() {
+    const ivec2 h = ivec2(gl_GlobalInvocationID.xy);
+    if (!inside(h)) {
+        return;
+    }
+    const vec4 centre = texelFetch(src_tex, h, 0);
+    const ivec2 fh = fullPixel(h);
+    const vec4 g = texelFetch(geo_tex, fh, 0);
+    if (g.w <= 0.0) {
+        imageStore(dst_img, h, vec4(0.0));
+        return;
+    }
+    const vec3 p = viewPos(vec2(fh) + 0.5, g.w);
+    const vec3 m = moments(h, g, p, false);
+    vec3 c = centre.rgb;
+    if (m.x > 1e-4) {
+        const float limit = meanOf(m) * (1.0 + FIREFLY_RELATIVE) + FIREFLY_SIGMA * sdOf(m);
+        const float l = dot(c, LUMA);
+        if (l > limit) {
+            c *= limit / l;
+        }
+    }
+    imageStore(dst_img, h, vec4(c, centre.a));
+}
+
+#elif defined(ATROUS)
+
+void main() {
+    const ivec2 h = ivec2(gl_GlobalInvocationID.xy);
+    if (!inside(h)) {
+        return;
+    }
+    const vec4 centre = texelFetch(src_tex, h, 0);
+    const ivec2 fh = fullPixel(h);
+    const vec4 g = texelFetch(geo_tex, fh, 0);
+    if (g.w <= 0.0) {
+        imageStore(dst_img, h, vec4(0.0));
+        return;
+    }
+    const vec3 p = viewPos(vec2(fh) + 0.5, g.w);
+    const float lc = dot(centre.rgb, LUMA);
+    const int spacing = int(step_size);
+    const bool use_luma = float(spacing) >= LUMA_FROM_SPACING;
+    const float spread = use_luma ? LUMA_SIGMA * sdOf(moments(h, g, p, true)) : 0.0;
+    const float kernel[3] = float[3](0.375, 0.25, 0.0625);
+    vec3 sum = vec3(0.0);
+    float wsum = 0.0;
+    for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x) {
+            const ivec2 t = h + ivec2(x, y) * spacing;
+            if (!inside(t)) {
+                continue;
+            }
+            const vec3 c = texelFetch(src_tex, t, 0).rgb;
+            const float lt = dot(c, LUMA);
+            const float w = kernel[abs(x)] * kernel[abs(y)] * pairWeight(g, p, t) *
+                            (use_luma ? exp(-abs(lt - lc) / (spread + LUMA_RELATIVE * max(lc, lt) + LUMA_EPSILON))
+                                      : 1.0);
+            sum += c * w;
+            wsum += w;
+        }
+    }
+    imageStore(dst_img, h, vec4(wsum > 1e-5 ? sum / wsum : centre.rgb, centre.a));
+}
+
+#elif defined(STABLE)
+
+void main() {
+    const ivec2 h = ivec2(gl_GlobalInvocationID.xy);
+    if (!inside(h)) {
+        return;
+    }
+    const vec4 centre = texelFetch(src_tex, h, 0);
+    const ivec2 fh = fullPixel(h);
+    const vec4 g = texelFetch(geo_tex, fh, 0);
+    if (g.w <= 0.0) {
+        imageStore(dst_img, h, vec4(0.0));
+        return;
+    }
+    if ((history & STABLE_HISTORY) == 0u) {
+        imageStore(dst_img, h, centre);
+        return;
+    }
+    vec3 lo = centre.rgb;
+    vec3 hi = centre.rgb;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            const ivec2 t = h + ivec2(x, y);
+            if (!inside(t) || texelFetch(geo_tex, fullPixel(t), 0).w <= 0.0) {
+                continue;
+            }
+            const vec3 c = texelFetch(src_tex, t, 0).rgb;
+            lo = min(lo, c);
+            hi = max(hi, c);
+        }
+    }
+    const vec4 v = vec4(viewPos(vec2(fh) + 0.5, g.w), 1.0);
+    const vec3 q = vec3(dot(reproject[0], v), dot(reproject[1], v), dot(reproject[2], v));
+    if (q.z < 1e-3) {
+        imageStore(dst_img, h, centre);
+        return;
+    }
+    const vec2 uv = q.xy * prev_proj / q.z * 0.5 + 0.5;
+    const vec2 hf = ((uv * size + prev_jitter) - 0.5) * 0.5;
+    const ivec2 b = ivec2(floor(hf));
+    const vec2 f = hf - vec2(b);
+    vec3 sum = vec3(0.0);
+    float wsum = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        const ivec2 o = ivec2(i & 1, i >> 1);
+        const ivec2 t = b + o;
+        if (!inside(t)) {
+            continue;
+        }
+        const vec4 pv = texelFetch(prev_tex, t, 0);
+        if (pv.a <= 0.0 || abs(pv.a - q.z) > HISTORY_TOLERANCE * q.z) {
+            continue;
+        }
+        const float w = (o.x == 0 ? 1.0 - f.x : f.x) * (o.y == 0 ? 1.0 - f.y : f.y);
+        sum += pv.rgb * w;
+        wsum += w;
+    }
+    if (!(wsum > 1e-4)) {
+        imageStore(dst_img, h, centre);
+        return;
+    }
+    const vec3 hist = clamp(sum / wsum, lo, hi);
+    const vec3 c = mix(centre.rgb, hist, STABLE_KEEP * clamp(wsum, 0.0, 1.0));
+    imageStore(dst_img, h, vec4(any(isnan(c)) || any(isinf(c)) ? centre.rgb : c, centre.a));
+}
+
+#endif

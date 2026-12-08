@@ -191,9 +191,6 @@ namespace BloodborneLauncher
             (_sidebarNav ? _classicPlay : _playItem).IsChecked = true;
             UpdatePlayButton();
             var args = Environment.GetCommandLineArgs();
-            // --test-trophy: a sample notification, to check how it looks over the game.
-            if (args.Contains("--test-trophy"))
-                TrophyToast.Announce(TrophyTracker.ById[14]);
             ws.Log(Paths.IsPortDir(Paths.PortDir)
                     ? L.F($"Lantern Engine ready. Engine: {Paths.PortDir}")
                     : L.T("Lantern Engine ready. Choose the engine folder in Settings."),
@@ -740,7 +737,7 @@ namespace BloodborneLauncher
         {
             var ws = Workspace.Current;
             var choice = Prompt.Choose(L.T("The game crashed"),
-                L.F($"{CrashReport.Explain(code)} It ran for {SessionStats.Duration(session.Length)}.\n\n") +
+                L.F($"{EngineCrashSummary.Cause(code) ?? EngineCrashSummary.Fallback(code)} It ran for {SessionStats.Duration(session.Length)}.\n\n") +
                 L.T("Safe mode starts the next run with the experimental engine options and mods off. ") +
                 L.T("Copy report puts the details and the end of the log on the clipboard, for a bug report."),
                 L.T("Close"), L.T("Copy report"), L.T("Use safe mode"));
@@ -748,7 +745,7 @@ namespace BloodborneLauncher
             {
                 try
                 {
-                    if (ClipboardText.Set(CrashReport.Build(ws.Settings, ws.Ini, code)))
+                    if (ClipboardText.Set(EngineCrashSummary.Summary(code) ?? EngineCrashSummary.Fallback(code)))
                         ws.Log(L.T("Crash report copied to the clipboard."), LogLevel.Good);
                     else
                         ws.Log(L.T("Could not copy the report: another program is using the clipboard."), LogLevel.Warn);
@@ -1099,7 +1096,7 @@ namespace BloodborneLauncher
             var running = Workspace.Current.Game.Running;
             if (running && _gameStartedUtc == null) _gameStartedUtc = DateTime.UtcNow;
             if (!running) _gameStartedUtc = null;
-            DiscordPresence.Update(Workspace.Current.Settings, running, _gameStartedUtc);
+            Workspace.Current.SaveSoon();
         }
 
         private void OnClosing(object? sender, WindowClosingEventArgs e)
@@ -1108,7 +1105,6 @@ namespace BloodborneLauncher
             Workspace.Current.SaveNow();
             if (_closing || !Workspace.Current.Game.Running)
             {
-                DiscordPresence.Stop();
                 return;
             }
             e.Cancel = true;
@@ -1604,12 +1600,12 @@ namespace BloodborneLauncher
         // ---------------------------------------------------------------- play
 
         /// <summary>The one place the game is started from, so the title bar and the Play page agree.</summary>
-        public async Task PlayOrStopAsync()
+        public async Task PlayOrStopAsync(bool safeMode = false)
         {
             var ws = Workspace.Current;
             if (ws.Game.Running)
             {
-                await ws.StopGameAsync();
+                if (!safeMode) await ws.StopGameAsync();
                 return;
             }
 
@@ -1633,13 +1629,20 @@ namespace BloodborneLauncher
             var ini = ws.Ini;
             // A connected Hunter's Dream account plays in its own co-op pool (the engine's thd backend);
             // decided here, not only when the Online page is opened.
-            ini.Set("online_pool", s.HuntersDreamToken.Length > 0 && s.Str("hd_name").Length > 0 ? "huntersdream" : "");
+            OnlineSettings.ChoosePool(ini, s);
             var seamlessRoom = ini.Get("seamless_enabled") == "1";
             if (seamlessRoom)
             {
                 var host = ini.Get("seamless_role", "guest") == "host";
                 var direct = ini.Get("seamless_direct") == "1";
-                var missing = direct ? !host && ini.Get("seamless_direct_host").Length == 0 : ini.Get("seamless_room").Length == 0;
+                if (SeamlessPlay.NeedsHostRoom(host, direct, ini.Get("seamless_host_room"), s.SeamlessHostPassword))
+                {
+                    ini.Set("seamless_host_room", SeamlessPlay.RandomText(SeamlessPlay.RoomLength));
+                    s.SeamlessHostPassword = SeamlessPlay.RandomText(SeamlessPlay.PasswordLength);
+                    ws.SaveNow();
+                }
+                var missing = SeamlessPlay.Missing(host, direct, ini.Get("seamless_room"), ini.Get("seamless_host_room"),
+                                                   s.SeamlessHostPassword, ini.Get("seamless_direct_host"));
                 if (missing)
                 {
                     Prompt.Tell(L.T("Seamless co-op"), host
@@ -1698,9 +1701,6 @@ namespace BloodborneLauncher
                 ws.Log(choice == 1 ? L.F($"{names}: kept on while online; Play online will not reach the server.")
                     : L.F($"{names}: left out while online; it applies again with online off."), LogLevel.Step);
             }
-
-            if (!HuntersDream.OnlinePaused && ini.Get("online_enabled") == "1")
-                await Online.PrepareTrustAsync();
 
             // A third-party resolution patch while the output resolution sets the game's resolution
             // and UI itself: it would keep its own shape (black bars) and stop the widescreen hooks.
@@ -1846,7 +1846,9 @@ namespace BloodborneLauncher
                 if (!start) return;
             }
 
-            var error = ws.StartGame();
+            if (!await SignInBeforeStartAsync()) return;
+
+            var error = ws.StartGame(safeMode);
             if (error != null)
             {
                 Prompt.Tell(L.T("Could not start the game"), error);
@@ -1854,6 +1856,33 @@ namespace BloodborneLauncher
             }
             if (s.Bool("switch_to_output"))
                 Show("output");
+        }
+
+        private async Task<bool> SignInBeforeStartAsync()
+        {
+            var ws = Workspace.Current;
+            var s = ws.Settings;
+            var token = s.HuntersDreamToken;
+            var name = s.Str("hd_name");
+            if (token.Length == 0 || name.Length == 0 || !ThdStart.GoesOnline((key, fallback) => ws.Ini.Get(key, fallback)))
+                return true;
+            var state = await ThdStart.Current.ForPlayAsync(token, cancel => HuntersDream.WhoAmIAsync(token, cancel), ThdStart.Timeout);
+            var refused = ThdStart.Refusal(state, s.HuntersDreamRefused);
+            if (refused != s.HuntersDreamRefused)
+            {
+                s.Set("hd_refused", refused);
+                ws.SaveNow();
+            }
+            if (refused.Length == 0)
+                return true;
+            ws.Log(L.F($"The Hunter's Dream refused the sign-in as {name} ({refused}): this start plays offline."), LogLevel.Warn);
+            var choice = Prompt.Choose(L.T("The Hunter's Dream refused the sign-in"),
+                L.F($"The Hunter's Dream refused this PC's sign-in as {name} ({refused}), so this start plays offline: nobody can summon or invite you.\n\n") +
+                L.T("Sign in again on the Online page: Hunter's Dream account › Sign in again."),
+                L.T("Play offline"), L.T("Open the Online page"));
+            if (choice == 1)
+                Show("online");
+            return choice == 0;
         }
 
         private void UpdatePlayButton()

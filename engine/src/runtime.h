@@ -21,11 +21,16 @@ typedef sigjmp_buf RuntimeRecoverBuf;
 #endif
 extern __thread RuntimeRecoverBuf *runtime_fault_recover;
 void runtime_restart(void);
+void bbport_settings_flush_for_exit(void) __attribute__((weak));
+static inline void runtime_flush_settings(void) {
+    if (bbport_settings_flush_for_exit) bbport_settings_flush_for_exit();
+}
 #define ABI __attribute__((sysv_abi))
 typedef void (ABI *GuestCallback)(void);
 void runtime_finalize(void *dso);
 void runtime_memory_report(void);
 uint64_t runtime_memory_regions(void);
+void runtime_memory_reset_counts(uint64_t *reset, uint64_t *zeroed_late, uint64_t *zeroed_at_once, int *on);
 int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
 int runtime_memory_guest_writable(uintptr_t address, uint64_t size);
 int runtime_memory_restore_access(void *context, uintptr_t address, int repeated);

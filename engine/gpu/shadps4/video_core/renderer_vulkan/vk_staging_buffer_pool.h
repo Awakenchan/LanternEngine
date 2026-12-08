@@ -77,6 +77,19 @@ private:
     void TrimLarge(std::vector<LargeBuffer>& cache, u64 idle_frames);
 
     void PublishStats() const;
+    void ReportVram();
+    void TrimVramOverKeep();
+    u64 vram_keep = 0;
+    bool vram_returns = false;
+    u32 last_loading_second = 0;
+    u32 last_given_second = 0;
+    u64 vram_given_back = 0;
+    u64 vram_frame_bytes = 0;
+    u64 vram_frame_peak = 0;
+    u64 vram_window_bytes = 0;
+    u64 vram_window_frames = 0;
+    u32 vram_report_second = 0;
+    u64 PoolBytes(u32 type) const;
 
     const Instance& instance;
     Scheduler& scheduler;

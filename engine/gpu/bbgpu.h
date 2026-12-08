@@ -37,8 +37,14 @@ int bbgpu_text_input_poll(char *out_utf8, uint64_t size);
 int bbgpu_overlay_captures_input(void);
 int bbgpu_window_in_background(void);
 void bbgpu_anti_lag_before_input(void);
+void bbgpu_pacing_pad_read(void);
 /* Patches the loaded image before the game runs (image still writable): libGnm entry hooks. */
 void bbgpu_patch_image(unsigned char *image, uint64_t size);
+/* sceNpTrophyUnlockTrophy reached the runtime: the engine records it in trophies.log and shows it. */
+void bbgpu_trophy_unlocked(int trophy, const char *role);
+/* bb-probe --crash-summary <context file>: writes crash_summary.txt and crash_cause.txt after a run
+ * ended badly; runs before anything of the game is set up. */
+int bbgpu_crash_summary(int argc, char **argv);
 /* Number of symbols registered by the vendored libraries (diagnostics). */
 unsigned bbgpu_symbol_count(void);
 #ifdef __cplusplus

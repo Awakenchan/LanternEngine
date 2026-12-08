@@ -3,6 +3,7 @@
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_scalar_block_layout : require
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -29,6 +30,11 @@ layout(binding = 2) uniform texture2D prev_tex;
 layout(binding = 3, rgba16f) uniform writeonly image2D gi_img;
 layout(binding = 4) uniform texture2D albedo_tex;
 layout(binding = 5) uniform accelerationStructureEXT scene;
+layout(binding = 6) uniform texture2D motion_tex;
+layout(std430, binding = 7) readonly buffer BounceLights { uint w[]; } bounce_lights;
+layout(scalar, binding = 8) readonly buffer ShadowCb { uint d[]; } shadow_cb;
+layout(std430, binding = 9) readonly buffer SkyTable { uint w[]; } sky_table;
+layout(binding = 10) uniform texture2D group_tex;
 
 #define gi_size (floor((size + 1.0) * 0.5))
 
@@ -40,6 +46,164 @@ const float TEMPORAL = 0.1;
 const float ENERGY = 0.5;
 const float FEEDBACK = 0.5;
 const float HISTORY_TOLERANCE = 0.04;
+const uint PATH = 8u;
+const int PATH_RAYS = 4;
+const int PATH_RAYS_MORE = 8;
+const uint MORE_RAYS = 32u;
+const float PATH_TEMPORAL = 0.0625;
+const float SKY = 0.6;
+const float OFFSCREEN = 0.35;
+const float CUT_PIXELS = 160.0;
+const uint LIGHTS = 16u;
+const uint LIGHT_HEAD = 4u;
+const uint LIGHT_WORDS = 8u;
+const uint SHADOW_AT = 7u;
+const uint CANDIDATES = 8u;
+const float HIT_ALBEDO = 0.35;
+const float HIT_REACH = 0.02;
+const float LAMP_CLEARANCE = 0.35;
+const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+const uint REPLACE = 64u;
+const uint TABLE_SUN = 1u;
+const uint TABLE_SKY = 2u;
+const uint TABLE_HEAD = 8u;
+const uint TABLE_GROUP = 4u;
+const vec3 FALLBACK_SKY = vec3(0.035, 0.045, 0.06);
+const float INV_PI = 0.31830989;
+const float REPLACE_MOST = 4.0;
+const float ALBEDO_MOST = 0.9;
+const float REPLACE_REACH = 60.0;
+const float SUN_REACH = 200.0;
+const float MOTION_REACH = 48.0;
+const float MOTION_FLOOR = 0.35;
+
+bool pathMode() { return (history & PATH) != 0u; }
+bool lightsMode() { return (history & LIGHTS) != 0u; }
+bool replaceMode() { return (history & REPLACE) != 0u; }
+
+shared vec3 shared_sun;
+uint sun_base;
+float scb(int i) { return uintBitsToFloat(shadow_cb.d[sun_base + uint(i)]); }
+vec4 srow(int i) { return vec4(scb(i), scb(i + 1), scb(i + 2), scb(i + 3)); }
+
+vec3 sunFromShadow() {
+    const mat4 to_view = transpose(mat4(srow(0), srow(4), srow(8), srow(12)));
+    const mat4 rows = transpose(transpose(mat4(srow(16), srow(20), srow(28), srow(24))) * inverse(to_view));
+    const vec4 far_point = vec4(0.0, 0.0, 1.0, 1.0);
+    const float w = dot(rows[2], far_point);
+    const float lu = dot(rows[0], far_point) / w;
+    const float lv = dot(rows[1], far_point) / w;
+    const float lz = dot(rows[3], far_point) / w;
+    const vec3 dir = normalize(cross(rows[0].xyz - lu * rows[2].xyz, rows[1].xyz - lv * rows[2].xyz));
+    const vec3 toward = dot(rows[3].xyz - lz * rows[2].xyz, dir) > 0.0 ? -dir : dir;
+    return any(isnan(toward)) || any(isinf(toward)) ? vec3(0.0) : toward;
+}
+
+float tableWord(uint i) { return uintBitsToFloat(sky_table.w[i]); }
+
+vec3 screenRadiance(vec3 c) { return mix(min(c, vec3(RADIANCE_CLAMP)), vec3(0.0), isnan(c)); }
+
+vec3 skyAt(uint group) {
+    if ((sky_table.w[1] & TABLE_SKY) == 0u || group >= sky_table.w[0]) {
+        return FALLBACK_SKY;
+    }
+    const uint at = TABLE_HEAD + group * TABLE_GROUP;
+    if (sky_table.w[at + 3u] == 0u) {
+        return FALLBACK_SKY;
+    }
+    return vec3(tableWord(at), tableWord(at + 1u), tableWord(at + 2u));
+}
+
+uint groupAt(ivec2 pixel) {
+    const float a = texelFetch(group_tex, pixel, 0).a;
+    return a > 0.0 ? uint(trunc(255.0 * a)) : 0u;
+}
+
+float lightWord(uint i) { return uintBitsToFloat(bounce_lights.w[i]); }
+vec3 lightVec(uint i) { return vec3(lightWord(i), lightWord(i + 1u), lightWord(i + 2u)); }
+
+float nextUniform(inout uint seed) {
+    seed = seed * 747796405u + 2891336453u;
+    const uint mixed = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
+    return float((mixed >> 22u) ^ mixed) * (1.0 / 4294967296.0);
+}
+
+bool unblocked(vec3 origin, vec3 dir, float tmax, uint mask) {
+    const float tmin = HIT_REACH * 0.5;
+    if (!(tmax > tmin)) {
+        return true;
+    }
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, mask, origin, tmin,
+                          dir, tmax);
+    rayQueryProceedEXT(query);
+    return rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+float lampTarget(uint at, vec3 hit, vec3 facing, out vec3 light) {
+    const vec3 to_light = lightVec(at) - hit;
+    const float d2 = max(dot(to_light, to_light), LAMP_CLEARANCE * LAMP_CLEARANCE);
+    const float atten = max(0.0, 1.0 / d2 - lightWord(at + 3u));
+    const float n_dot_l = max(dot(facing, to_light) * inversesqrt(d2), 0.0);
+    light = lightVec(at + 4u) * (atten * n_dot_l);
+    return dot(light, LUMA);
+}
+
+vec3 tracedLight(vec3 hit, vec3 dir, inout uint seed) {
+    const vec3 facing = -dir;
+    const vec3 origin = hit + facing * HIT_REACH;
+    const vec3 sum = vec3(0.0);
+    const uint count = bounce_lights.w[0];
+    if (count == 0u) {
+        return sum;
+    }
+    uint chosen = 0u;
+    float chosen_target = 0.0;
+    float weight_sum = 0.0;
+    vec3 chosen_light = vec3(0.0);
+    for (uint k = 0u; k < CANDIDATES; ++k) {
+        const uint i = min(uint(nextUniform(seed) * float(count)), count - 1u);
+        const uint at = LIGHT_HEAD + i * LIGHT_WORDS;
+        vec3 light;
+        const float target = lampTarget(at, hit, facing, light);
+        if (!(target > 0.0)) {
+            continue;
+        }
+        const float w = target * float(count);
+        weight_sum += w;
+        if (nextUniform(seed) * weight_sum < w) {
+            chosen = at;
+            chosen_target = target;
+            chosen_light = light;
+        }
+    }
+    if (!(chosen_target > 0.0)) {
+        return sum;
+    }
+    const vec3 to_light = lightVec(chosen) - hit;
+    const float dist = length(to_light);
+    if (bounce_lights.w[chosen + SHADOW_AT] != 0u &&
+        !unblocked(origin, to_light / max(dist, 1e-6), dist - LAMP_CLEARANCE, 0xffu)) {
+        return sum;
+    }
+    return sum + chosen_light * (HIT_ALBEDO * weight_sum / (float(CANDIDATES) * chosen_target));
+}
+
+vec3 skyRadiance(vec3 origin, vec3 dir) {
+    const vec3 far_point = origin + dir * 1000.0;
+    if (far_point.z < 1e-3) {
+        return vec3(0.0);
+    }
+    const vec2 ndc = far_point.xy * proj.xy / far_point.z;
+    const ivec2 q = ivec2(floor((ndc * 0.5 + 0.5) * size + jitter));
+    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(size)))) {
+        return vec3(0.0);
+    }
+    if (texelFetch(geo_tex, q, 0).w > 0.0) {
+        return vec3(0.0);
+    }
+    return screenRadiance(texelFetch(color_tex, q, 0).rgb) * SKY;
+}
 
 vec3 viewPos(vec2 pixel, float z) {
     const vec2 ndc = (pixel - jitter) / size * 2.0 - 1.0;
@@ -59,7 +223,7 @@ bool historyCoord(vec3 pos, out vec2 hf, out float zp) {
     return true;
 }
 
-vec3 sampleHistory(vec2 hf, float zp, out float conf) {
+vec3 sampleHistory(vec2 hf, float zp, float tolerance, out float conf) {
     const ivec2 gmax = ivec2(gi_size) - 1;
     const ivec2 b = ivec2(floor(hf));
     const vec2 f = hf - vec2(b);
@@ -72,7 +236,7 @@ vec3 sampleHistory(vec2 hf, float zp, out float conf) {
             continue;
         }
         const vec4 pv = texelFetch(prev_tex, t, 0);
-        if (pv.a <= 0.0 || abs(pv.a - zp) > HISTORY_TOLERANCE * zp) {
+        if (pv.a <= 0.0 || abs(pv.a - zp) > HISTORY_TOLERANCE * tolerance * zp) {
             continue;
         }
         const float w = (o.x == 0 ? 1.0 - f.x : f.x) * (o.y == 0 ? 1.0 - f.y : f.y);
@@ -83,19 +247,27 @@ vec3 sampleHistory(vec2 hf, float zp, out float conf) {
     return wsum > 1e-4 ? sum / wsum : vec3(0.0);
 }
 
-vec3 hitRadiance(vec3 hit, vec3 dir, vec3 pos) {
+vec3 hitRadiance(vec3 hit, vec3 dir, vec3 pos, inout uint seed) {
     if (hit.z < 1e-3) {
-        return vec3(0.0);
+        return lightsMode() ? min(tracedLight(hit, dir, seed), vec3(RADIANCE_CLAMP)) : vec3(0.0);
     }
     const vec2 ndc = hit.xy * proj.xy / hit.z;
     const vec2 pixel = (ndc * 0.5 + 0.5) * size + jitter;
     const ivec2 q = ivec2(floor(pixel));
     if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(size)))) {
-        return vec3(0.0);
+        if (lightsMode()) {
+            return min(tracedLight(hit, dir, seed), vec3(RADIANCE_CLAMP));
+        }
+        if (!pathMode()) {
+            return vec3(0.0);
+        }
+        const vec2 here = (pos.xy * proj.xy / max(pos.z, 1e-3) * 0.5 + 0.5) * size + jitter;
+        const ivec2 own = clamp(ivec2(floor(here)), ivec2(0), ivec2(size) - 1);
+        return screenRadiance(texelFetch(color_tex, own, 0).rgb) * OFFSCREEN;
     }
     const vec4 g = texelFetch(geo_tex, q, 0);
     if (g.w <= 0.0 || abs(g.w - hit.z) > 0.1 + 0.02 * hit.z) {
-        return vec3(0.0);
+        return lightsMode() ? min(tracedLight(hit, dir, seed), vec3(RADIANCE_CLAMP)) : vec3(0.0);
     }
     const float facing = clamp(dot(g.xyz, -dir), 0.0, 1.0);
     if (facing <= 0.0) {
@@ -116,10 +288,64 @@ vec3 hitRadiance(vec3 hit, vec3 dir, vec3 pos) {
             }
         }
     }
-    return min(c, vec3(RADIANCE_CLAMP)) * facing;
+    return screenRadiance(c) * facing;
+}
+
+vec3 sunAtHit(vec3 hit, vec3 dir) {
+    const vec3 sun = shared_sun;
+    if ((sky_table.w[1] & TABLE_SUN) == 0u || dot(sun, sun) < 0.5) {
+        return vec3(0.0);
+    }
+    const vec3 facing = -dir;
+    const float ndl = dot(facing, sun);
+    if (!(ndl > 0.0) || !unblocked(hit + facing * HIT_REACH, sun, SUN_REACH, 0xffu)) {
+        return vec3(0.0);
+    }
+    return vec3(tableWord(4u), tableWord(5u), tableWord(6u)) * (HIT_ALBEDO * INV_PI * ndl);
+}
+
+vec3 bounceAlbedo(vec3 hit) {
+    if (albedo_on > 0.5 && hit.z >= 1e-3) {
+        const vec2 ndc = hit.xy * proj.xy / hit.z;
+        const ivec2 q = ivec2(floor((ndc * 0.5 + 0.5) * size + jitter));
+        if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, ivec2(size)))) {
+            const vec4 g = texelFetch(geo_tex, q, 0);
+            if (g.w > 0.0 && abs(g.w - hit.z) <= 0.1 + 0.02 * hit.z) {
+                const vec3 a = texelFetch(albedo_tex, q, 0).rgb;
+                if (!any(isnan(a)) && !any(isinf(a))) {
+                    return clamp(a, vec3(0.0), vec3(ALBEDO_MOST));
+                }
+            }
+        }
+    }
+    return vec3(HIT_ALBEDO);
+}
+
+vec3 replaceHit(vec3 hit, vec3 dir, inout uint seed) {
+    const vec3 tint = bounceAlbedo(hit);
+    vec3 c = (tracedLight(hit, dir, seed) + sunAtHit(hit, dir)) * (tint / HIT_ALBEDO);
+    if ((history & 1u) != 0u && feedback > 0.0) {
+        vec2 hf;
+        float zp;
+        if (historyCoord(hit, hf, zp)) {
+            const ivec2 hn = ivec2(floor(hf + 0.5));
+            if (all(greaterThanEqual(hn, ivec2(0))) && all(lessThan(hn, ivec2(gi_size)))) {
+                const vec4 pv = texelFetch(prev_tex, hn, 0);
+                if (pv.a > 0.0 && abs(pv.a - zp) < HISTORY_TOLERANCE * zp) {
+                    c += pv.rgb * (FEEDBACK * feedback) * tint;
+                }
+            }
+        }
+    }
+    return clamp(c, vec3(0.0), vec3(REPLACE_MOST));
 }
 
 void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        sun_base = sky_table.w[2];
+        shared_sun = replaceMode() && (sky_table.w[1] & TABLE_SUN) != 0u ? sunFromShadow() : vec3(0.0);
+    }
+    barrier();
     const ivec2 h = ivec2(gl_GlobalInvocationID.xy);
     if (h.x >= int(gi_size.x) || h.y >= int(gi_size.y)) {
         return;
@@ -139,33 +365,76 @@ void main() {
     const vec3 tangent = normalize(abs(n.y) < 0.9 ? cross(n, vec3(0.0, 1.0, 0.0))
                                                   : cross(n, vec3(1.0, 0.0, 0.0)));
     const vec3 bitangent = cross(n, tangent);
-    const vec2 noise = fract(vec2(pixel) * vec2(0.7548776662, 0.5698402910) +
-                             float(frame & 255u) * vec2(0.6180339887, 0.3819660113));
+    uint scramble = (uint(pixel.x) * 2654435761u ^ uint(pixel.y) * 2246822519u) | 1u;
+    const vec2 offset = vec2(nextUniform(scramble), nextUniform(scramble));
+    const vec2 noise = fract(offset + float(frame & 255u) * vec2(0.6180339887, 0.3819660113));
     vec3 total = vec3(0.0);
-    for (int i = 0; i < RAYS; ++i) {
-        const float u = fract(noise.x + float(i) / float(RAYS));
+    uint seed = (uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + frame * 26699u) | 1u;
+    const int rays = pathMode() ? ((history & MORE_RAYS) != 0u ? PATH_RAYS_MORE : PATH_RAYS) : RAYS;
+    const bool replacing = replaceMode();
+    const vec3 sky = replacing ? skyAt(groupAt(pixel)) : vec3(0.0);
+    const float reach_max = replacing ? REPLACE_REACH : REACH;
+    for (int i = 0; i < rays; ++i) {
+        const float u = fract(noise.x + float(i) / float(rays));
         const float a = 6.2831853 * fract(noise.y + float(i) * 0.61803399);
         const float s = sqrt(u);
         const vec3 dir = normalize(tangent * (s * cos(a)) + bitangent * (s * sin(a)) +
                                    n * sqrt(max(1.0 - u, 0.0)));
         rayQueryEXT query;
-        rayQueryInitializeEXT(query, scene, gl_RayFlagsOpaqueEXT, 0xffu, origin, reach * 0.5, dir, REACH);
+        rayQueryInitializeEXT(query, scene, gl_RayFlagsOpaqueEXT, 0xffu, origin, reach * 0.5, dir, reach_max);
         rayQueryProceedEXT(query);
         if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            if (replacing) {
+                total += sky;
+            } else if (pathMode()) {
+                total += skyRadiance(origin, dir);
+            }
             continue;
         }
         const float t = rayQueryGetIntersectionTEXT(query, true);
+        if (replacing) {
+            total += replaceHit(origin + dir * t, dir, seed);
+            continue;
+        }
         const float r = t / REACH;
-        total += hitRadiance(origin + dir * t, dir, pos) * (1.0 - r * r);
+        total += hitRadiance(origin + dir * t, dir, pos, seed) * (1.0 - r * r);
     }
-    vec3 gi = max(ENERGY * total / float(RAYS), vec3(0.0));
+    vec3 gi = max((replacing ? 1.0 : ENERGY) * total / float(rays), vec3(0.0));
+    if (replacing) {
+        gi = any(isnan(gi)) || any(isinf(gi)) ? vec3(0.0) : min(gi, vec3(REPLACE_MOST));
+    }
     if ((history & 1u) != 0u) {
         vec2 hf;
         float zp;
         if (historyCoord(pos, hf, zp)) {
+            float tolerance = 1.0;
+            float keep = 1.0;
+            const bool rejects_motion = (history & 4u) != 0u || lightsMode() || replacing;
+            if (rejects_motion) {
+                const vec2 here = vec2(pixel) + 0.5 - jitter;
+                vec2 motion = hf * 2.0 + 0.5 - prev_jitter - here;
+                if ((history & 4u) != 0u) {
+                    const vec4 object = texelFetch(motion_tex, pixel, 0);
+                    const float object_z = proj.w / min(object.a - proj.z, -1e-8);
+                    if (object.b > 0.99 && !any(isnan(object.rg)) && !any(isinf(object.rg)) &&
+                        abs(object_z - z) < 0.05 + 0.02 * z) {
+                        motion = object.rg;
+                        hf = ((here + motion + prev_jitter) - 0.5) * 0.5;
+                        tolerance = 3.0;
+                    }
+                }
+                keep = clamp(1.0 - length(motion) / MOTION_REACH, MOTION_FLOOR, 1.0);
+            }
             float conf;
-            const vec3 hist = sampleHistory(hf, zp, conf);
-            gi = mix(gi, hist, (1.0 - TEMPORAL) * clamp(conf, 0.0, 1.0));
+            const vec3 hist = sampleHistory(hf, zp, tolerance, conf);
+            float weight = (1.0 - (pathMode() ? PATH_TEMPORAL : TEMPORAL)) * clamp(conf, 0.0, 1.0);
+            if (pathMode() && length(hf * 2.0 + 0.5 - prev_jitter - (vec2(pixel) + 0.5 - jitter)) > CUT_PIXELS) {
+                weight = 0.0;
+            }
+            if (rejects_motion) {
+                weight *= keep * clamp(conf, 0.0, 1.0);
+            }
+            gi = mix(gi, hist, weight);
         }
     }
     imageStore(gi_img, h, vec4(gi, z));

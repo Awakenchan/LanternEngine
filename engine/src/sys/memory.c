@@ -393,12 +393,11 @@ static int backing_open(void) {
 }
 
 static void backing_touch(uint64_t phys, uint64_t size) {
-    (void)phys;
-    (void)size;
+    win_mem_reuse(phys, size);
 }
 
 static void backing_clear(uint64_t phys, uint64_t size) {
-    win_mem_zero(phys, size);
+    win_mem_retire(phys, size);
 }
 #else
 typedef struct {
@@ -834,6 +833,7 @@ static int32_t flexible_map_held(void **address, uint64_t size, int prot, int fl
     if (flex_in_use + size > FLEX_LIMIT || backing_open()) return E_NO_MEMORY;
     uint64_t phys = flex_take(size);
     if (phys == UINT64_MAX) return E_NO_MEMORY;
+    backing_touch(phys, size);
     int32_t result = place_range(address, size, prot, flags, PAGE_SIZE_GUEST, RANGE_FLEXIBLE, 0, phys);
     if (result) flex_give_back(phys, size);
     else atomic_fetch_add_explicit(&count_flex_maps, 1, memory_order_relaxed);
@@ -1511,6 +1511,15 @@ int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
         }
     } while (snapshot_retry(&s));
     return ok;
+}
+
+void runtime_memory_reset_counts(uint64_t *reset, uint64_t *zeroed_late, uint64_t *zeroed_at_once, int *on) {
+#ifdef _WIN32
+    win_mem_reset_counts(reset, zeroed_late, zeroed_at_once, on);
+#else
+    *reset = *zeroed_late = *zeroed_at_once = 0;
+    *on = 0;
+#endif
 }
 
 uint64_t runtime_memory_regions(void) {

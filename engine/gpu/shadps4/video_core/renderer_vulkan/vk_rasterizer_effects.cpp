@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -13,7 +14,11 @@
 #include <xxhash.h>
 
 #include "core/memory.h"
+#include "lantern_switches.h"
+#include "video_core/renderer_vulkan/rt_lamp_rules.h"
+#include "video_core/renderer_vulkan/rt_reflect_rules.h"
 #include "video_core/renderer_vulkan/vk_effect_shaders.h"
+#include "video_core/renderer_vulkan/pt_replace_rules.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
@@ -22,43 +27,32 @@ namespace Vulkan {
 namespace {
 constexpr u64 ShadowResolveHash = 0xf55643de;
 constexpr u64 ShadowBlurHash = 0x11ffdfb5;
-constexpr u64 PointLightsFullHash = 0x9f9ef267;
 constexpr u64 HdrPostHash = 0xccbf44a6;
 constexpr u64 DirectionalTableHash = 0xd92266b9;
 constexpr u64 SceneTargetHash = 0x32e47788;
 constexpr u64 PointGridVertexHash = 0x8747a367;
 
-constexpr u32 PointLightCount(u64 hash) {
-    switch (hash) {
-    case 0x370174f7:
-    case 0x7cc2c044:
-        return 1;
-    case 0x186d69d5:
-    case 0x600f86b0:
-        return 2;
-    case 0xd22cbfd1:
-        return 3;
-    case 0x3105494c:
-        return 4;
-    case 0xd75fe2ff:
-        return 5;
-    case 0x07d07cf3:
-        return 6;
-    case 0xf2531727:
-        return 7;
-    case 0xc6edb19a:
-        return 8;
-    case 0xb59b4c4e:
-        return 9;
-    case 0x505ebdbe:
-        return 10;
-    case 0x22b357f3:
-        return 11;
-    case PointLightsFullHash:
-        return 12;
-    default:
-        return 0;
+u32 PointLightCount(u64 hash) {
+    return RtLamps::TileFamily(hash, false).count;
+}
+
+void TracedFog(VolumetricLight& fog, const ScreenSpaceGI& ssgi, RtShadow& rt) {
+    const bool replace = ssgi.ReplaceWanted();
+    const bool rays = replace && rt.Capturing() && rt.PrepareScene();
+    fog.SetTracedScene(replace, rays ? rt.Scene() : vk::AccelerationStructureKHR{}, rt.Generation());
+}
+
+RtLamps::Family LampFamily(const GraphicsPipeline* pipeline, u64 hash, bool families, bool extended) {
+    RtLamps::Family family = RtLamps::TileFamily(hash, families || extended);
+    const bool claimed = hash == ShadowResolveHash || hash == ShadowBlurHash || hash == HdrPostHash ||
+                         hash == DirectionalTableHash || hash == SceneTargetHash ||
+                         hash == EffectShaders::SsaoHash || hash == EffectShaders::SsrHash ||
+                         hash == EffectShaders::SsrCompositeHash || hash == EffectShaders::MotionBlurHash;
+    if (!family.Lamp() && extended && !claimed && (pipeline->GetGraphicsKey().mrt_mask & 3) == 3 &&
+        pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash == PointGridVertexHash) {
+        family.unknown = true;
     }
+    return family;
 }
 
 u32 PackedOffsets(const Shader::PushData& push) {
@@ -78,7 +72,7 @@ bool AnyWanted() {
     for (const int effect : {BbSettings::EffectGi, BbSettings::EffectContactShadows,
                              BbSettings::EffectPcss, BbSettings::EffectVolumetricLight,
                              BbSettings::EffectPointFog, BbSettings::EffectPointShadows,
-                             BbSettings::EffectRayTracing}) {
+                             BbSettings::EffectRayTracing, BbSettings::EffectPathTracing}) {
         if (s.effects[effect].load(std::memory_order_relaxed)) {
             return true;
         }
@@ -93,9 +87,69 @@ void Rasterizer::EffectsOnFrameEnd() {
         point_shadow->Drop();
     }
     point_shadow->OnFrameEnd();
+    FollowRayScene();
     rt_shadow->OnFrameEnd();
     ssgi->OnFrameEnd();
     ssr_temporal->OnFrameEnd();
+    rt_reflections->OnFrameEnd();
+}
+
+void Rasterizer::FollowRayScene() {
+    const auto& s = BbSettings::Get();
+    const bool wanted = RtLive::SceneWanted(s.effects[BbSettings::EffectRayTracing].load(std::memory_order_relaxed),
+                                            s.effects[BbSettings::EffectPathTracing].load(std::memory_order_relaxed),
+                                            s.path_tracing_blocked);
+    const u64 waits = pipeline_cache.TakeCaptureWaits();
+    if (waits && !capture_waiting) {
+        std::printf("Ray tracing: capture pipelines compiling, their draws use the plain pipelines until ready\n");
+    } else if (!waits && capture_waiting) {
+        std::printf("Ray tracing: capture pipelines ready\n");
+    }
+    capture_waiting = waits != 0;
+    switch (RtLive::Next(rt_live, wanted, rt_shadow->Available(), pipeline_cache.CaptureReleased())) {
+    case RtLive::Action::None:
+        return;
+    case RtLive::Action::Enable: {
+        const bool on = rt_shadow->Enable();
+        RtLive::Enabled(rt_live, on);
+        pipeline_cache.SetPositionCapture(rt_shadow->Capturing());
+        if (on) {
+            return;
+        }
+        if (rt_live.retry_wait == RtLive::NoRetry) {
+            std::printf("Ray tracing: could not be turned on %u times; tried again when it is turned off and on\n",
+                        rt_live.failures);
+        } else {
+            std::printf("Ray tracing: could not be turned on (%u times), tried again after %u frames\n",
+                        rt_live.failures, rt_live.retry_wait);
+        }
+        return;
+    }
+    case RtLive::Action::StopCapture:
+        pipeline_cache.SetPositionCapture(false);
+        RtLive::CaptureStopped(rt_live);
+        return;
+    case RtLive::Action::ResumeCapture:
+        pipeline_cache.SetPositionCapture(true);
+        RtLive::CaptureResumed(rt_live);
+        return;
+    case RtLive::Action::Disable:
+        rt_shadow->Disable();
+        RtLive::Disabled(rt_live);
+        return;
+    }
+}
+
+bool Rasterizer::BindCaptureAddresses(const GraphicsPipeline* pipeline) {
+    const bool bound = rt_shadow->BindAddresses(pipeline->GetLayout(), pipeline->GetGraphicsKey().motion_vectors);
+    if (RtLive::CaptureBindable(true, bound)) {
+        return true;
+    }
+    if (std::has_single_bit(++capture_unbound)) {
+        std::printf("Ray tracing: %llu capture draws left out, their capture set is gone\n",
+                    static_cast<unsigned long long>(capture_unbound));
+    }
+    return false;
 }
 
 void Rasterizer::EffectsBeforeTargets(const GraphicsPipeline* pipeline) {
@@ -105,9 +159,10 @@ void Rasterizer::EffectsBeforeTargets(const GraphicsPipeline* pipeline) {
     const u64 hash = FragmentHash(pipeline);
     if (hash != EffectShaders::SsrHash) {
         ssr_temporal->Flush(upscaler->Jitter());
+        rt_reflections->Flush(ssr_temporal->FullResult());
     }
     contact_shadow->Flush(hash == ShadowBlurHash);
-    if (PointLightCount(hash) == 0) {
+    if (!LampFamily(pipeline, hash, rt_shadow->Wanted(), point_shadow->GameLights() && rt_shadow->Wanted()).Lamp()) {
         if (point_shadow->Pending()) {
             const auto& regs = Regs();
             const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
@@ -146,7 +201,8 @@ void Rasterizer::EffectsAfterTargets(const GraphicsPipeline* pipeline) {
     const auto& key = pipeline->GetGraphicsKey();
     if (std::popcount(key.mrt_mask) >= 5 && db_desc.first) {
         volumetric_light->Reset();
-        ssgi->OnGBufferDraw(db_desc.first, cb_descs[2].first, cb_descs[0].first);
+        ssgi->OnGBufferDraw(db_desc.first, cb_descs[2].first, cb_descs[0].first, cb_descs[3].first);
+        rt_reflections->OnGBufferDraw(db_desc.first, cb_descs[1].first, cb_descs[3].first);
     }
     if (cb_descs[0].first && EffectShaders::GtaoActive() &&
         FragmentHash(pipeline) == EffectShaders::SsaoHash) {
@@ -156,7 +212,7 @@ void Rasterizer::EffectsAfterTargets(const GraphicsPipeline* pipeline) {
 
 void Rasterizer::EffectsBlendedScene() {
     if (effects_wanted) {
-        ssgi->OnOpaqueScene(cb_descs[0].first, db_desc.first, upscaler->Jitter());
+        ssgi->OnOpaqueScene(cb_descs[0].first, db_desc.first, upscaler->Jitter(), point_shadow->BounceLights());
     }
 }
 
@@ -164,6 +220,7 @@ void Rasterizer::EffectsBeforeUpscaler(u64 compute_hash) {
     if (effects_wanted && compute_hash == upscaler->TriggerHash()) {
         const auto camera = camera_motion->PassMatrices();
         volumetric_light->SetCamera({camera.view, camera.inv_view, camera.valid});
+        TracedFog(*volumetric_light, *ssgi, *rt_shadow);
         volumetric_light->Composite(upscaler->SceneColor(), "the upscaler");
     }
 }
@@ -172,6 +229,7 @@ void Rasterizer::EffectsBeforeResources(const GraphicsPipeline* pipeline) {
     if (effects_wanted && FragmentHash(pipeline) == HdrPostHash) {
         const auto camera = camera_motion->PassMatrices();
         volumetric_light->SetCamera({camera.view, camera.inv_view, camera.valid});
+        TracedFog(*volumetric_light, *ssgi, *rt_shadow);
         volumetric_light->Composite();
     }
 }
@@ -188,6 +246,9 @@ void Rasterizer::EffectsCaptureDraw(const AmdGpu::Regs& regs, const GraphicsPipe
     if (!rt_shadow->Wanted() || !dc.motion_geometry) {
         return;
     }
+    u64* const capture_clock = rt_shadow->CaptureClock();
+    const auto capture_start =
+        capture_clock ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
     const auto& fetch = pipeline->GetFetchShader();
@@ -219,6 +280,7 @@ void Rasterizer::EffectsCaptureDraw(const AmdGpu::Regs& regs, const GraphicsPipe
         .camera_pass = gbuffer_draw,
         .solid = regs.depth_control.depth_write_enable != 0 && !regs.blend_control[0].enable,
         .alpha = ps && ps->has_discard,
+        .screen_discard = ps && ps->discard_kind == Shader::DiscardKind::Screen,
     };
     if (fetch) {
         for (const auto& attribute : fetch->attributes) {
@@ -236,6 +298,9 @@ void Rasterizer::EffectsCaptureDraw(const AmdGpu::Regs& regs, const GraphicsPipe
             draw.indices = address;
         }
     }
+    const bool rigid = rt_shadow->RigidWanted();
+    draw.pose.known = rigid && (draw.camera_pass || draw.shadow_pass) && vs.images.empty() && !vs.has_readconst &&
+                      !vs.uses_dma;
     for (const auto& resource : vs.buffers) {
         if (resource.IsSpecial()) {
             continue;
@@ -244,17 +309,45 @@ void Rasterizer::EffectsCaptureDraw(const AmdGpu::Regs& regs, const GraphicsPipe
         const u32 size = buffer.GetSize();
         if (!buffer.Valid() || !memory->IsValidGpuMapping(buffer.base_address, 0) ||
             memory->ClampRangeSize(buffer.base_address, size) != size) {
+            draw.pose.known = false;
             continue;
         }
         if (size == 864) {
             draw.constants = reinterpret_cast<const float*>(buffer.base_address);
-        } else if (buffer.GetStride() == 16) {
+            continue;
+        }
+        if (draw.pose.known) {
+            if (size > RtRules::PaletteHashLimit ||
+                buffer_cache.IsRegionGpuWrittenTracked(buffer.base_address, size)) {
+                draw.pose.known = false;
+            } else {
+                draw.pose.hash = XXH3_64bits_withSeed(reinterpret_cast<const void*>(buffer.base_address), size,
+                                                      draw.pose.hash ^ size);
+            }
+        }
+        if (buffer.GetStride() == 16) {
             const auto role = Motion::ClassifyBuffer(size);
             if (role == Motion::BufferRole::Skeleton) {
                 draw.skinned = true;
             } else if (role == Motion::BufferRole::SmallSkeleton) {
                 draw.palette = XXH3_64bits_withSeed(reinterpret_cast<const void*>(buffer.base_address),
                                                     size, draw.palette);
+                if (!draw.anchor) {
+                    draw.anchor = reinterpret_cast<const float*>(buffer.base_address);
+                }
+            }
+            if (rigid && role != Motion::BufferRole::Skeleton &&
+                RtRules::PaletteBuffer(size, resource.only_const_reads)) {
+                draw.bones.present = true;
+                if (buffer_cache.IsRegionGpuWrittenTracked(buffer.base_address, size)) {
+                    draw.bones.written = true;
+                } else if (!RtRules::PaletteHashed(size)) {
+                    draw.bones.pooled = true;
+                } else {
+                    draw.bones.hash = XXH3_64bits_withSeed(
+                        reinterpret_cast<const void*>(buffer.base_address), size, draw.bones.hash);
+                    draw.bones.bytes += size;
+                }
             }
         }
     }
@@ -263,6 +356,11 @@ void Rasterizer::EffectsCaptureDraw(const AmdGpu::Regs& regs, const GraphicsPipe
         dc.push_data.motion_param |= param << 16;
     } else {
         dc.push_data.motion_param = param;
+    }
+    if (capture_clock) {
+        *capture_clock += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - capture_start)
+                                  .count());
     }
 }
 
@@ -341,8 +439,8 @@ void Rasterizer::EffectsBeforeBind(const AmdGpu::Regs& regs, const GraphicsPipel
         return;
     }
     const u64 hash = FragmentHash(pipeline);
-    const u32 tile_lights = PointLightCount(hash);
-    if (tile_lights != 0) {
+    const auto family = LampFamily(pipeline, hash, rt_shadow->Wanted(), point_shadow->GameLights() && rt_shadow->Wanted());
+    if (family.Lamp()) {
         effect_tile = EffectTile(regs, pipeline, is_indexed, index_offset, first_vertex);
     }
     static_assert(offsetof(Shader::PushData, motion_param) == 120);
@@ -354,10 +452,11 @@ void Rasterizer::EffectsBeforeBind(const AmdGpu::Regs& regs, const GraphicsPipel
             dc.push_data.motion_param = std::bit_cast<u32>(k);
         }
     } else if (hash == EffectShaders::SsrHash) {
-        if (EffectShaders::SsrActive() && cb_descs[0].first) {
-            dc.push_data.motion_param = ssr_frame;
+        const bool modern = EffectShaders::SsrActive();
+        if ((modern || rt_reflections->Wanted()) && cb_descs[0].first) {
             SsrTemporal::TraceInputs inputs{.frame_index = ssr_frame};
-            if (!dc.buffer_infos.empty() && dc.buffer_infos[0].buffer && dc.image_infos.size() == 6) {
+            if (!dc.buffer_infos.empty() && dc.buffer_infos[0].buffer &&
+                dc.image_infos.size() == RtReflect::SsrDrawImages) {
                 inputs.constants = dc.buffer_infos[0].buffer;
                 inputs.constants_offset = dc.buffer_infos[0].offset;
                 inputs.constants_range = dc.buffer_infos[0].range;
@@ -367,8 +466,20 @@ void Rasterizer::EffectsBeforeBind(const AmdGpu::Regs& regs, const GraphicsPipel
                 inputs.color_view = dc.image_infos[2].imageView;
                 inputs.color_layout = dc.image_infos[2].imageLayout;
             }
-            ssr_temporal->OnSsrDraw(cb_descs[0].first, inputs);
-            ++ssr_frame;
+            rt_reflections->OnSsrDraw(cb_descs[0].first,
+                                      {.constants = {.buffer = inputs.constants,
+                                                     .offset = inputs.constants_offset,
+                                                     .range = inputs.constants_range,
+                                                     .packed_offset = inputs.constants_dword_offset},
+                                       .normals_view = inputs.normals_view,
+                                       .color_view = inputs.color_view,
+                                       .normals_layout = inputs.normals_layout,
+                                       .color_layout = inputs.color_layout});
+            if (modern) {
+                dc.push_data.motion_param = ssr_frame;
+                ssr_temporal->OnSsrDraw(cb_descs[0].first, inputs);
+                ++ssr_frame;
+            }
         }
     } else if (hash == ShadowBlurHash) {
         if (cb_descs[0].first) {
@@ -377,6 +488,16 @@ void Rasterizer::EffectsBeforeBind(const AmdGpu::Regs& regs, const GraphicsPipel
                 cb_descs[0].first, blur.images.empty() ? 0 : blur.images[0].GetSharp(blur).Address());
         }
     } else if (hash == ShadowResolveHash) {
+        if (!dc.buffer_infos.empty() && dc.buffer_infos[0].buffer) {
+            ssgi->OnShadowConstants({.buffer = dc.buffer_infos[0].buffer,
+                                     .offset = dc.buffer_infos[0].offset,
+                                     .range = dc.buffer_infos[0].range,
+                                     .packed_offset = PackedOffsets(dc.push_data)});
+            rt_reflections->OnShadowConstants({.buffer = dc.buffer_infos[0].buffer,
+                                               .offset = dc.buffer_infos[0].offset,
+                                               .range = dc.buffer_infos[0].range,
+                                               .packed_offset = PackedOffsets(dc.push_data)});
+        }
         if (cb_descs[0].first && !dc.buffer_infos.empty() && dc.buffer_infos[0].buffer) {
             const bool has_ubo = dc.buffer_infos.size() > 1 && dc.buffer_infos[1].buffer;
             const bool has_map = dc.image_infos.size() > 1 && dc.image_infos[1].imageView;
@@ -393,33 +514,68 @@ void Rasterizer::EffectsBeforeBind(const AmdGpu::Regs& regs, const GraphicsPipel
                  .constants_offset_word = PackedOffsets(dc.push_data),
                  .frame_index = shadow_frame++});
         }
-    } else if (tile_lights != 0) {
+    } else if (family.unknown) {
+        if (cb_descs[0].first && cb_descs[1].first) {
+            point_shadow->OnLightDraw(cb_descs[0].first, cb_descs[1].first,
+                                      {.shader = hash, .tile = effect_tile});
+        }
+    } else if (family.count != 0) {
         const auto& ps = pipeline->GetStage(Shader::SwStage::Fragment);
         if ((pipeline->GetGraphicsKey().mrt_mask & 3) == 3 && cb_descs[0].first &&
             cb_descs[1].first && ps.buffers.size() >= 2 && !ps.buffers[0].IsSpecial() &&
             !ps.buffers[1].IsSpecial()) {
             const VAddr constants = ps.buffers[0].GetSharp(ps).base_address;
             const VAddr lights = ps.buffers[1].GetSharp(ps).base_address;
-            const u64 light_bytes = u64(tile_lights) * 64;
+            const u64 light_bytes = u64(family.count) * family.stride * 4;
             if (memory->IsValidGpuMapping(constants, 0) && memory->ClampRangeSize(constants, 64) == 64 &&
                 memory->IsValidGpuMapping(lights, 0) &&
                 memory->ClampRangeSize(lights, light_bytes) == light_bytes) {
                 point_shadow->OnLightDraw(cb_descs[0].first, cb_descs[1].first,
                                           {.constants = reinterpret_cast<const u32*>(constants),
                                            .lights = reinterpret_cast<const u32*>(lights),
-                                           .count = tile_lights,
+                                           .count = family.count,
+                                           .stride = family.stride,
+                                           .radius_in_w = family.radius_in_w,
+                                           .shader = hash,
                                            .tile = effect_tile});
             }
         }
-    } else if (hash == EffectShaders::SsrCompositeHash && EffectShaders::SsrCompositeActive()) {
-        const float intensity =
-            BbSettings::Get().graphics_ssr_intensity.load(std::memory_order_relaxed);
-        dc.push_data.motion_param =
-            std::bit_cast<u32>(std::clamp(std::isfinite(intensity) ? intensity : 1.0f, 0.0f, 3.0f));
-        if (const auto full = ssr_temporal->FullResult(); full && dc.image_infos.size() == 12) {
-            dc.image_infos[6].imageView = full;
-            dc.image_infos[6].imageLayout = vk::ImageLayout::eGeneral;
+    } else if (hash == EffectShaders::SsrCompositeHash) {
+        if (EffectShaders::SsrCompositeActive()) {
+            const float intensity =
+                BbSettings::Get().graphics_ssr_intensity.load(std::memory_order_relaxed);
+            dc.push_data.motion_param =
+                std::bit_cast<u32>(std::clamp(std::isfinite(intensity) ? intensity : 1.0f, 0.0f, 3.0f));
+            if (const auto full = ssr_temporal->FullResult(); full && dc.image_infos.size() == 12) {
+                dc.image_infos[6].imageView = full;
+                dc.image_infos[6].imageLayout = vk::ImageLayout::eGeneral;
+            }
         }
+        if (const auto traced = rt_reflections->Result();
+            RtReflect::Swap(traced != vk::ImageView{}, dc.image_infos.size())) {
+            dc.image_infos[RtReflect::CompositeReflectionSlot].imageView = traced;
+            dc.image_infos[RtReflect::CompositeReflectionSlot].imageLayout = vk::ImageLayout::eGeneral;
+        }
+        if (const auto replace = ssgi->ReplaceAmbient(dc.image_infos.size()); replace.ambient && replace.black) {
+            dc.image_infos[PtReplace::AmbientSlot].imageView = replace.ambient;
+            dc.image_infos[PtReplace::AmbientSlot].imageLayout = vk::ImageLayout::eGeneral;
+            dc.image_infos[PtReplace::BakedSpecularSlot].imageView = replace.black;
+            dc.image_infos[PtReplace::BakedSpecularSlot].imageLayout = vk::ImageLayout::eGeneral;
+        }
+    } else if (hash == SceneTargetHash && ssgi->ReplaceWanted()) {
+        const auto& ps = pipeline->GetStage(Shader::SwStage::Fragment);
+        if (!ps.buffers.empty() && !ps.buffers[0].IsSpecial()) {
+            const auto sharp = ps.buffers[0].GetSharp(ps);
+            const VAddr fog = sharp.base_address;
+            const u64 most = u64(PtReplace::MaxGroups) * PtReplace::FogVec4PerGroup * 16;
+            const u64 bytes = std::min<u64>(sharp.GetSize(), most) & ~u64(15);
+            if (bytes && memory->IsValidGpuMapping(fog, 0) && memory->ClampRangeSize(fog, bytes) == bytes) {
+                ssgi->OnFogTable({reinterpret_cast<const float*>(fog), std::size_t(bytes / 4)});
+            }
+        }
+    }
+    if (rt_reflections->WaterLog()) {
+        LogWaterDraw(regs, pipeline, hash);
     }
 }
 
@@ -569,6 +725,54 @@ void Rasterizer::EffectsAfterDraw(const AmdGpu::Regs& regs, const GraphicsPipeli
     } else if (hash == SceneTargetHash && cb_descs[0].first) {
         volumetric_light->Scene(cb_descs[0].first);
     }
+}
+
+void Rasterizer::LogWaterDraw(const AmdGpu::Regs& regs, const GraphicsPipeline* pipeline, u64 hash) {
+    const auto& dc = Dc();
+    const auto ssr_target = rt_reflections->SsrTarget();
+    s32 ssr_slot = -1;
+    for (std::size_t i = 0; i < dc.bound_images.size(); ++i) {
+        if (ssr_target && dc.bound_images[i] == ssr_target) {
+            ssr_slot = s32(i);
+        }
+    }
+    const bool named = std::ranges::find(RtReflect::WaterLogHashes, hash) != std::end(RtReflect::WaterLogHashes);
+    if (!named && (ssr_slot < 0 || hash == EffectShaders::SsrHash || hash == EffectShaders::SsrCompositeHash)) {
+        return;
+    }
+    std::array<RtReflections::WaterImage, Shader::NUM_IMAGES> images{};
+    std::size_t count = 0;
+    for (const auto id : dc.bound_images) {
+        if (count == images.size()) {
+            break;
+        }
+        if (!id) {
+            images[count++] = {};
+            continue;
+        }
+        const auto& image = texture_cache.GetImage(id);
+        images[count++] = {id, image.info.size.width, image.info.size.height, image.info.pixel_format};
+    }
+    const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+    RtReflections::WaterDraw draw{
+        .hash = hash,
+        .vertex_hash = vs.pgm_hash,
+        .mrt_mask = pipeline->GetGraphicsKey().mrt_mask,
+        .depth_test = regs.depth_control.depth_enable != 0,
+        .depth_write = regs.depth_control.depth_enable && regs.depth_control.depth_write_enable,
+        .blend = regs.blend_control[0].enable != 0,
+        .ssr_slot = ssr_slot,
+    };
+    for (const auto& resource : vs.buffers) {
+        if (resource.IsSpecial()) {
+            continue;
+        }
+        if (draw.vs_buffers < draw.vs_buffer_sizes.size()) {
+            draw.vs_buffer_sizes[draw.vs_buffers] = resource.GetSharp(vs).GetSize();
+        }
+        ++draw.vs_buffers;
+    }
+    rt_reflections->LogWaterDraw(draw, std::span(images).first(count));
 }
 
 }

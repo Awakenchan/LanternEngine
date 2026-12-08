@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <boost/container/small_vector.hpp>
 
 #include "common/interval_set.h"
@@ -22,6 +23,12 @@
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/range_set.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
+#include "engine/vram_release.h"
+#include "engine/vram_target.h"
+#include "engine/vram_arena.h"
+#include "engine/vram_heap.h"
+#include "engine/vram_compact.h"
+#include "engine/vram_area.h"
 
 namespace AmdGpu {
 struct Liverpool;
@@ -132,10 +139,16 @@ public:
         return ResidencyGeneration() ^ (u64(arenas.size()) << 48);
     }
     [[nodiscard]] bool MemoAllowed() const noexcept;
-    void MarkCpuModified(VAddr address, u64 size);
+    enum class MemoGate : u8 { Open, Shadows, ChunkBuffers, BufferStats, HleObtain };
+    [[nodiscard]] MemoGate MemoRefusal() const noexcept;
+    enum class CpuModifiedBy : u8 { Write, Fault, Asset, ImageStore, Eviction, Demotion, CopyBack, Promotion };
+    void MarkCpuModified(VAddr address, u64 size, CpuModifiedBy by = CpuModifiedBy::Write);
     [[nodiscard]] bool StillClean(VAddr address, u64 size, bool in_place) noexcept;
     [[nodiscard]] bool InPlaceRange(VAddr address, u64 size) const {
         return IsInPlace(address, size);
+    }
+    [[nodiscard]] bool CopiedWhenBound(VAddr address, u64 size) {
+        return size <= STREAM_THRESHOLD && !IsRegionGpuModified(address, size);
     }
     [[nodiscard]] bool Persistent(const Buffer* buffer) const noexcept {
         return buffer != &stream_buffer && buffer != shadow_buffer.get();
@@ -148,6 +161,7 @@ public:
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(VAddr device_addr, u32 size,
                                                              bool is_written,
                                                              bool is_texel_buffer = false);
+    [[nodiscard]] std::pair<const Buffer*, u64> ObtainPersistent(VAddr device_addr, u32 size);
 
     struct StreamSlice {
         u64 at = 0;
@@ -200,6 +214,7 @@ public:
 
     /// Return true when a region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
+    [[nodiscard]] bool IsRegionGpuWrittenTracked(VAddr addr, size_t size);
 
     /// Processes the fault buffer.
     void ProcessFaultBuffer();
@@ -272,6 +287,8 @@ private:
     }
 
     const Buffer* GetArena(u64 first_block, u64 last_block);
+    std::pair<const Buffer*, u64> Obtain(VAddr device_addr, u32 size, bool is_written, bool is_texel_buffer,
+                                         bool may_stream);
 
     /// `in_place`: bind what can be in place even when Garlic (texture data, read once into an
     /// image: a VRAM copy of it would only cost an upload).
@@ -285,7 +302,7 @@ private:
         u64 offset;
     };
     void BindInPlace(u64 start, u64 end, std::vector<ResidentBind>& out, IntervalList<>& rest,
-                     bool any_type = false);
+                     IntervalList<>& garlic_rest, bool any_type = false);
     /// bbport: the housekeeping EnsureResident did before every binding (Process*), once a packet.
     void Maintain();
     u64 packet_epoch = 1, maintained_epoch = 0;
@@ -352,6 +369,24 @@ private:
     /// next submission (once `submitted` is done).
     void QueueCopyBacks(u64 submitted);
     void QueuePromotions(u64 submitted);
+    void QueueCompactMoves(u64 submitted);
+    Buffer* ChunkView(VkDeviceMemory memory);
+    void DropChunkView(VkDeviceMemory memory);
+    std::vector<u64> compact_moves;
+    VkDeviceMemory compact_source = VK_NULL_HANDLE;
+    u32 compact_loading_second = 0;
+    u32 compact_began_second = 0;
+    u32 compact_quiet_until = 0;
+    bool compact_settled = false;
+    VkDeviceMemory draining_chunk = VK_NULL_HANDLE;
+    u32 draining_second = 0;
+    u64 drain_avoided_bytes = 0;
+    u64 left_behind_bytes = 0;
+    BbEngine::VramCompact::Rate compact_rate;
+    std::unordered_map<VkDeviceMemory, std::unique_ptr<Buffer>> chunk_views;
+    u64 compact_moved_bytes = 0;
+    u32 compact_reports = 0;
+    u32 compact_view_failures = 0;
     /// Arena residency memory from the 64 MiB blocks: the memory and the byte offset in it.
     std::pair<vk::DeviceMemory, u64> AllocateResidency(u64 bytes);
     /// bbport: BbStats::residency_unused_bytes after the free list or the current block changed.
@@ -364,12 +399,49 @@ private:
     /// A VRAM slot of a block that left it: reused by the next move to VRAM.
     void ReleaseResidencySlot(vk::DeviceMemory memory, u64 offset);
     /// Unbinds a VRAM block of memory the game unmapped (uploaded again if mapped and used).
-    void EvictVramBlock(u64 block);
+    bool EvictVramBlock(u64 block);
     /// bbport: without the PC memory model, while VRAM is tight (vram_level): VRAM copies of the
     /// game's data unused for 30 s (10 s when full) leave VRAM; their slots take the next blocks
     /// instead of new VRAM, and they are uploaded again from the game's memory when bound.
     void EvictIdleCopies(u32 now);
     u32 last_cleanup_scan = 0; ///< bbport: EvictIdleCopies with room in VRAM, every 10 s
+    [[nodiscard]] bool MayReturnInPlace(u64 block);
+    [[nodiscard]] bool HasInPlaceHome(u64 block);
+    u64 ScanRoom(u32 now, u64 tick, u64 cap_blocks, u64 walk_blocks);
+    u32 last_room_scan = 0;
+    u32 promote_wait_second = 0;
+    u32 promote_wait_reports = 0;
+    u32 promote_age_second = 0;
+    u32 promote_drop_reports = 0;
+    u64 promote_dropped_bytes = 0;
+    std::unordered_map<u64, u32> promote_since;
+    BbEngine::VramRelease::PromoteRate promote_rate;
+    void DropStalePromotions(u32 now);
+    static constexpr u32 kPromoteWaitReportCap = 40;
+    u32 chunk_free_reports = 0;
+    u32 chunk_evacuation_reports = 0;
+    static constexpr u32 kChunkReportCap = 40;
+    u64 room_cursor = 0;
+    std::unordered_map<u64, u32> room_ineligible;
+    BbEngine::VramRelease::ThrashGuard room_guard;
+    BbEngine::VramTarget::Window target_window;
+    u32 target_report_second = 0;
+    u64 target_data_released = 0;
+    u64 target_reported_images = 0, target_reported_image_bytes = 0, target_reported_writebacks = 0;
+    u64 target_reported_image_back = 0, target_reported_data_back = 0;
+    u64 VramIdleCopyBytes(u32 now, u64* copies = nullptr) const;
+    void UpdateVramTarget(u32 now);
+    u32 owners_report_second = 0;
+    void ReportVramOwners(u32 now);
+    void ReportVramArea(u32 now);
+    std::string ChunkCensus() const;
+    u32 room_guard_prune_second = 0;
+    std::atomic<u64> room_came_back{0};
+    void RoomEvict(const std::vector<u64>& blocks);
+    static constexpr std::size_t kRoomIneligibleCap = std::size_t(1) << 20;
+    static constexpr u32 kRoomReportCap = 20;
+    u64 room_queued_bytes = 0;
+    u32 room_reports = 0;
     /// Residency chunks without blocks for 5 s, the rebinds away from them done: back to the driver.
     void FreeEmptyChunks(u32 now);
     [[nodiscard]] static u32 VramIdleSeconds();
@@ -524,6 +596,7 @@ private:
     IntervalList<> asset_bytes;
     IntervalList<> promote_candidates; ///< in-place blocks that may get a VRAM copy again
     IntervalList<> copy_back_blocks;   ///< VRAM blocks with GPU data, handed out again in part
+    IntervalList<> room_copy_backs;
     IntervalList<> gpu_written_bytes;  ///< bound for GPU writes since handed out (known data too)
     u64 promoted_bytes = 0;
     /// VRAM slots of blocks that left VRAM, for the next blocks moved there (in their chunks).
@@ -541,7 +614,7 @@ private:
     std::vector<std::pair<VAddr, u64>> precise_uploads;
     std::atomic<bool> late_writes_pending{false};
     u64 bind_wait_tick = 0;                            ///< the next arena binds wait for it
-    std::array<std::unique_ptr<Buffer>, 256> chunk_buffers{}; ///< per guest memory chunk (Chunk::index)
+    std::array<std::unique_ptr<Buffer>, 1024> chunk_buffers{}; ///< per guest memory chunk (Chunk::index)
 
     u32 arena_memory_type_index{};
     /// bbport: a memory type the arena takes outside the card's own heaps (discrete GPUs): new
@@ -571,6 +644,11 @@ private:
     /// Groups with blocks moved in place for idleness, and those blocks: bound again, they get a
     /// VRAM copy again (QueuePromotions). Else the GPU kept reading them over PCIe (FPS 90 -> 55).
     std::vector<u8> group_demoted;
+    std::vector<u8> group_seconds;
+    std::vector<BbEngine::VramArena::WriteWindow> group_writes;
+    u32 heat_report_second = 0;
+    void NoteRewrites(std::span<const vk::BufferCopy> copies);
+    void ReportArenaHeat(u32 now);
     IntervalList<> idle_demoted;
     IntervalList<> evacuated_demoted; ///< the part of idle_demoted an evacuation moved, idle or not
     /// bbport BB_DYNAMIC_RETRY: blocks moved in place for CPU writes (dynamic_blocks) get a VRAM copy
@@ -612,6 +690,18 @@ private:
     std::unordered_map<u64, u8> promote_source; ///< why each of promote_candidates is there
     std::array<u64, PromoteSources> promoted_by{};
     std::array<u64, DemoteReasons> demoted_by{};
+    enum FirstUse : u8 {
+        FirstGarlic,
+        FirstNoHome,
+        FirstPlain,
+        FirstRestored,
+        FirstUses,
+    };
+    std::array<std::atomic<u64>, FirstUses> first_use_bytes{};
+    std::atomic<u64> evicted_idle_bytes{0}, evicted_unmapped_bytes{0};
+    std::atomic<u64> chunk_allocated_bytes{0}, chunk_freed_bytes{0};
+    u64 ledger_copies = 0, ledger_bucket = 0;
+    bool ledger_started = false;
     std::atomic<u64> bound_in_place_bytes{0}, bound_dynamic_bytes{0};
     /// Sparse binds before submissions (recording threads): calls, calls that waited for a
     /// submission to finish on the GPU, ranges, nanoseconds in vkQueueBindSparse and the longest.
@@ -630,10 +720,14 @@ private:
     std::unordered_map<VkDeviceMemory, ResidencyChunk> residency_chunks;
     u32 idle_scan_second = 0;
     u32 last_evacuation = 0; ///< ProcessIdleBlocks: when a chunk was last emptied
+    u32 last_chunk_free_second = 0;
+    std::atomic<u64> heap_refused_ms{0};
     /// bbport: how full VRAM is against the driver's budget, once a second (UpdateVramLevel):
     /// 0 room, 1 tight (idle VRAM copies go back sooner), 2 full (no new ones either).
     std::atomic<int> vram_level{0};
     u32 vram_full_until = 0; ///< a failed VRAM allocation counts as full until then
+    u32 oom_relief_seen = 0;
+    u32 oom_relief_reports = 0;
     u32 vram_level_reports = 0;
     /// bbport: the second a shader last read the game's memory through the page table
     /// (SynchronizeDmaBuffers). Those reads do not mark blocks as used, so nothing leaves VRAM
@@ -645,6 +739,8 @@ private:
     u32 evict_reports = 0, dma_kept_reports = 0, dma_kept_second = 0;
     /// The seconds a VRAM copy may go unused before it goes back in place, at this level.
     u32 idle_seconds_now = 60;
+    u32 room_dma_seconds = 60;
+    BbEngine::VramArea::Tracker area_tracker;
     u32 block_size{};
     u32 block_shift{};
     u32 blocks_per_arena_page{};

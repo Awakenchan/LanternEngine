@@ -98,6 +98,13 @@ public:
     u32 GetReadbackQueueFamilyIndex() const {
         return readback_family_index;
     }
+    struct FsrFgQueues {
+        vk::Queue present, acquire, async;
+        u32 present_family = NoFamily, acquire_family = NoFamily, async_family = NoFamily;
+    };
+    const FsrFgQueues& GetFsrFgQueues() const {
+        return fsr_fg_queues;
+    }
     /// bbport: memory can be exported as a dma-buf (guest memory, BbGuestMemory).
     bool IsGuestMemoryExportSupported() const {
         return guest_memory_export;
@@ -156,9 +163,12 @@ public:
         return vk12_features.shaderInt8;
     }
 
-    /// Returns true if VK_KHR_maintenance8 is supported
     bool IsRayQuerySupported() const {
         return ray_query;
+    }
+
+    bool IsRayQueryPossible() const {
+        return ray_query_possible;
     }
 
     bool IsMaintenance8Supported() const {
@@ -211,6 +221,10 @@ public:
     /// Returns true when VK_EXT_extended_dynamic_state3 is supported
     bool IsExtendedDynamicState3Supported() const {
         return dynamic_state_3;
+    }
+
+    bool IsGraphicsPipelineLibraryFastLink() const {
+        return gpl_fast_link;
     }
 
     /// Returns true when the extendedDynamicState3ColorWriteMask feature of
@@ -600,6 +614,7 @@ public:
     [[nodiscard]] u64 GetDeviceMemoryBudgetNow() const;
 
     [[nodiscard]] u64 GetVmaFreeInBlocks() const;
+    void GetVmaHeapBytes(u64& blocks, u64& allocations) const;
 
     /// Returns the total memory budget available to the device.
     [[nodiscard]] u64 GetTotalMemoryBudget() const {
@@ -658,6 +673,7 @@ private:
     bool guest_memory_export{};
     bool guest_memory_import{};
     u32 readback_family_index = NoFamily;
+    FsrFgQueues fsr_fg_queues{};
     std::vector<vk::PhysicalDevice> physical_devices;
     std::vector<std::string> available_extensions;
     std::unordered_map<vk::Format, vk::FormatProperties3> format_properties;
@@ -669,6 +685,7 @@ private:
     bool depth_clip_control{};
     bool depth_clip_enable{};
     bool dynamic_state_3{};
+    bool gpl_fast_link{};
     bool depth_range_unrestricted{};
     bool vertex_input_dynamic_state{};
     bool list_restart{};
@@ -685,6 +702,7 @@ private:
     bool maintenance_5{};
     bool maintenance_8{};
     bool ray_query{};
+    bool ray_query_possible{};
     bool buffer_marker{};
     bool device_fault{};
     bool address_binding_report{};
@@ -714,5 +732,9 @@ private:
 /// bbport memory statistics: device-local VMA memory blocks and the allocations in them (the
 /// difference is free space VMA keeps).
 void VmaDeviceUsage(u64& block_bytes, u64& allocation_bytes);
+
+bool VideoMemoryGlance(u64& vram, u64& cache, u64& shared);
+
+void LogVideoMemoryCensus();
 
 } // namespace Vulkan

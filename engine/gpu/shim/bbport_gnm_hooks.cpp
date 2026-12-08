@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_gnm_hooks.h"
 #include "bbport_native_calls.h"
+#include "lantern_meter.h"
+#include "engine/gx_dispatch_tokens_hooks.h"
 #include "engine/gx_records.h"
 #include "engine/gx_trace.h"
 
@@ -111,6 +113,7 @@ bool census = false;
 u8* exit_thunk = nullptr;
 
 u8 native_kind[Count];
+u8 dispatch_site[Count];
 std::uint32_t native_index[4];
 
 std::uint32_t NativeKindAt(u64 offset) {
@@ -255,9 +258,12 @@ extern "C" BB_GNM_ABI void BbGnmEnter(std::uint32_t index, u64 cb, u64* slot) {
     }
     Frame& f = frames[depth++];
     f = {index, cb, Table[index].cb_method ? *reinterpret_cast<const u64*>(cb + 0x10) : 0, *slot, {}};
-    if (index == trace_index || native_kind[index]) {
+    if (index == trace_index || native_kind[index] || dispatch_site[index]) {
         f.args[0] = slot[-1]; f.args[1] = slot[-2]; f.args[2] = slot[-3];
         f.args[3] = slot[-4]; f.args[4] = slot[-5]; f.args[5] = slot[-6];
+    }
+    if (dispatch_site[index]) {
+        BbEngine::GxDispatchTokens::OnCall(BbEngine::GxDispatchTokens::Site(dispatch_site[index]), f.args, *slot - image_base);
     }
     *slot = reinterpret_cast<u64>(exit_thunk);
 }
@@ -438,6 +444,7 @@ bool TokensWanted() {
 }
 
 void NativeDraw(u64 cb, BbNativeCalls::DrawRecord r) {
+    Lantern::Meter::NoteDraw();
     const std::uint32_t index = native_index[r.kind];
     if (census) {
         __atomic_fetch_add(CounterAt(index), 1, __ATOMIC_RELAXED);
@@ -784,7 +791,8 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     observe = observe_env && observe_env[0] == '1';
     census = env && env[0] == '1';
     const BbNativeCalls::Mode native_mode = BbNativeCalls::GetMode();
-    if (!observe && !census && native_mode == BbNativeCalls::Mode::Off) {
+    const bool dispatch_tokens = BbEngine::GxDispatchTokens::Wanted() && BbEngine::GxDispatchTokens::Start();
+    if (!observe && !census && native_mode == BbNativeCalls::Mode::Off && !dispatch_tokens) {
         return;
     }
     const std::size_t stub_bytes = (Count + 1) * SlotSize;
@@ -816,7 +824,7 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         std::sscanf(r, "%zu:%zu", &first, &last);
     }
     u8* counters = stubs + code_bytes;
-    std::size_t native_hooked = 0, deferred_hooked = 0;
+    std::size_t native_hooked = 0, deferred_hooked = 0, dispatch_hooked = 0;
     if (native_mode == BbNativeCalls::Mode::Native && TokensWanted() && size >= GxDrawsEnd) {
         const std::size_t index_calls = FindCalls(image, SetIndexOffset, index_sites);
         const std::size_t instances_calls = FindCalls(image, SetNumInstances, instances_sites);
@@ -864,7 +872,8 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
             ++deferred_hooked;
             continue;
         }
-        if (!observe && !census && kind == 0) {
+        const auto site = dispatch_tokens ? BbEngine::GxDispatchTokens::SiteAt(e.offset) : BbEngine::GxDispatchTokens::Site::None;
+        if (!observe && !census && kind == 0 && site == BbEngine::GxDispatchTokens::Site::None) {
             continue;
         }
         u8* fn = image + e.offset;
@@ -883,8 +892,9 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
             w.Put({0xff, 0xe0});
             native_index[kind] = std::uint32_t(i);
             body = nullptr;
-        } else if ((observe && (e.cb_method || i == trace_index)) || kind) {
+        } else if ((observe && (e.cb_method || i == trace_index)) || kind || site != BbEngine::GxDispatchTokens::Site::None) {
             native_kind[i] = u8(kind);
+            dispatch_site[i] = u8(site);
             body = WriteObserveStub(s, std::uint32_t(i));
         } else {
             s[0] = 0xf0; s[1] = 0x48; s[2] = 0xff; s[3] = 0x05;
@@ -901,6 +911,7 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
             j[0] = 0xe9;
             if (!Rel32(j + 5, fn + e.prologue_size, rel)) {
                 native_kind[i] = 0;
+                dispatch_site[i] = 0;
                 ++mismatched;
                 continue;
             }
@@ -909,6 +920,7 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         std::int32_t to_stub;
         if (!Rel32(fn + 5, s, to_stub)) {
             native_kind[i] = 0;
+            dispatch_site[i] = 0;
             ++mismatched;
             continue;
         }
@@ -916,6 +928,7 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
         DWORD old_protect = 0;
         if (!VirtualProtect(fn, e.prologue_size, PAGE_EXECUTE_READWRITE, &old_protect)) {
             native_kind[i] = 0;
+            dispatch_site[i] = 0;
             ++mismatched;
             continue;
         }
@@ -929,6 +942,7 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
 #endif
         ++patched;
         native_hooked += kind != 0;
+        dispatch_hooked += dispatch_site[i] != 0;
     }
 #ifdef _WIN32
     DWORD old_protect = 0;
@@ -940,6 +954,9 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     if (native_mode != BbNativeCalls::Mode::Off) {
         std::printf("Native calls: %zu of 3 draw functions hooked (%s)\n", native_hooked,
                     native_mode == BbNativeCalls::Mode::Native ? "replaced" : "verified");
+    }
+    if (dispatch_tokens) {
+        std::printf("GX dispatch tokens: %zu of 17 compute setter and dispatch functions hooked\n", dispatch_hooked);
     }
     if (tokens) {
         tokens = deferred_hooked == 2;

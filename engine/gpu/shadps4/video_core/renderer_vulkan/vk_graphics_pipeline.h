@@ -11,6 +11,7 @@
 #include "video_core/amdgpu/regs_depth.h"
 #include "video_core/amdgpu/regs_primitive.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
+#include "video_core/renderer_vulkan/pipeline_library.h"
 
 namespace VideoCore {
 class BufferCache;
@@ -119,6 +120,8 @@ private:
     GraphicsPipelineKey key;
     vk::UniqueDescriptorSetLayout motion_address_layout;
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
+    PipelineLibrary::LayoutKey library_layout;
+    PipelineLibrary::Parts library_parts;
 };
 
 struct ClipDistanceShaderKey {

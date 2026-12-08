@@ -15,6 +15,7 @@
 #include "bbport_platform.h"
 #include "bbport_threads.h"
 #include "bbport_sections.h"
+#include "lantern_meter.h"
 
 #include <array>
 #include <atomic>
@@ -27,6 +28,7 @@
 #include "common/assert.h"
 #include "common/thread.h"
 #include "common/types.h"
+#include "engine/pipe_census.h"
 
 namespace Vulkan {
 
@@ -84,14 +86,18 @@ public:
         head += pending_size;
         published.store(head, std::memory_order_seq_cst);
         ++packets;
+        committed_packets.store(packets, std::memory_order_relaxed);
+        Lantern::Meter::NotePlace();
         if (sleeping.load(std::memory_order_seq_cst)) {
             wake.fetch_add(1, std::memory_order_seq_cst);
             wake.notify_one();
         }
         // bbport: the lookahead thread (BB_DRAWREC_WORKERS) sleeps the same way (WaitForCommit).
-        if (ahead_sleeping.load(std::memory_order_seq_cst)) {
-            ahead_wake.fetch_add(1, std::memory_order_seq_cst);
-            ahead_wake.notify_one();
+        for (auto& follower : followers) {
+            if (follower.sleeping.load(std::memory_order_seq_cst)) {
+                follower.wake.fetch_add(1, std::memory_order_seq_cst);
+                follower.wake.notify_one();
+            }
         }
     }
 
@@ -121,6 +127,7 @@ public:
                   [this] { return packets; });
         const u64 waited = __rdtsc() - start;
         drain_cycles += waited;
+        waited_cycles.store(drain_cycles, std::memory_order_relaxed);
         cycles_by_reason[slot] += waited;
     }
 
@@ -154,6 +161,7 @@ public:
         WaitUntil([this, number] { return ReachedPacket(number); }, [number] { return number; });
         const u64 waited = __rdtsc() - start;
         drain_cycles += waited;
+        waited_cycles.store(drain_cycles, std::memory_order_relaxed);
         cycles_by_reason[slot] += waited;
     }
 
@@ -214,7 +222,10 @@ public:
     /// The lookahead thread: returns once a packet is committed past `position`, or on `stop`.
     /// A short spin, then it sleeps until Commit() wakes it (the announce-then-check order of
     /// stage B's own sleep: either this thread sees the packet or stage A sees it sleeping).
-    void WaitForCommit(u64 position, std::stop_token& stop) {
+    enum class Follower : u32 { Ahead, Presolve, Count };
+    void WaitForCommit(u64 position, std::stop_token& stop, Follower who = Follower::Ahead) {
+        auto& follower_wake = followers[static_cast<u32>(who)].wake;
+        auto& follower_sleeping = followers[static_cast<u32>(who)].sleeping;
         static const auto spin_time = std::chrono::microseconds(20);
         const auto spin_until = std::chrono::steady_clock::now() + spin_time;
         for (u32 spins = 1;; ++spins) {
@@ -226,22 +237,23 @@ public:
                 break;
             }
         }
-        const u32 seen = ahead_wake.load(std::memory_order_seq_cst);
-        ahead_sleeping.store(true, std::memory_order_seq_cst);
+        const u32 seen = follower_wake.load(std::memory_order_seq_cst);
+        follower_sleeping.store(true, std::memory_order_seq_cst);
         if (published.load(std::memory_order_seq_cst) <= position && !stop.stop_requested()) {
-            std::stop_callback on_stop{stop, [this] {
-                ahead_wake.fetch_add(1, std::memory_order_seq_cst);
-                ahead_wake.notify_all();
+            std::stop_callback on_stop{stop, [&follower_wake] {
+                follower_wake.fetch_add(1, std::memory_order_seq_cst);
+                follower_wake.notify_all();
             }};
-            ahead_wake.wait(seen, std::memory_order_seq_cst);
+            follower_wake.wait(seen, std::memory_order_seq_cst);
         }
-        ahead_sleeping.store(false, std::memory_order_relaxed);
+        follower_sleeping.store(false, std::memory_order_relaxed);
     }
 
     /// Statistics (stage A): packets, drains that had to wait, cycles waited, cycles stage B
     /// spent running packets, waits that went to sleep.
     u64 packets = 0, drains = 0, drain_cycles = 0, sleeps = 0;
     std::atomic<u64> busy_cycles{0};
+    std::atomic<u64> waited_cycles{0};
 
 private:
     struct Header {
@@ -322,6 +334,7 @@ private:
         on_stage_b = true;
         BbSections::recording_thread = true;
         stage_b_tid.store(BbPlatform::CurrentThreadId(), std::memory_order_release);
+        const bool census = BbEngine::PipeCensus::On();
         u64 at = 0;
         while (true) {
             // Packets follow each other within microseconds while a frame is decoded: spin,
@@ -360,10 +373,18 @@ private:
                 consumed.store(at, std::memory_order_release);
                 continue;
             }
+            const u64 queued = census ? committed_packets.load(std::memory_order_relaxed) -
+                                            consumed_packets.load(std::memory_order_relaxed)
+                                      : 0;
+            Lantern::Meter::NotePlace();
             const u64 start = __rdtsc();
             running_end = at + header->size;
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
-            busy_cycles.fetch_add(__rdtsc() - start, std::memory_order_relaxed);
+            const u64 spent = __rdtsc() - start;
+            busy_cycles.fetch_add(spent, std::memory_order_relaxed);
+            if (census) {
+                BbEngine::PipeCensus::NoteStageB(queued > 0 && queued < (u64{1} << 63) ? queued - 1 : 0, spent);
+            }
             at += header->size;
             // bbport: the position first, then the count stage A's sleeping waits look at (it
             // finds the position past the packet once the count says so), then whether one of
@@ -383,6 +404,7 @@ private:
     u64 head = 0; ///< stage A's write position
     u32 pending_size = 0;
     alignas(64) std::atomic<u64> published{0};
+    std::atomic<u64> committed_packets{0};
     alignas(64) std::atomic<u64> consumed{0};
     std::atomic<u64> consumed_packets{0}; ///< packets stage B has run (NextPacket numbers)
     u64 running_end = 0; ///< stage B: the end of the packet it runs (PeekNext; its cache line)
@@ -390,8 +412,11 @@ private:
     std::atomic<bool> sleeping{false};
     std::atomic<u32> stage_b_tid{0};
     /// bbport: the lookahead thread's sleep (WaitForCommit), woken by Commit like stage B.
-    std::atomic<bool> ahead_sleeping{false};
-    std::atomic<u32> ahead_wake{0};
+    struct FollowerWait {
+        alignas(64) std::atomic<bool> sleeping{false};
+        std::atomic<u32> wake{0};
+    };
+    std::array<FollowerWait, static_cast<u32>(Follower::Count)> followers{};
     /// bbport: the packet a sleeping wait of stage A needs run (NoWaiter: none), read by stage B
     /// after every packet (its own line: written only when stage A goes to sleep), and the word
     /// stage A sleeps on (WaitUntil, WakeStageA).

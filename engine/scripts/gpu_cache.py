@@ -2,7 +2,9 @@
 
 When the shader compiler changed (out/gpu-cache.id), each cache folder is recompiled by bb-shader-lab
 from the shader states kept beside its shaders, so its pipelines are built at the start instead of
-in play; a folder it cannot recompile is removed. Then each shader catalog shipped in
+in play; a folder it cannot recompile is removed. A build that ran before takes its own folders back
+from builds/<its id> and parks the other build's there, with nothing compiled (BB_GPU_CACHE_BUILDS: how
+many parked builds are kept; 0, the default, keeps all: no build removes another build's shaders). Then each shader catalog shipped in
 engine/shader-catalog is seeded once into the cache (its pipelines built before play too).
 BB_SHADER_STATES=0 / BB_SHADER_CATALOG=0: not done.
 """
@@ -37,21 +39,153 @@ def line_after(output, prefix):
     return output[at + len(prefix):].split('\n', 1)[0].strip()
 
 
+def recompile_folder(folder, lab):
+    if os.environ.get('BB_SHADER_STATES', '1') == '0' or not lab.is_file() or not (folder / 'profile.bin').is_file():
+        return False
+    code, output = lab_run(lab, '--recompile-cache', folder)
+    summary = line_after(output, 'Shader cache:')
+    if code == 0 and summary is not None:
+        log(f'GPU cache {folder.name}: {summary}')
+        return True
+    log(f'GPU cache {folder.name}: not recompiled (exit {code}); its shaders compile again in play')
+    return False
+
+
 def recompile(cache, lab):
     """Every cache folder recompiled for this engine; False when one could not be (removed)."""
     if os.environ.get('BB_SHADER_STATES', '1') == '0' or not lab.is_file():
         return False
     ok = True
     for folder in sorted(p for p in cache.iterdir() if p.is_dir() and (p / 'profile.bin').is_file()):
-        code, output = lab_run(lab, '--recompile-cache', folder)
-        summary = line_after(output, 'Shader cache:')
-        if code == 0 and summary is not None:
-            log(f'GPU cache {folder.name}: {summary}')
-        else:
+        if not recompile_folder(folder, lab):
             shutil.rmtree(folder, ignore_errors=True)
-            log(f'GPU cache {folder.name}: not recompiled (exit {code}); its shaders compile again in play')
             ok = False
     return ok
+
+
+PARKED = 'builds'
+ORDER = 'order.txt'
+DEFAULT_KEEP = 0
+
+
+def folder_name(identity):
+    ident = identity[4:] if identity.startswith('gpu ') else identity
+    return ''.join(c if c.isascii() and (c.isalnum() or c in '-_') else '_' for c in ident)[:64]
+
+
+def titles(folder):
+    try:
+        return sorted(p for p in folder.iterdir() if p.is_dir() and not p.is_symlink() and p.name != PARKED)
+    except OSError:
+        return []
+
+
+def known(parked):
+    order = []
+    try:
+        for line in (parked / ORDER).read_text().splitlines():
+            line = line.strip()
+            if line and line == folder_name(line) and line not in order:
+                order.append(line)
+    except OSError:
+        pass
+    try:
+        extra = sorted(p.name for p in parked.iterdir() if p.is_dir() and p.name not in order)
+    except OSError:
+        extra = []
+    return [i for i in order + extra if (parked / i).is_dir()]
+
+
+def write_order(parked, order):
+    temporary = parked / 'order.txt.tmp'
+    try:
+        temporary.write_text(''.join(i + '\n' for i in order))
+        os.replace(temporary, parked / ORDER)
+    except OSError:
+        pass
+
+
+def prune(parked, keep, protect):
+    if keep == 0:
+        return 0
+    kept, removed = [], 0
+    for ident in known(parked):
+        if ident in protect or len(kept) < keep:
+            kept.append(ident)
+            continue
+        shutil.rmtree(parked / ident, ignore_errors=True)
+        if (parked / ident).exists():
+            kept.append(ident)
+        else:
+            removed += 1
+    write_order(parked, kept)
+    return removed
+
+
+def switch(cache, stamped, identity, keep, lab):
+    source, target = folder_name(stamped), folder_name(identity)
+    if not source or not target or source == target:
+        return None
+    parked = cache / PARKED
+    moved = []
+    live = titles(cache)
+    if live:
+        try:
+            (parked / source).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+        for title in live:
+            dest = parked / source / title.name
+            if dest.exists():
+                shutil.rmtree(dest, ignore_errors=True)
+            try:
+                os.rename(title, dest)
+            except OSError:
+                for back in reversed(moved):
+                    try:
+                        os.rename(parked / source / back.name, back)
+                    except OSError:
+                        pass
+                return None
+            moved.append(title)
+        write_order(parked, [source] + [i for i in known(parked) if i != source])
+    restored = recompiled = failed = 0
+    mine = parked / target
+    if mine.is_dir():
+        for title in titles(mine):
+            if (cache / title.name).exists():
+                continue
+            try:
+                os.rename(title, cache / title.name)
+                restored += 1
+            except OSError:
+                pass
+        if not titles(mine):
+            shutil.rmtree(mine, ignore_errors=True)
+    for title in moved:
+        dest = cache / title.name
+        if dest.exists():
+            continue
+        try:
+            shutil.copytree(parked / source / title.name, dest, symlinks=True)
+            ok = recompile_folder(dest, lab)
+        except OSError:
+            ok = False
+        if ok:
+            recompiled += 1
+        else:
+            failed += 1
+            shutil.rmtree(dest, ignore_errors=True)
+    pruned = prune(parked, keep, [source] + ([target] if mine.is_dir() else []))
+    log(f'GPU cache: build {target}: {restored} folder(s) taken back, {recompiled} recompiled, {failed} left to compile '
+        f'in play; build {source} kept for a swap back ({len(moved)} folder(s))'
+        + (f', {pruned} older build(s) removed' if pruned else ''))
+    return True
+
+
+def kept_builds():
+    text = os.environ.get('BB_GPU_CACHE_BUILDS', '')
+    return int(text) if text.isdigit() and len(text) <= 3 else DEFAULT_KEEP
 
 
 def reset_stale(cache, identity, legacy, lab):
@@ -66,6 +200,9 @@ def reset_stale(cache, identity, legacy, lab):
         if legacy and stamped == legacy:
             stamp.write_text(identity + '\n')
             return
+    if identity and cache.is_dir() and switch(cache, stamped or '', identity, kept_builds(), lab):
+        stamp.write_text(identity + '\n')
+        return
     if cache.is_dir() and recompile(cache, lab):
         stamp.write_text(identity + '\n')
         log(f'GPU cache: the shader compiler changed ({identity}); recompiled before the start')
@@ -73,7 +210,7 @@ def reset_stale(cache, identity, legacy, lab):
     removed = False
     if cache.is_dir():
         for entry in cache.iterdir():
-            if entry == stamp or entry.suffix.lower() == '.vkcache':
+            if entry == stamp or entry.name == PARKED or entry.suffix.lower() == '.vkcache':
                 continue
             if entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry, ignore_errors=True)

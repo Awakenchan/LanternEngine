@@ -9,6 +9,7 @@
 #include <span>
 #include <vector>
 
+#include "shader_recompiler/copy_shader.h"
 #include "shader_recompiler/info.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -343,9 +344,13 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
     BbSections::Scope batch_scope{BbSections::HleBatch};
 
     // Copy shader defines three formatted buffers as inputs: control, source, and destination.
-    const auto ctl_buf_sharp = info.buffers[0].GetSharp(info);
-    const auto src_buf_sharp = info.buffers[1].GetSharp(info);
-    const auto dst_buf_sharp = info.buffers[2].GetSharp(info);
+    std::array<const Shader::BufferResource*, 3> guest{};
+    if (!Shader::CopyShaderBuffers(info, guest)) {
+        return false;
+    }
+    const auto ctl_buf_sharp = guest[0]->GetSharp(info);
+    const auto src_buf_sharp = guest[1]->GetSharp(info);
+    const auto dst_buf_sharp = guest[2]->GetSharp(info);
     const auto buf_stride = src_buf_sharp.GetStride();
     ASSERT(buf_stride == dst_buf_sharp.GetStride());
 

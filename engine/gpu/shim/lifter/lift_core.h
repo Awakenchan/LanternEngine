@@ -310,6 +310,8 @@ private:
     s32 FindBuffer(const std::array<u32, 4>& regs);
     s32 FindImage(u32 base, bool r128, bool array);
     s32 FindSampler(u32 base, bool depth);
+    bool DiscoverSharp(Sharp& sharp, u32 base, u32 dwords, bool constant_first);
+    void NoteImageUse(ImageSlot& slot, bool r128, bool depth, bool native);
     void NoteResource(ResourceKind kind, u32 slot, u32 base);
     u32 BufferDword(u32 slot, u32 index_dwords);
     u32 BufferDwordRaw(u32 slot, u32 index);
@@ -358,6 +360,11 @@ private:
     u32 SlotFor(u32 kind, u32 a, u32 b);
     std::vector<std::array<u32, 3>> slots;
     std::vector<u32> undefined_reads;
+    std::vector<std::pair<u32, u32>> user_reads;
+    std::vector<std::pair<u32, u32>> table_reads;
+    std::vector<std::pair<u32, u32>> lane_keeps;
+    u32 FlatParent(u32 flat) const;
+    void KeepLaneWrite(u32 vgpr, u32 value);
     std::vector<std::pair<u32, u32>> ssbo_blocks;
     std::array<u8, 32> interp_other_read{};
     std::array<u32, 7> var_bary_amd_all{};

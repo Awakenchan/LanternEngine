@@ -27,11 +27,20 @@ public:
     using Job = std::function<void()>;
 
     void Push(const void* owner, Job job) {
+        unfinished.fetch_add(1, std::memory_order_acq_rel);
+        Job counted = [this, job = std::move(job)] {
+            job();
+            unfinished.fetch_sub(1, std::memory_order_acq_rel);
+        };
         {
             std::scoped_lock lk{mutex};
-            jobs.push_back({owner, std::move(job)});
+            jobs.push_back({owner, std::move(counted)});
         }
         cv.notify_one();
+    }
+
+    [[nodiscard]] std::uint64_t Unfinished() const noexcept {
+        return unfinished.load(std::memory_order_acquire);
     }
 
     /// A compile thread: the oldest job (waits for one).
@@ -69,6 +78,7 @@ private:
     std::mutex mutex;
     std::condition_variable cv;
     std::deque<Entry> jobs;
+    std::atomic<std::uint64_t> unfinished{0};
 };
 
 /// Whether a draw of a pipeline still compiling may be left out now. `first_skip_ns`: when one
@@ -94,6 +104,10 @@ struct PipelineCompileStats {
     std::atomic<std::uint64_t> waits{0};             ///< threads that waited for a compile
     std::atomic<std::uint64_t> wait_ns{0};
     std::atomic<std::uint64_t> longest_wait_ns{0};
+    std::atomic<std::uint64_t> draws_ready{0};
+    std::atomic<std::uint64_t> draws_missed{0};
+    std::atomic<std::uint64_t> new_pipeline_stages{0};
+    std::atomic<std::uint64_t> stages_translated{0};
 
     void NoteWait(std::uint64_t ns) noexcept {
         waits.fetch_add(1, std::memory_order_relaxed);
@@ -106,5 +120,6 @@ struct PipelineCompileStats {
 };
 
 inline PipelineCompileStats pipeline_compile_stats;
+inline bool pipeline_ready_counts = false;
 
 } // namespace Vulkan

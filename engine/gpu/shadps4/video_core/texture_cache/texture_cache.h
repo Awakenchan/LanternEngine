@@ -7,6 +7,8 @@
 #include <atomic>
 #include <chrono>
 #include "bbport_toggles.h"
+#include "engine/vram_release.h"
+#include "engine/vram_target.h"
 
 #include <condition_variable>
 #include <mutex>
@@ -16,6 +18,8 @@
 #include <unordered_set>
 #include <boost/container/small_vector.hpp>
 #include <deque>
+#include <map>
+#include <tuple>
 #include <queue>
 #include <tsl/robin_map.h>
 
@@ -273,7 +277,19 @@ public:
     [[nodiscard]] vk::Sampler GetSampler(const AmdGpu::Sampler& sampler,
                                          AmdGpu::BorderColorBuffer border_color_base,
                                          bool is_depth, float extra_lod_bias = 0.0f,
-                                         size_t* lru_id = nullptr);
+                                         size_t* lru_id = nullptr, u64* serial = nullptr);
+
+    [[nodiscard]] static u64 SamplerKey(const AmdGpu::Sampler& sampler, bool is_depth,
+                                        float extra_lod_bias) noexcept;
+
+    struct SamplerPeek {
+        u64 serial = 0;
+        u64 writes = 0;
+    };
+    [[nodiscard]] SamplerPeek PeekSampler(u64 key);
+    [[nodiscard]] u64 SamplerWrites() const noexcept {
+        return sampler_writes.load(std::memory_order_relaxed);
+    }
 
     /// bbport (sampler memo of the draw recording thread): a sampler GetSampler returned stays
     /// alive while this is unchanged (the collector frees samplers only in RunGarbageCollector,
@@ -440,7 +456,7 @@ private:
     /// Lantern Engine: stores a GPU-written tiled image into guest memory in its tiled layout,
     /// synchronously, so the collector may free it. False when this image cannot be stored (its
     /// layout, other GPU data over it, a mapping lost meanwhile): it then stays resident.
-    bool StoreTiledImage(ImageId image_id);
+    bool StoreTiledImage(ImageId image_id, bool partial = false);
 
     /// Thread function for copying downloaded images out to CPU memory.
     void DownloadedImagesThread(const std::stop_token& token);
@@ -478,6 +494,7 @@ private:
     void NoteUiTexture(Image& image);
 public:
     Image* UiReplacement(const Image& image);
+    Image* RegionReplacement(ImageId image_id, const ImageDesc& desc);
     /// The HUD's sheet: its cleaned copy, as a replacement (UiReplacement). `sheet`: the bytes
     /// KeyPromptData left (the sheet with any key prompts drawn in).
     void CleanHud(Image& image, const std::vector<u8>& sheet);
@@ -490,6 +507,48 @@ private:
     std::unordered_map<u64, std::unique_ptr<Image>> ui_images;
     std::unordered_set<u64> ui_missing;
     u64 ui_bytes = 0;
+    struct UiUse {
+        u64 bytes = 0;
+        u32 last_second = 0;
+    };
+    std::unordered_map<u64, UiUse> ui_use;
+    u32 ui_scan_second = 0;
+    u64 ui_freed_bytes = 0;
+    u32 ui_freed_reports = 0;
+    static constexpr u32 kUiFreedReportCap = 20;
+    void FreeUiImage(std::unordered_map<u64, std::unique_ptr<Image>>::iterator it);
+    void ReclaimUiImage(std::unique_ptr<Image> image);
+    void TrimUiArt();
+    void SetUiKey(Image& image, u64 key);
+    bool UiSourceCached(u64 key);
+    std::unordered_map<u64, u32> ui_sources;
+    std::mutex ui_sources_mutex;
+    std::unordered_set<u64> ui_freed_keys;
+    u32 ui_area_start = 0;
+    bool ui_was_loading = false;
+    bool ui_rule_told = false;
+    u64 ui_play_reloads = 0;
+    u32 ui_reload_reports = 0;
+    struct GraveUi {
+        u64 gc_tick;
+        std::unique_ptr<Image> image;
+        u64 bytes;
+    };
+    std::deque<GraveUi> ui_graveyard;
+    struct RtRegion {
+        std::unique_ptr<Image> image;
+        u64 source_uid = 0;
+    };
+    std::map<std::tuple<u64, u32, u32, u32>, RtRegion> rt_regions;
+    u32 rt_region_reports = 0;
+    void ReportTextureLookups();
+    u64 lookups_other_size = 0;
+    u64 lookups_other_format = 0;
+    u64 lookups_after_newer = 0;
+    u64 lookups_regions = 0;
+    u32 lookups_report_frame = 0;
+    bool lookups_loading = false;
+    u64 ui_grave_bytes = 0;
     /// CleanHud's copies (key, bytes), oldest first: one per drawing of the key prompts.
     std::deque<std::pair<u64, u64>> hud_copies;
     /// The cleaned 4K art for the HUD's sheet (HudClean::kArtFile), read once; empty without it.
@@ -521,6 +580,22 @@ private:
     }
 
     void GarbageCollectImages();
+    static u64 ThrashKey(const ImageInfo& info);
+    void NoteImageUpload(const Image& image);
+    bool ThrashKept(u64 key, u32 now, bool critical);
+    BbEngine::VramRelease::ThrashGuard thrash_guard;
+    std::mutex thrash_mutex;
+    u64 thrash_prune_second = 0;
+    u64 gc_thrash_kept = 0;
+    std::atomic<u64> thrash_uploads{0};
+    std::atomic<u32> thrash_reports{0};
+    static constexpr u32 kThrashReportCap = 20;
+    void PublishImageCensus(u64 second);
+    void ReportImagesByUse(u64 second, const std::unordered_set<u32>& graves);
+    u64 image_census_second = 0;
+    u64 images_by_use_second = 0;
+    u32 images_by_use_area = 0;
+    static constexpr u64 kImageCensusSeconds = 5;
     void GarbageCollectSamplers();
 
 private:
@@ -540,10 +615,13 @@ private:
     u64 gc_evictions = 0, gc_downloads = 0; ///< bbport: pressure report
     /// bbport (image write-back GC): tiled images written back / kept (write-back refused or
     /// failed) since the last pressure report.
-    u64 gc_tiled_written = 0, gc_tiled_kept = 0;
+    u64 gc_tiled_written = 0, gc_tiled_kept = 0, gc_tiled_refused = 0;
     std::chrono::steady_clock::time_point gc_report_time{};
     /// bbport: gc_tick at each of the last 64 seconds (GarbageCollectImages).
     std::array<u64, 64> gc_tick_at_second{};
+    std::array<u64, 64> sched_tick_at_second{};
+    BbEngine::VramTarget::WritebackRate target_writebacks;
+    u64 IdleWindowTick(u64 second) const;
     u64 gc_second = 0;
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
@@ -553,8 +631,14 @@ private:
     u64 static_pressure_gc_memory = 0;
     u64 static_critical_gc_memory = 0;
     u64 gc_budget_second = ~0ull;
+    u64 gc_non_image_memory = 0;
+    u32 gc_report_id = 1;
+    bool gc_hysteresis = false;
+    bool gc_pressure_latched = false;
     u64 total_used_samplers = 0;
     u64 sampler_generation = 0; ///< bbport: samplers freed so far (SamplerGeneration)
+    std::atomic<u64> sampler_writes{0};
+    u64 sampler_serial = 0;
     u64 trigger_gc_samplers = 0;
     u64 pressure_gc_samplers = 0;
     u64 critical_gc_samplers = 0;

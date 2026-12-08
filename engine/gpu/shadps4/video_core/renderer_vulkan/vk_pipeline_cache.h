@@ -3,15 +3,24 @@
 
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <stop_token>
+#include <thread>
 #include <unordered_map>
+#include <utility>
 #include <mutex>
 #include <shared_mutex>
 #include <variant>
 #include <boost/container/static_vector.hpp>
 #include <tsl/robin_map.h>
+#include "engine/batch.h"
+#include "engine/pipeline_memo.h"
+#include "engine/pipeline_ids.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/specialization.h"
+#include "video_core/renderer_vulkan/driver_cache_save.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
@@ -87,6 +96,20 @@ union Regs;
 
 namespace Vulkan {
 
+inline constexpr u32 kKeyStagesEnd = u32(offsetof(GraphicsPipelineKey, vertex_buffer_formats));
+inline constexpr u32 kKeyVertexEnd = u32(offsetof(GraphicsPipelineKey, patch_control_points));
+inline constexpr u32 kKeyBlendBegin = u32(offsetof(GraphicsPipelineKey, num_color_attachments));
+inline constexpr u32 kKeyBlendEnd = u32(offsetof(GraphicsPipelineKey, motion_vectors) + sizeof(u32));
+inline constexpr std::array<BbEngine::PipelineIds::Part, 5> kPipelineIdParts{{
+    {BbEngine::PipelineIds::Stages, 0, kKeyStagesEnd},
+    {BbEngine::PipelineIds::VertexInput, kKeyStagesEnd, kKeyVertexEnd - kKeyStagesEnd},
+    {BbEngine::PipelineIds::Raster, kKeyVertexEnd, kKeyBlendBegin - kKeyVertexEnd},
+    {BbEngine::PipelineIds::Blend, kKeyBlendBegin, kKeyBlendEnd - kKeyBlendBegin},
+    {BbEngine::PipelineIds::Raster, kKeyBlendEnd, u32(sizeof(GraphicsPipelineKey)) - kKeyBlendEnd},
+}};
+static_assert(BbEngine::PipelineIds::Tiles(kPipelineIdParts, sizeof(GraphicsPipelineKey)));
+static_assert(BbEngine::PipelineIds::KindsFit(kPipelineIdParts));
+
 /// bbport: state of one graphics/compute pipeline selection. The GPU thread owns one
 /// (PipelineCache::sel); draw-preparation workers use their own with their register copies.
 struct PipelineSelection {
@@ -98,6 +121,7 @@ struct PipelineSelection {
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
     bool capture = false;
+    bool hold_capture = false;
     DrawIndirectParams draw_indirect_params{};
     struct PrepWorker* worker{}; ///< set: read-only selection for a draw-preparation worker
 };
@@ -145,7 +169,13 @@ public:
     static void SaveAllForShutdown();
     // Set once before Liverpool can submit draws or preparation work.
     void SetObjectMotionEnabled(bool enabled) { object_motion_enabled = enabled; }
-    void SetPositionCapture(bool enabled) { position_capture = enabled; }
+    void SetPositionCapture(bool enabled);
+    [[nodiscard]] bool CaptureReleased() const noexcept {
+        return !position_capture.load(std::memory_order_relaxed) && !capture_seen.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] u64 TakeCaptureWaits() noexcept {
+        return capture_waits.exchange(0, std::memory_order_relaxed);
+    }
 
     bool LoadComputePipeline(Serialization::Archive& ar);
     bool LoadGraphicsPipeline(Serialization::Archive& ar, bool legacy);
@@ -161,7 +191,8 @@ public:
 
     /// bbport: GPU-thread side: the pipeline for a prepared draw after checking that registers
     /// and flattened user data match; null to take the regular path.
-    const GraphicsPipeline* TryPreparedPipeline(const PreparedDraw& prepared);
+    const GraphicsPipeline* TryPreparedPipeline(const PreparedDraw& prepared,
+                                                BbEngine::PipelineMemo::Prepared& reason);
 
     [[nodiscard]] u32 GxUnfilled() const noexcept {
         return gx_unfilled;
@@ -169,6 +200,12 @@ public:
     /// bbport: the prepared draw the last GetGraphicsPipeline used, or null (regular path).
     [[nodiscard]] const PreparedDraw* UsedPrepared() const noexcept {
         return used_prepared;
+    }
+    [[nodiscard]] BbEngine::PipelineMemo::Prepared PreparedReason() const noexcept {
+        return prepared_reason;
+    }
+    [[nodiscard]] bool FreshFlatsOn() const noexcept {
+        return fresh_flats_on;
     }
 
     const ComputePipeline* GetComputePipeline();
@@ -191,6 +228,20 @@ public:
 private:
     void CreateNativeCache();
     void SaveNativeCache();
+    enum class DriverCacheRead : u8 { Read, Off, Failed };
+    struct DriverCacheSnapshot {
+        DriverCacheRead status = DriverCacheRead::Off;
+        vk::Result result = vk::Result::eSuccess;
+        std::vector<u8> payload;
+    };
+    [[nodiscard]] DriverCacheSnapshot SnapshotDriverCache();
+    static std::mutex& DriverCacheSaveMutex();
+    void NoteDriverCachePipeline() noexcept;
+    void StartDriverCacheSaver();
+    void StopDriverCacheSaver();
+    void RunDriverCacheSaver(std::stop_token stop);
+    DriverCacheSave::Step TrySaveDriverCache();
+    void ReportDriverCacheSaves() const;
     // Only pipeline creation and shutdown snapshots take this lock, never cache hits.
     std::mutex native_cache_mutex;
     static std::mutex progress_mutex;
@@ -206,7 +257,11 @@ private:
                                                    std::string_view ext);
     vk::ShaderModule CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                    const std::span<const u32>& code, size_t perm_idx,
-                                   Shader::Backend::Bindings& binding);
+                                   Shader::Backend::Bindings& binding,
+                                   const Shader::Info* layout = nullptr);
+    vk::ShaderModule FinishModule(Shader::Info& info, const Shader::Backend::Bindings& binding_before,
+                                  std::vector<u32> spv, std::span<const u32> code, size_t perm_idx);
+    bool AdoptCreated(const Shader::ShaderParams& params);
     const Shader::RuntimeInfo& BuildRuntimeInfo(PipelineSelection& sel, Shader::HwStage stage,
                                                 Shader::SwStage l_stage);
 
@@ -228,6 +283,19 @@ private:
     std::shared_mutex programs_mutex;
     u64 prepared_hits = 0, prepared_misses = 0;
     const PreparedDraw* used_prepared = nullptr;
+    BbEngine::PipelineMemo::Prepared prepared_reason = BbEngine::PipelineMemo::Rejected;
+    BbEngine::PipelineMemo::FreshFlats fresh_flats;
+    bool fresh_flats_on = true;
+    bool creation_lift_on = false;
+    BbEngine::Batch::Mode memo_mode = BbEngine::Batch::Off;
+    BbEngine::Batch::Step* memo_step = nullptr;
+    BbEngine::PipelineMemo::Memo memo;
+    BbEngine::PipelineMemo::KeyBuilder memo_key;
+    u64 memo_draws = 0;
+    bool MemoKey(const DrawIndirectParams& params, u64& key);
+    const GraphicsPipeline* SelectGraphicsPipeline(const DrawIndirectParams params,
+                                                   const PreparedDraw* prepared, u64 gx_record);
+    void NoteMemo();
     struct GxPipeline {
         const GraphicsPipeline* pipeline = nullptr;
         Shader::Info* vertex = nullptr;
@@ -241,20 +309,58 @@ private:
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
     PipelineSelection sel{}; ///< GPU thread selection state
+    BbEngine::PipelineIds::Mode ids_mode = BbEngine::PipelineIds::Off;
+    BbEngine::Batch::Step* ids_step = nullptr;
+    bool ids_off = false;
+    BbEngine::PipelineIds::Ids<5> pipeline_ids{kPipelineIdParts};
+    BbEngine::PipelineIds::Table<GraphicsPipeline> pipeline_id_table;
+    BbEngine::PipelineIds::Counts ids_counts;
+    const GraphicsPipeline* PipelineByIds(bool& is_new);
+    void ForgetPipelineIds(const GraphicsPipelineKey& key);
+    void NotePipelineIds();
+    friend class GxWholeKeyAccess;
     /// bbport: the warm-up's loaded stages: where each one's bindings start (its specialization)
     /// and how many it has; `warmup_mip_bindings`: one has an image bound per mip level, whose
     /// count needs the draw's descriptor.
     std::array<Shader::Backend::Bindings, MaxShaderStages> warmup_start{}, warmup_count{};
     bool warmup_mip_bindings = false;
+    u8 warmup_stale_key = 0;
     ComputePipelineKey compute_key{};
     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
     bool object_motion_enabled{};
-    bool position_capture{};
+    std::atomic<bool> position_capture{};
+    std::atomic<bool> capture_seen{false};
+    std::unordered_map<const GraphicsPipeline*, const GraphicsPipeline*> plain_variants;
+    std::atomic<u64> capture_waits{0};
+    void FollowPositionCapture();
+    [[nodiscard]] bool CompilingCapture(const GraphicsPipeline* pipeline) const noexcept;
+    [[nodiscard]] const GraphicsPipeline* PlainWhileCompiling(const GraphicsPipeline* capture);
 
     // Only if Config::collectShadersForDebug()
     tsl::robin_map<vk::ShaderModule,
                    std::vector<std::variant<GraphicsPipelineKey, ComputePipelineKey>>>
         module_related_pipelines;
+
+    struct DriverCacheSaves {
+        u64 last_save_ns = 0;
+        u64 saved_through = 0;
+        u64 saved = 0;
+        u64 failed = 0;
+        u64 too_few = 0;
+        u64 too_soon = 0;
+        u64 compiling = 0;
+        u64 dropped = 0;
+        bool closed = false;
+    };
+    DriverCacheSaves driver_cache_saves;
+    std::atomic<u64> driver_cache_created{0};
+    std::atomic<u64> driver_cache_last_new_ns{0};
+    bool driver_cache_loaded = false;
+    bool driver_cache_save_in_play = false;
+    std::atomic<bool> driver_cache_shutdown{false};
+    std::mutex driver_cache_wake_mutex;
+    std::condition_variable_any driver_cache_wake;
+    std::jthread driver_cache_saver;
 };
 
 } // namespace Vulkan

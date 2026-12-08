@@ -24,6 +24,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/pipeline_compile_queue.h"
+#include "video_core/renderer_vulkan/pipeline_library.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_object_motion.h"
@@ -129,6 +130,10 @@ u32 PipelineCompileThreads() {
     return PipelineCompiler::Get().threads;
 }
 
+std::uint64_t PipelineJobsUnfinished() {
+    return PipelineCompiler::Get().queue.Unfinished();
+}
+
 static constexpr std::array LogicalStageToStageBit = {
     vk::ShaderStageFlagBits::eFragment,
     vk::ShaderStageFlagBits::eTessellationControl,
@@ -180,6 +185,7 @@ GraphicsPipeline::GraphicsPipeline(
     ASSERT_MSG(layout_result == vk::Result::eSuccess,
                "Failed to create graphics pipeline layout: {}", vk::to_string(layout_result));
     pipeline_layout = std::move(layout);
+    library_layout = PipelineLibrary::Layout(library_layout, layout_info, key.motion_vectors != 0);
     SetObjectName(device, *pipeline_layout, "Graphics PipelineLayout {}", debug_str);
 
     if (!preloading) {
@@ -548,6 +554,7 @@ GraphicsPipeline::GraphicsPipeline(
     // Meanwhile the GPU command thread decodes on and starts the next new pipelines, so a burst
     // of compiles (area loads: 50-90 at once, 0.5-1.3 s on one thread) runs in parallel.
     // bbport: the start's cached pipelines are created in parallel (WarmupJobs).
+    library_parts = PipelineLibrary::Note(pipeline_info, library_layout, preloading);
     WarmupJobs* const warmup = preloading ? warmup_jobs : nullptr;
     if ((!preloading && AsyncPipelinesEnabled()) || warmup) {
         auto job = std::make_shared<PendingPipeline>();
@@ -632,6 +639,7 @@ GraphicsPipeline::GraphicsPipeline(
         // Anything this copy does not know how to own (a chain added later): created here.
         if (ok && warmup) {
             ready.store(false, std::memory_order_relaxed);
+            warmup->owners.push_back(this);
             warmup->jobs.push_back([this, job, device, cache = pipeline_cache, name = debug_str] {
                 auto [result, created] = device.createGraphicsPipelineUnique(cache, job->info);
                 if (result == vk::Result::eSuccess) {
@@ -646,6 +654,7 @@ GraphicsPipeline::GraphicsPipeline(
         if (ok) {
             ready.store(false, std::memory_order_relaxed);
             SubmitPipelineJob(this, [this, job, device, cache = pipeline_cache, name = debug_str] {
+                if (auto linked = PipelineLibrary::Link(device, cache, job->info, library_parts); linked.pipeline) { pipeline = std::move(linked.pipeline); SetObjectName(device, *pipeline, "Graphics Pipeline {}", name); if (PipelineLibrary::Relinking()) { QueueRelink([device, cache, inputs = linked.inputs] { return PipelineLibrary::Relink(device, cache, inputs); }); } MarkReady(); return; }
                 auto [result, created] = device.createGraphicsPipelineUnique(cache, job->info);
                 ASSERT_MSG(result == vk::Result::eSuccess,
                            "Failed to create graphics pipeline: {}", vk::to_string(result));
@@ -783,6 +792,7 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
         .bindingCount = static_cast<u32>(bindings.size()),
         .pBindings = bindings.data(),
     };
+    library_layout = PipelineLibrary::SetLayout(desc_layout_ci);
     auto [layout_result, layout] =
         instance.GetDevice().createDescriptorSetLayoutUnique(desc_layout_ci);
     ASSERT_MSG(layout_result == vk::Result::eSuccess,

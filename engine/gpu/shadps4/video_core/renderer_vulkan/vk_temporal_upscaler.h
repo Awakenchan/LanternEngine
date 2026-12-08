@@ -22,6 +22,8 @@
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_fsr4.h"
+#include "video_core/renderer_vulkan/vk_frame_probe.h"
+#include "video_core/renderer_vulkan/upscaler_skips.h"
 #include "video_core/renderer_vulkan/vk_hdr_native.h"
 #include "video_core/renderer_vulkan/vk_xess.h"
 #include "video_core/texture_cache/image.h"
@@ -112,6 +114,13 @@ public:
 
     /// After identifying this draw's targets, before drawing any UI pixels. Menus use
     /// spatial background copy and native UI, without needing scene depth or FSR history.
+    void NoteProbeDraw(VideoCore::ImageId color, u64 vs_hash, u64 ps_hash);
+    bool ProbeNoting() const {
+        return post_phase && frame_probe.On();
+    }
+    void NoteProbeTextures(VideoCore::ImageId color, std::string textures) {
+        frame_probe.NoteTextures(color, std::move(textures));
+    }
     void OnDraw(u64 vs_hash, VideoCore::ImageId color, VideoCore::ImageId depth,
                 bool native_viewport, bool widened_ui_viewport = false);
 
@@ -227,6 +236,8 @@ private:
     CameraMotion& camera_motion;
     SceneTargets& scene_targets;
     HdrNative& hdr_native;
+    FrameProbe frame_probe;
+    bool post_phase = false;
     FrameGenerator* frame_gen = nullptr; ///< bbport: SetFrameGenerator
     /// bbport: native HDR output: the game's UI target this frame's UI-free copy came from.
     VideoCore::ImageId hdr_ui_target{};
@@ -234,6 +245,13 @@ private:
     float applied_scale = 0.0f; ///< bbport: PresetScale of applied_preset (the Custom ratio moves)
     int applied_upscaler = -1;
     bool dispatched_last_frame = false;
+    u32 unresolved_frames = 0;
+    UpscalerSkips::Path frame_path = UpscalerSkips::Path::None;
+    UpscalerSkips::Reason frame_reason = UpscalerSkips::Reason::NoUiDraw;
+    UpscalerSkips::Window path_window{};
+    std::chrono::steady_clock::time_point path_window_start = std::chrono::steady_clock::now();
+    UpscalerSkips::AfterLoad after_load{};
+    void NoteResolvedFrame(bool active);
     bool last_active = false, last_jitter = false;
 
 
@@ -260,6 +278,7 @@ private:
     std::array<float, 2> jitter{};
     u32 jitter_index = 0;
     bool reset = true;
+    u32 history_cuts_seen = 0;
     u64 frame_id = 0;
     std::chrono::steady_clock::time_point last_frame{};
 

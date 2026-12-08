@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "room_host.h"
 #include "room_ws.h"
+#include "../../shim/test_sandbox_net.h"
 
 #include <algorithm>
 #include <atomic>
@@ -44,6 +45,7 @@ void NonBlocking(Sock s) {
 }
 bool WouldBlock() { return WSAGetLastError() == WSAEWOULDBLOCK; }
 int Poll(pollfd* fds, std::size_t count, int timeout_ms) { return WSAPoll(fds, static_cast<ULONG>(count), timeout_ms); }
+constexpr int kSendFlags = 0;
 #else
 using Sock = int;
 constexpr Sock kBad = -1;
@@ -51,6 +53,7 @@ void CloseSock(Sock s) { ::close(s); }
 void NonBlocking(Sock s) { fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK); }
 bool WouldBlock() { return errno == EAGAIN || errno == EWOULDBLOCK; }
 int Poll(pollfd* fds, std::size_t count, int timeout_ms) { return ::poll(fds, static_cast<nfds_t>(count), timeout_ms); }
+constexpr int kSendFlags = MSG_NOSIGNAL;
 #endif
 
 using Clock = std::chrono::steady_clock;
@@ -171,7 +174,7 @@ struct LocalRoom::Impl {
 
     void Flush(Peer& peer) {
         while (!peer.dead && peer.Queued()) {
-            const auto n = ::send(peer.sock, peer.out.data() + peer.sent, static_cast<int>(std::min<std::size_t>(peer.Queued(), 1 << 20)), 0);
+            const auto n = ::send(peer.sock, peer.out.data() + peer.sent, static_cast<int>(std::min<std::size_t>(peer.Queued(), 1 << 20)), kSendFlags);
             if (n > 0) {
                 peer.sent += static_cast<std::size_t>(n);
                 continue;
@@ -216,8 +219,10 @@ struct LocalRoom::Impl {
     }
 
     void Broadcast(const nlohmann::json& message, int except) {
+        std::vector<Peer*> targets;
         for (auto& [slot, member] : members)
-            if (slot != except) Text(*member, message);
+            if (slot != except) targets.push_back(member);
+        for (Peer* member : targets) Text(*member, message);
     }
 
     void CloseWith(Peer& peer, int code) {
@@ -632,11 +637,16 @@ bool LocalRoom::Start(int port, const std::string& room_id, std::string& error, 
     auto impl = std::make_unique<Impl>();
     impl->room_id = room_id;
     impl->most = std::clamp(most, 1, 127);
+    if (!LanternSandbox::AllowLocalSocket("room host listener")) {
+        error = "refused by the test sandbox";
+        return false;
+    }
     impl->listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (impl->listener == kBad) {
         error = "no socket";
         return false;
     }
+    LanternSandbox::NoteSocket();
 #ifndef _WIN32
     const int reuse = 1;
     ::setsockopt(impl->listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
@@ -645,6 +655,11 @@ bool LocalRoom::Start(int port, const std::string& room_id, std::string& error, 
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons(static_cast<std::uint16_t>(port));
+    if (!LanternSandbox::LocalBind(reinterpret_cast<sockaddr*>(&address), sizeof address, "room host listener")) {
+        error = "refused by the test sandbox";
+        CloseSock(impl->listener);
+        return false;
+    }
     if (::bind(impl->listener, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0 || ::listen(impl->listener, 16) != 0) {
         error = "port " + std::to_string(port) + " cannot be opened: another program may be using it";
         CloseSock(impl->listener);

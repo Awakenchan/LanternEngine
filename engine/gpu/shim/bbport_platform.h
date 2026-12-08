@@ -24,6 +24,21 @@ struct Memory {
 
 struct MemoryBreakdown {
     std::uint64_t game_pool = 0, mapped = 0, images = 0, priv = 0, shared = 0;
+    std::uint64_t priv_commit = 0, priv_commit_game = 0, big_bytes = 0, largest = 0, largest_at = 0;
+    std::uint64_t mapped_commit = 0, reserved = 0;
+    std::uint32_t big_regions = 0;
+    std::uint64_t backing_ws = 0, game_other_ws = 0, pool_ws_seen = 0, pool_ws_once = 0, pool_twice = 0;
+    std::uint64_t pool_pinned = 0, pool_pinned_outside = 0, pool_ram = 0;
+    bool pool_counted = false;
+};
+
+struct PoolCensusInput {
+    const unsigned char* backing = nullptr;
+    std::uint64_t bytes = 0;
+    int (*phys_of)(std::uintptr_t address, std::uint64_t* phys, std::uintptr_t* end) = nullptr;
+    const std::uint64_t* pinned_phys = nullptr;
+    const std::uint64_t* pinned_size = nullptr;
+    std::size_t pinned = 0;
 };
 
 struct Usage {
@@ -33,7 +48,7 @@ struct Usage {
 #ifdef _WIN32
 bool GetUsage(bool thread, Usage& out);
 bool GetMemory(Memory& out);
-bool GetMemoryBreakdown(MemoryBreakdown& out);
+bool GetMemoryBreakdown(MemoryBreakdown& out, const PoolCensusInput* pool = nullptr);
 std::uint32_t CurrentThreadId();
 int ThreadCpuClock();
 std::uint64_t ReadThreadCpuClockNs(int clock);
@@ -48,7 +63,7 @@ bool ReadProcessMemory(const void* source, void* destination, std::size_t size);
 inline bool GetMemory(Memory&) {
     return false;
 }
-inline bool GetMemoryBreakdown(MemoryBreakdown&) {
+inline bool GetMemoryBreakdown(MemoryBreakdown&, const PoolCensusInput* = nullptr) {
     return false;
 }
 

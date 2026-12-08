@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "gpu_cache_builds.h"
 #include "gpu_cache_stamp.h"
 #include "assets.h"
 #include "common.h"
 #include "elf.h"
 #include "mods.h"
 #include "online.h"
+#include "package_switches.h"
 #include "patches.h"
 #include "prepare.h"
 
@@ -64,6 +66,27 @@ std::optional<std::string> SettingValue(const fs::path& config, const std::strin
     return Setting(ReadSettings(config), key);
 }
 
+bool RecompileGpuFolder(const fs::path& folder, const fs::path& recompiler) {
+    std::error_code e;
+    if (Env("BB_SHADER_STATES", "1") == "0" || !fs::is_regular_file(recompiler, e) ||
+        !fs::is_regular_file(folder / "profile.bin", e))
+        return false;
+    std::string output;
+    Log("%s", GpuCacheStamp::RecompileNotice(Utf8(folder.filename())).c_str());
+    std::fflush(stdout);
+    const auto start = std::chrono::steady_clock::now();
+    const int code = RunProgram(recompiler, {L"--recompile-cache", folder.native()}, &output);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    const auto line = output.rfind("Shader cache:");
+    if (code == 0 && line != std::string::npos) {
+        Log("GPU cache %s: %s (%.1f s)", Utf8(folder.filename()).c_str(),
+            Trim(output.substr(line + 14, output.find('\n', line) - line - 14)).c_str(), seconds);
+        return true;
+    }
+    Log("GPU cache %s: not recompiled (exit %d); its shaders compile again in play", Utf8(folder.filename()).c_str(), code);
+    return false;
+}
+
 bool RecompileGpuCache(const fs::path& cache, const fs::path& recompiler) {
     std::error_code error;
     if (Env("BB_SHADER_STATES", "1") == "0" || !fs::is_regular_file(recompiler, error)) return false;
@@ -71,24 +94,19 @@ bool RecompileGpuCache(const fs::path& cache, const fs::path& recompiler) {
     for (const auto& entry : fs::directory_iterator(cache, error)) {
         std::error_code e;
         if (!entry.is_directory(e) || !fs::is_regular_file(entry.path() / "profile.bin", e)) continue;
-        std::string output;
-        Log("%s", GpuCacheStamp::RecompileNotice(Utf8(entry.path().filename())).c_str());
-        std::fflush(stdout);
-        const auto start = std::chrono::steady_clock::now();
-        const int code = RunProgram(recompiler, {L"--recompile-cache", entry.path().native()}, &output);
-        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        const auto line = output.rfind("Shader cache:");
-        if (code == 0 && line != std::string::npos) {
-            Log("GPU cache %s: %s (%.1f s)", Utf8(entry.path().filename()).c_str(),
-                Trim(output.substr(line + 14, output.find('\n', line) - line - 14)).c_str(), seconds);
-        } else {
+        if (!RecompileGpuFolder(entry.path(), recompiler)) {
             fs::remove_all(entry.path(), e);
-            Log("GPU cache %s: not recompiled (exit %d); its shaders compile again in play",
-                Utf8(entry.path().filename()).c_str(), code);
             all = false;
         }
     }
     return all;
+}
+
+std::size_t KeptGpuCacheBuilds() {
+    const std::string text = Env("BB_GPU_CACHE_BUILDS", "");
+    if (text.empty() || text.size() > 3 || !std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        return GpuCacheBuilds::kDefaultKeep;
+    return std::size_t(std::stoul(text));
 }
 
 unsigned CatalogGpuVendor(const fs::path& catalog) {
@@ -191,8 +209,9 @@ void ResetStaleGpuCache(const fs::path& cache, const std::string& identity, cons
                         const std::vector<std::string>& accepted, const fs::path& recompiler) {
     const fs::path stamp = cache / "engine.txt";
     std::error_code error;
+    std::string stamped;
     try {
-        const std::string stamped = Trim(ReadText(stamp));
+        stamped = Trim(ReadText(stamp));
         const auto action = GpuCacheStamp::Decide(stamped, identity, legacy, accepted);
         if (action == GpuCacheStamp::Action::Keep) return;
         if (action == GpuCacheStamp::Action::Restamp) {
@@ -202,6 +221,18 @@ void ResetStaleGpuCache(const fs::path& cache, const std::string& identity, cons
         }
     } catch (const Error&) {
     }
+    if (!identity.empty() && fs::is_directory(cache, error)) {
+        const auto moved = GpuCacheBuilds::Switch(cache, stamped, identity, KeptGpuCacheBuilds(),
+                                                  [&](const fs::path& folder) { return RecompileGpuFolder(folder, recompiler); });
+        if (!moved.legacy) {
+            WriteText(stamp, identity + "\n");
+            Log("GPU cache: build %s: %d folder(s) taken back, %d recompiled, %d left to compile in play; build %s kept for a "
+                "swap back (%d folder(s))%s",
+                moved.to.c_str(), moved.restored, moved.recompiled, moved.failed, moved.from.c_str(), moved.parked,
+                moved.pruned ? (", " + std::to_string(moved.pruned) + " older build(s) removed").c_str() : "");
+            return;
+        }
+    }
     if (fs::is_directory(cache, error) && RecompileGpuCache(cache, recompiler)) {
         WriteText(stamp, identity + "\n");
         Log("GPU cache: the shader compiler changed (%s); recompiled before the start", identity.c_str());
@@ -210,7 +241,9 @@ void ResetStaleGpuCache(const fs::path& cache, const std::string& identity, cons
     bool removed = false;
     if (fs::is_directory(cache, error)) {
         for (const auto& entry : fs::directory_iterator(cache, error)) {
-            if (entry.path() == stamp || Lower(Utf8(entry.path().extension())) == ".vkcache") continue;
+            if (entry.path() == stamp || entry.path().filename() == GpuCacheBuilds::kParked ||
+                Lower(Utf8(entry.path().extension())) == ".vkcache")
+                continue;
             std::error_code e;
             if (entry.is_directory(e) && !entry.is_symlink(e)) fs::remove_all(entry.path(), e);
             else fs::remove(entry.path(), e);
@@ -336,6 +369,27 @@ void SessionLogForRecompLauncher() {
     SetEnv("BB_LOG_FILE", Utf8(data / "logs" / name));
 }
 
+void ApplyPackageSwitches(const fs::path& package) {
+    UnsetEnv("LANTERN_PACKAGE_SWITCHES");
+    const fs::path file = package / Path(kPackageSwitchesFile);
+    std::error_code error;
+    if (!fs::is_regular_file(file, error)) return;
+    PackageSwitches result;
+    try {
+        result = ReadPackageSwitches(ReadText(file), Env("LANTERN_EXTRA_VARIABLES", ""));
+    } catch (const std::exception& e) {
+        Log("Package switches (%s): not read (%s)", std::string(kPackageSwitchesFile).c_str(), e.what());
+        return;
+    }
+    std::string names;
+    for (const auto& [name, value] : result.applied) {
+        SetEnv(name.c_str(), value);
+        names += (names.empty() ? "" : ",") + name;
+    }
+    if (!names.empty()) SetEnv("LANTERN_PACKAGE_SWITCHES", names);
+    Log("%s", DescribePackageSwitches(result).c_str());
+}
+
 int Main(std::vector<std::wstring> arguments) {
     WaitForPreviousStart();
     const Folders folders = Locate();
@@ -346,7 +400,9 @@ int Main(std::vector<std::wstring> arguments) {
     }
     const fs::path data = Path(Env("BB_DATA_DIR", Utf8(folders.package)));
     const fs::path& out = folders.out;
+    ApplyPackageSwitches(folders.package);
     if (Env("BB_GPU_USER_DIR", "").empty()) SetEnv("BB_GPU_USER_DIR", Utf8(folders.package / "user"));
+    if (Env("BB_LOG_DIR", "").empty()) SetEnv("BB_LOG_DIR", Utf8(folders.package / "logs"));
     {
         std::error_code error;
         fs::create_directories(Path(Env("BB_GPU_USER_DIR", "")), error);
@@ -679,7 +735,7 @@ int Main(std::vector<std::wstring> arguments) {
     }
     const auto size_text = [](Size s) { return std::to_string(s.w) + "x" + std::to_string(s.h); };
     if (live == "1") {
-        Log("Output %s: live resolution changes (live_resolution=0: startup patch)", size_text(scaled->second).c_str());
+        Log("Output %s: live resolution changes (live_resolution=1: live changes; 0 would patch the scene size at startup)", size_text(scaled->second).c_str());
     } else if (scaled) {
         std::string early = Env("BB_UPSCALE_EARLY", "");
         if (early.empty()) early = SettingValue(config, "upscale_before_post").value_or("0");
@@ -699,7 +755,7 @@ int Main(std::vector<std::wstring> arguments) {
             else
                 SetEnv("BB_DMEM_MB", "9152");
         }
-        Log("Output %s: scene %s, direct memory %s MiB (live_resolution=1: live changes)", size_text(scaled->second).c_str(),
+        Log("Output %s: scene %s, direct memory %s MiB (live_resolution=0: startup patch; 1 would allow live changes)", size_text(scaled->second).c_str(),
             size_text(scaled->first).c_str(), Env("BB_DMEM_MB", "5056").c_str());
     }
     PatchResult patches;
@@ -804,6 +860,19 @@ int wmain(int argc, wchar_t** argv) {
         if (arguments.size() == 4 && arguments[0] == L"--test-prepare") {
             start::PrepareImage(arguments[1], arguments[2], arguments[3]);
             return 0;
+        }
+        if (arguments.size() == 2 && arguments[0] == L"--check-switches") {
+            const fs::path file = fs::path(arguments[1]) / start::Path(start::kPackageSwitchesFile);
+            std::error_code error;
+            if (!fs::exists(file, error)) {
+                std::printf("Package switches check: %s not found\n", start::Utf8(file).c_str());
+                return 4;
+            }
+            const auto result = start::ReadPackageSwitches(start::ReadText(file), "");
+            std::printf("%s\n", start::DescribePackageSwitches(result).c_str());
+            std::printf("Package switches check: %zu applied, %zu refused\n", result.applied.size(),
+                        result.refused.size());
+            return result.refused.empty() ? 0 : 3;
         }
         if (arguments.size() == 5 && arguments[0] == L"--test-mods") {
             const fs::path overlay = start::BuildModsOverlay(arguments[1], arguments[2], arguments[3], arguments[4], true);

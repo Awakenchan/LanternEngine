@@ -18,12 +18,14 @@ enum class View : u8 { D1, D1Array, D2, D2Array, D2Msaa, D3, Other };
 enum class SwizzleSel : u8 { Zero = 0, One = 1, R = 4, G = 5, B = 6, A = 7 };
 
 constexpr u16 NoFlat = 0xffff;
+constexpr u32 UserSgprs = 16;
 constexpr u32 MotionParamsCapacity = 1 + 4 * 8192;
 constexpr u32 CaptureParamsCapacity = 1 + 4 * 8192;
 
 struct Sharp {
     std::array<u16, 8> flat{NoFlat, NoFlat, NoFlat, NoFlat, NoFlat, NoFlat, NoFlat, NoFlat};
     std::array<u32, 8> imm{};
+    u8 unknown{};
 };
 
 struct FlatEntry {
@@ -71,6 +73,11 @@ struct ImageSlot {
     bool srgb{};
     bool atomic{};
     u32 atomic_format{};
+    bool depth{};
+    bool r128{};
+    bool native{};
+    bool mip_fallback{};
+    bool seen{};
     Conv conv{};
     std::array<u8, 4> swizzle{4, 5, 6, 7};
     u32 width{};
@@ -135,6 +142,7 @@ struct Options {
     bool rtz_ok{};
     bool szinp_ok{};
     bool image_lod_rw{};
+    bool strict_sharps{};
     u32 max_viewport_width{};
     u32 max_viewport_height{};
 };
@@ -258,6 +266,8 @@ struct Output {
     std::vector<FlatEntry> flat_table;
     Stats stats;
     bool uses_discard{};
+    u32 user_values{};
+    u32 table_roots{};
     bool ok() const {
         return decline.empty() && !spirv.empty();
     }

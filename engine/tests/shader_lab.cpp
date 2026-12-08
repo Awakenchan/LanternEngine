@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <chrono>
 #include "lifter/bridge.h"
+#include "lifter/container.h"
+#include "lifter/container_scan.h"
 #include "lifter/gcn.h"
 #include "lifter/lift.h"
 #include <algorithm>
@@ -11,6 +13,7 @@
 #include <thread>
 #include <array>
 #include <cstddef>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -29,6 +32,7 @@
 #include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/compile_stats.h"
+#include "shader_recompiler/copy_shader.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/abstract_syntax_list.h"
 #include "shader_recompiler/ir/basic_block.h"
@@ -40,7 +44,10 @@
 #include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/frontend/opcodes.h"
 #include "shader_recompiler/ir/passes/srt.h"
+#include "core/emulator_settings.h"
 #include "core/signals.h"
+#include "engine/cache_settings.h"
+#include "engine/catalog_keys.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/runtime_info.h"
@@ -52,6 +59,7 @@
 #include "common/serdes.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
+#include "video_core/renderer_vulkan/vk_effect_shaders.h"
 
 namespace fs = std::filesystem;
 using namespace Shader;
@@ -751,6 +759,38 @@ u32 RemoveOrphanKeys(const fs::path& dir) {
     return removed;
 }
 
+std::span<const u8> ByteView(const std::vector<char>& bytes) {
+    return {reinterpret_cast<const u8*>(bytes.data()), bytes.size()};
+}
+
+std::optional<BbEngine::CacheSettings::LabRecord> CacheProfile(const std::vector<char>& bytes, Profile& profile) {
+    const auto mode = Lifter::GetMode();
+    const auto lab = BbEngine::CacheSettings::OpenForLab(
+        ByteView(bytes), sizeof(Profile), EmulatorSettings.IsDirectMemoryAccessEnabled(),
+        BbEngine::CacheSettings::LifterValue(mode == Lifter::Mode::On, mode == Lifter::Mode::Compare));
+    if (lab) std::memcpy(&profile, lab->profile.data(), sizeof(Profile));
+    return lab;
+}
+
+bool ProfileOf(const std::vector<char>& bytes, Profile& profile) {
+    const auto slice = BbEngine::CacheSettings::ProfileOf(ByteView(bytes), sizeof(Profile));
+    if (slice) std::memcpy(&profile, slice->data(), sizeof(Profile));
+    return slice.has_value();
+}
+
+std::vector<u32> StoredSpirv(std::vector<u32> spv, const BbEngine::CacheSettings::LabRecord& lab, const Info& info,
+                             const RuntimeInfo& runtime_before, const Profile& profile, const Backend::Bindings& start,
+                             std::span<const u32> code) {
+    namespace C = BbEngine::CacheSettings;
+    if (!C::Lifts(lab.compile) ||
+        Vulkan::EffectShaders::KeepRecompiled(info, lab.compile.field[C::ModernSsr], lab.compile.field[C::PomCavity])) {
+        return spv;
+    }
+    auto lifted = Lifter::Lift(Lifter::MakeInput(info, runtime_before, profile, start, code));
+    if (lifted.ok() && lifted.uses_tone_curve == info.uses_tone_curve) return std::move(lifted.spirv);
+    return spv;
+}
+
 void Leave(const fs::path& dir, const std::string& name, u64 pgm, size_t perm) {
     std::error_code error;
     fs::remove(dir / (name + ".spv"), error);
@@ -761,11 +801,11 @@ void Leave(const fs::path& dir, const std::string& name, u64 pgm, size_t perm) {
 int RecompileBatch(const fs::path& dir, size_t start, size_t end, const fs::path& only) {
     const auto profile_bytes = ReadAll(dir / "profile.bin");
     Profile profile{};
-    if (profile_bytes.size() != sizeof(Profile)) {
+    const auto lab = CacheProfile(profile_bytes, profile);
+    if (!lab) {
         std::printf("\n@PROFILE\n");
         return 3;
     }
-    std::memcpy(&profile, profile_bytes.data(), sizeof(Profile));
     const auto names = BatchNames(dir, only);
     Pools pools;
     end = std::min(end, names.size());
@@ -804,9 +844,11 @@ int RecompileBatch(const fs::path& dir, size_t start, size_t end, const fs::path
         ShaderParams params = cap.Params();
         Info info(HwStage(cap.header.hw_stage), SwStage(cap.header.sw_stage), params);
         RuntimeInfo runtime_info = cap.Runtime();
+        const RuntimeInfo runtime_before = runtime_info;
         const auto program = TranslateProgram(cap.code, pools, info, runtime_info, profile);
         Backend::Bindings bindings = old_spec.start;
-        auto spv = Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, bindings);
+        const auto spv = StoredSpirv(Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, bindings), *lab, info,
+                                     runtime_before, profile, old_spec.start, cap.code);
         const StageSpecialization new_spec(info, runtime_info, profile, old_spec.start);
         old_spec.info = &info;
         if (!(new_spec == old_spec)) {
@@ -849,11 +891,11 @@ struct StageRecord {
 int FixKeys(const fs::path& dir) {
     const auto profile_bytes = ReadAll(dir / "profile.bin");
     Profile profile{};
-    if (profile_bytes.size() != sizeof(Profile)) {
+    const auto lab = CacheProfile(profile_bytes, profile);
+    if (!lab) {
         std::printf("\n@FIXED 0 0 0\n");
         return 3;
     }
-    std::memcpy(&profile, profile_bytes.data(), sizeof(Profile));
     std::error_code error;
     std::map<u64, std::unique_ptr<StageRecord>> records;
     const auto record = [&](u64 hash) -> StageRecord* {
@@ -904,9 +946,11 @@ int FixKeys(const fs::path& dir) {
         ShaderParams params = cap.Params();
         Info info(HwStage(cap.header.hw_stage), SwStage(cap.header.sw_stage), params);
         RuntimeInfo runtime_info = cap.Runtime();
+        const RuntimeInfo runtime_before = runtime_info;
         const auto program = TranslateProgram(cap.code, pools, info, runtime_info, profile);
         Backend::Bindings bindings = start;
-        const auto spv = Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, bindings);
+        const auto spv = StoredSpirv(Backend::SPIRV::EmitSPIRV(profile, runtime_info, program, bindings), *lab, info,
+                                     runtime_before, profile, start, cap.code);
         StageSpecialization spec(info, runtime_info, profile, start);
         if (!(spec == wanted)) return made[made_key] = 0;
         size_t perm = used.empty() ? 0 : *used.rbegin() + 1;
@@ -1131,6 +1175,13 @@ int RecompileCache(const fs::path& self, const fs::path& dir, const fs::path& on
         Leave(dir, names[index], pgm, perm);
     }
     const u32 orphan_keys = RemoveOrphanKeys(dir);
+    if (const auto profile_bytes = ReadAll(dir / "profile.bin"); !profile_bytes.empty()) {
+        Profile ignored{};
+        if (const auto lab = CacheProfile(profile_bytes, ignored); lab && !lab->recorded) {
+            const auto stamped = BbEngine::CacheSettings::LabStamped(lab->profile, lab->compile);
+            WriteAtomically(dir / "profile.bin", stamped.data(), stamped.size());
+        }
+    }
     if (verbose) {
         for (const auto& [why, n] : reasons) {
             std::printf("  %u: %s\n", n, why.c_str());
@@ -1430,11 +1481,10 @@ int CheckCache(const fs::path& dir) {
 int Bench(const fs::path& dir, int rounds, const fs::path& report) {
     const auto profile_bytes = ReadAll(dir / "profile.bin");
     Profile profile{};
-    if (profile_bytes.size() != sizeof(Profile)) {
+    if (!ProfileOf(profile_bytes, profile)) {
         std::fprintf(stderr, "%s: profile of another engine\n", (dir / "profile.bin").string().c_str());
         return 3;
     }
-    std::memcpy(&profile, profile_bytes.data(), sizeof(Profile));
     if (!ApplyLabProfile(profile)) {
         return 2;
     }
@@ -1571,6 +1621,26 @@ std::vector<u8> ReadBytes(const fs::path& path) {
     return {v.begin(), v.end()};
 }
 
+BbEngine::CatalogKeys::StageMotion MetaMotion(const fs::path& dir, u64 hash) {
+    char name[40];
+    std::snprintf(name, sizeof(name), "0x%016llx.meta", (unsigned long long)hash);
+    auto blob = ReadBytes(dir / name);
+    StageSpecialization spec;
+    size_t perm = 0;
+    if (blob.empty() || !Vulkan::ReadShaderMetaSpec(std::move(blob), spec, perm)) return {};
+    const auto& runtime = spec.runtime_info;
+    if (runtime.hw_stage == HwStage::Vertex) return {true, true, runtime.hw.vs.motion_vectors != 0};
+    if (runtime.hw_stage == HwStage::Fragment) return {true, false, runtime.hw.fs.motion_vectors};
+    return {true, false, false};
+}
+
+bool StaleMotionKey(const fs::path& dir, const std::vector<u8>& key) {
+    static_assert(BbEngine::CatalogKeys::kVertexStage == size_t(SwStage::Vertex));
+    static_assert(BbEngine::CatalogKeys::kFragmentStage == size_t(SwStage::Fragment));
+    return BbEngine::CatalogKeys::StaleKey(key.data(), key.size(), offsetof(Vulkan::GraphicsPipelineKey, motion_vectors),
+                                           [&](u64 hash) { return MetaMotion(dir, hash); });
+}
+
 bool WriteBytes(const fs::path& path, const std::vector<u8>& bytes) {
     return WriteAtomically(path, bytes.data(), bytes.size());
 }
@@ -1592,7 +1662,7 @@ struct StateLayout {
 int ExportCatalog(const fs::path& cache, const fs::path& out) {
     std::error_code error;
     fs::create_directories(out, error);
-    u32 states = 0, metas = 0, keys = 0, dead_keys = 0;
+    u32 states = 0, metas = 0, keys = 0, dead_keys = 0, stale_keys = 0;
     std::string listed;
     const auto has_meta = [&](u64 hash) {
         char name[40];
@@ -1606,6 +1676,10 @@ int ExportCatalog(const fs::path& cache, const fs::path& out) {
             const auto hashes = KeyStageHashes(ReadAll(path));
             if (hashes.empty() || std::ranges::any_of(hashes, [&](u64 h) { return h && !has_meta(h); })) {
                 ++dead_keys;
+                continue;
+            }
+            if (StaleMotionKey(cache, ReadBytes(path))) {
+                ++stale_keys;
                 continue;
             }
         }
@@ -1649,8 +1723,8 @@ int ExportCatalog(const fs::path& cache, const fs::path& out) {
     }
     WriteAtomically(out / "files.txt", listed.data(), listed.size());
     std::printf("Shader catalog: %u states, %u specializations, %u pipeline keys in %s (%u keys without "
-                "their shaders left out)\n",
-                states, metas, keys, out.string().c_str(), dead_keys);
+                "their shaders left out, %u whose vertex shader variant does not match their motion)\n",
+                states, metas, keys, out.string().c_str(), dead_keys, stale_keys);
     return 0;
 }
 
@@ -1760,7 +1834,8 @@ int SeedCache(const fs::path& self, const fs::path& catalog, const fs::path& cac
         std::printf("Shader catalog: made on another GPU of this vendor (%04X); each shader compiled for this one\n",
                     catalog_vendor);
     }
-    const bool other_switches = catalog_profile != cache_profile;
+    const bool other_switches = catalog_profile.size() < sizeof(Profile) || cache_profile.size() < sizeof(Profile) ||
+                                std::memcmp(catalog_profile.data(), cache_profile.data(), sizeof(Profile)) != 0;
     std::set<std::string> own;
     if (std::ifstream list{catalog / "files.txt"}) {
         for (std::string line; std::getline(list, line);) {
@@ -1868,7 +1943,7 @@ int SeedCache(const fs::path& self, const fs::path& catalog, const fs::path& cac
             added_names.push_back(target_name);
         }
     }
-    u32 keys = 0;
+    u32 keys = 0, stale_keys = 0;
     for (const auto& entry : fs::directory_iterator(catalog, error)) {
         if (entry.path().extension() != ".key" || !in_catalog(entry.path()) ||
             fs::exists(cache / entry.path().filename(), error)) {
@@ -1883,11 +1958,16 @@ int SeedCache(const fs::path& self, const fs::path& catalog, const fs::path& cac
                 if (v == from) std::memcpy(key.data() + at, &to, 8);
             }
         }
+        if (StaleMotionKey(cache, key)) {
+            ++stale_keys;
+            continue;
+        }
         if (WriteBytes(cache / entry.path().filename(), key)) ++keys;
     }
     std::printf("Shader catalog: %u permutations added (%u renumbered), %u here already, %u not in this "
-                "game's files, %u records of another engine, %u pipeline keys; compiling them%s\n",
-                added, renumbered, present, missing, unreadable, keys,
+                "game's files, %u records of another engine, %u pipeline keys (%u left out whose vertex shader variant "
+                "does not match their motion); compiling them%s\n",
+                added, renumbered, present, missing, unreadable, keys, stale_keys,
                 other_switches ? " (made with other compile switches: each one checked)" : "");
     if (added_names.empty()) {
         return 0;
@@ -2129,9 +2209,16 @@ int DumpIr(const fs::path& file) {
     Info info(HwStage(cap.header.hw_stage), SwStage(cap.header.sw_stage), params);
     Pools pools;
     const auto program = TranslateProgram(cap.code, pools, info, cap.Runtime(), profile);
+    std::map<const IR::Block*, size_t> block_index;
     for (const IR::Block* block : program.blocks) {
-        std::printf("%s\n", IR::DumpBlock(*block).c_str());
+        block_index.emplace(block, block_index.size());
     }
+    std::map<const IR::Inst*, size_t> inst_index;
+    size_t next = 0;
+    for (const IR::Block* block : program.blocks) {
+        std::printf("%s\n", IR::DumpBlock(*block, block_index, inst_index, next).c_str());
+    }
+    std::printf("ud_mask %04x\n", info.ud_mask.mask);
     return 0;
 }
 
@@ -2305,7 +2392,7 @@ int CensusOne(const fs::path& file) {
                 "native_images=%u;samplers=%zu;fmasks=%zu;flat_dwords=%u;table_roots=%u;tables=%u;"
                 "table_depth=%u;dynamic_offsets=%u;plan_failed=%u;lds=%u;discard=%u;gather=%u;"
                 "image_query=%u;fetch_shader=%u;lane_id=%u;quad=%u;shuffle=%u;ballot=%u;fp16=%u;"
-                "fp64=%u;dma=%u\n",
+                "fp64=%u;dma=%u;discard_screen=%u;discard_texture=%u;discard_unknown=%u\n",
                 cap.header.hw_stage, program.ins_list.size(), flow.blocks, flow.branches,
                 flow.exec_branches, flow.exits, flow.loops, flow.max_loop_depth, flow.irreducible,
                 flow.multi_exit_loops, flow.side_entries, ubo, ssbo, texel, written, special,
@@ -2317,7 +2404,10 @@ int CensusOne(const fs::path& file) {
                 info.has_fetch_shader ? 1u : 0u, info.uses_lane_id ? 1u : 0u,
                 info.uses_group_quad ? 1u : 0u, info.uses_group_shuffle ? 1u : 0u,
                 info.uses_group_ballot ? 1u : 0u, info.uses_fp16 ? 1u : 0u,
-                info.uses_fp64 ? 1u : 0u, info.uses_dma ? 1u : 0u);
+                info.uses_fp64 ? 1u : 0u, info.uses_dma ? 1u : 0u,
+                info.discard_kind == DiscardKind::Screen ? 1u : 0u,
+                info.discard_kind == DiscardKind::Texture ? 1u : 0u,
+                info.discard_kind == DiscardKind::Unknown ? 1u : 0u);
     if (!plan.valid) {
         std::printf("PLAN|%s\n", plan.error.c_str());
     }
@@ -2796,11 +2886,10 @@ int RunCurves(const fs::path& self, const fs::path& dir, const fs::path& report)
 int LiftCache(const fs::path& dir, const fs::path& report, const fs::path& spv_dir, int rounds) {
     const auto profile_bytes = ReadAll(dir / "profile.bin");
     Profile profile{};
-    if (profile_bytes.size() != sizeof(Profile)) {
+    if (!ProfileOf(profile_bytes, profile)) {
         std::fprintf(stderr, "%s: profile of another engine\n", (dir / "profile.bin").string().c_str());
         return 3;
     }
-    std::memcpy(&profile, profile_bytes.data(), sizeof(Profile));
     if (!ApplyLabProfile(profile)) {
         return 2;
     }
@@ -2984,6 +3073,1135 @@ int LiftFiles(const fs::path& dir, const fs::path& report, const fs::path& spv_d
     return 0;
 }
 
+struct ContainerFile {
+    int gnmx_type = 0;
+    int user_sgprs = -1;
+    std::vector<std::pair<u32, u32>> refl;
+};
+
+ContainerFile FileAround(const std::vector<u8>& blob, size_t code_at) {
+    ContainerFile file;
+    const auto u32at = [&](size_t at) {
+        u32 v;
+        std::memcpy(&v, blob.data() + at, 4);
+        return v;
+    };
+    for (size_t start = code_at >= 0x40 ? code_at - 0x40 : 0; start + 0x40 <= code_at + 0x40 && code_at - start < 0x10000;
+         start = start >= 1 ? start - 1 : 0) {
+        if (start + 0x40 <= blob.size() && blob[start] == 0x00 && blob[start + 1] == 0x03 && blob[start + 2] == 0xe2 &&
+            blob[start + 3] == 0x20 && std::memcmp(blob.data() + start + 0x24, "Shdr", 4) == 0 &&
+            start + 0x34 + u32at(start + 0x34 + 8) == code_at) {
+            file.gnmx_type = blob[start + 0x2c];
+            const u32 rsrc2 = u32at(start + 0x34 + 0x14);
+            file.user_sgprs = int((rsrc2 >> 1) & 0x1f);
+            const size_t refl = start + 0x24 + u32at(start + 0x10);
+            if (refl + 0x1c <= blob.size()) {
+                const u32 nb = u32at(refl);
+                size_t pos = refl + 0x1c;
+                for (u32 i = 0; i < nb && i < 4096 && pos + 24 <= blob.size(); ++i, pos += 24) {
+                    file.refl.push_back({u32at(pos), u32at(pos + 8)});
+                }
+            }
+            return file;
+        }
+        if (start == 0) {
+            break;
+        }
+    }
+    return file;
+}
+
+std::string FlatPath(const Native::TablePlan& plan, u32 flat) {
+    if (flat < Native::TablePlan::FirstFlat) {
+        return "u" + std::to_string(flat);
+    }
+    const u32 i = flat - Native::TablePlan::FirstFlat;
+    if (i >= plan.entries.size()) {
+        return "?";
+    }
+    const auto& e = plan.entries[i];
+    if (e.expr_len) {
+        return "dyn" + std::to_string(i);
+    }
+    return FlatPath(plan, e.parent) + "/" + std::to_string(e.offset);
+}
+
+template <class T>
+std::string SharpKey(const SharpFetch<T>& fetch, const Native::TablePlan& plan, u32 dwords) {
+    std::string key;
+    for (u32 i = 0; i < dwords; ++i) {
+        if (fetch.offsets[i] == UNKNOWN_LOCATION) {
+            key += "x;";
+        } else if ((fetch.load_mask >> i) & 1) {
+            key += FlatPath(plan, fetch.offsets[i]) + ";";
+        } else {
+            key += "#" + std::to_string(fetch.immediates[i]) + ";";
+        }
+    }
+    return key;
+}
+
+const char* ViewName(AmdGpu::ImageType t) {
+    switch (t) {
+    case AmdGpu::ImageType::Color1D: return "1D";
+    case AmdGpu::ImageType::Color2D: return "2D";
+    case AmdGpu::ImageType::Color3D: return "3D";
+    case AmdGpu::ImageType::Cube: return "Cube";
+    case AmdGpu::ImageType::Color1DArray: return "1DArray";
+    case AmdGpu::ImageType::Color2DArray: return "2DArray";
+    case AmdGpu::ImageType::Color2DMsaa: return "2DMsaa";
+    case AmdGpu::ImageType::Color2DMsaaArray: return "2DMsaaArray";
+    default: return "Invalid";
+    }
+}
+
+int ContainerCompare(const fs::path& dir, const fs::path& game, const fs::path& eboot, const fs::path& report, int rounds) {
+    namespace C = Lifter::Container;
+    const auto profile_bytes = ReadAll(dir / "profile.bin");
+    Profile profile{};
+    if (!ProfileOf(profile_bytes, profile) || !ApplyLabProfile(profile)) {
+        std::fprintf(stderr, "profile\n");
+        return 3;
+    }
+    CodeIndex index;
+    std::error_code error;
+    for (const auto& entry : fs::directory_iterator(game / "dvdroot_ps4" / "shader", error)) {
+        if (entry.path().extension() == ".dcx") index.Add(CodeIndex::Undcx(ReadBytes(entry.path())));
+    }
+    index.Add(ReadBytes(eboot));
+    std::ofstream csv(report);
+    csv << "name,stage,result,why,fetch,ud_rec,ud_con,plan,buffers,images,samplers,flags,spirv,rec_ns,con_ns\n";
+    Pools pools;
+    std::map<std::string, u32> whys;
+    u32 total = 0, no_container = 0, declined = 0, rec_declined = 0, same = 0, differ = 0;
+    u32 fetch_same = 0, fetch_total = 0, ud_same = 0, plan_same = 0, res_same = 0, flags_same = 0, spirv_same = 0;
+    u32 user_match = 0, user_total = 0, past_slots = 0, past_system = 0, past_user = 0, table_entries = 0, table_on_slot = 0;
+    u32 tag_total = 0, tag_match = 0, unused_push = 0;
+    std::map<std::string, u32> tag_pairs;
+    std::map<std::string, u32> past_kinds;
+    unsigned long long rec_total = 0, con_total = 0, rec_all = 0;
+    for (const auto& name : SpvNames(dir)) {
+        unsigned long long pgm = 0;
+        size_t perm = 0;
+        if (std::sscanf(name.c_str(), "0x%llx_%zu", &pgm, &perm) != 2) continue;
+        StageSpecialization spec;
+        size_t meta_perm = ~size_t{};
+        const auto meta = ReadAll(MetaPath(dir, pgm, perm));
+        LoadedCapture cap;
+        if (meta.empty() || !Vulkan::ReadShaderMetaSpec(std::vector<u8>(meta.begin(), meta.end()), spec, meta_perm) ||
+            meta_perm != perm || cap.Load(dir / (name + Native::StateExtension)) || cap.code.empty()) {
+            continue;
+        }
+        ++total;
+        Gcn::fetch_override = cap.fetch.empty() && cap.header.fetch_sgpr != ~0u && spec.fetch_shader_data
+                                  ? &*spec.fetch_shader_data
+                                  : nullptr;
+        const auto found = index.programs.find(cap.header.hash);
+        std::string why;
+        auto row = [&](const char* result) {
+            csv << name << ',' << cap.header.hw_stage << ',' << result << ',' << why << '\n';
+        };
+        if (found == index.programs.end()) {
+            ++no_container;
+            why = "program not in the game's files";
+            ++whys[why];
+            row("none");
+            continue;
+        }
+        const auto& blob = index.blobs[found->second.first];
+        const size_t code_at = found->second.second;
+        const auto file = FileAround(blob, code_at);
+        ShaderParams params = cap.Params();
+        RuntimeInfo before = cap.Runtime();
+        Info rinfo(HwStage(cap.header.hw_stage), SwStage(cap.header.sw_stage), params);
+        Lifter::Output rlift;
+        std::vector<u32> rspv;
+        unsigned long long rbest = ~0ull, cbest = ~0ull;
+        for (int round = 0; round < rounds; ++round) {
+            Info info(HwStage(cap.header.hw_stage), SwStage(cap.header.sw_stage), params);
+            RuntimeInfo rt = before;
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto program = TranslateProgram(cap.code, pools, info, rt, profile);
+            Backend::Bindings bindings = spec.start;
+            rspv = Backend::SPIRV::EmitSPIRV(profile, rt, program, bindings);
+            rlift = Lifter::Lift(Lifter::MakeInput(info, before, profile, spec.start, cap.code));
+            const auto t1 = std::chrono::steady_clock::now();
+            rbest = std::min<unsigned long long>(rbest, std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+            if (round == 0) {
+                rinfo = info;
+            }
+        }
+        rinfo.flattened_ud_buf = cap.flat;
+        Info cinfo(HwStage(cap.header.hw_stage), SwStage(cap.header.sw_stage), params);
+        std::string cwhy;
+        Lifter::Output clift;
+        C::Facts facts;
+        for (int round = 0; round < rounds; ++round) {
+            Info info(HwStage(cap.header.hw_stage), SwStage(cap.header.sw_stage), params);
+            const auto t0 = std::chrono::steady_clock::now();
+            facts = C::Parse(std::span<const u8>(blob.data(), blob.size()), code_at);
+            cwhy = Lifter::ContainerInfo(info, before, profile, cap.code, facts);
+            std::vector<u32> flat;
+            if (cwhy.empty()) {
+                flat.assign(info.table_plan.flat_dwords, 0);
+                std::memcpy(flat.data(), cap.user_data.data(), 16 * 4);
+                std::map<std::string, u32> rflat;
+                for (u32 i = 0; i < rinfo.table_plan.entries.size(); ++i) {
+                    rflat[FlatPath(rinfo.table_plan, Native::TablePlan::FirstFlat + i)] = Native::TablePlan::FirstFlat + i;
+                }
+                for (u32 i = 0; i < info.table_plan.entries.size(); ++i) {
+                    const auto it = rflat.find(FlatPath(info.table_plan, Native::TablePlan::FirstFlat + i));
+                    if (it != rflat.end() && it->second < cap.flat.size()) {
+                        flat[Native::TablePlan::FirstFlat + i] = cap.flat[it->second];
+                    }
+                }
+                info.flattened_ud_buf = flat;
+                clift = Lifter::LiftContainer(info, before, profile, spec.start, cap.code);
+                if (!clift.ok()) {
+                    cwhy = "lift: " + clift.decline;
+                }
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            cbest = std::min<unsigned long long>(cbest, std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+            if (round == 0) {
+                cinfo = info;
+            }
+        }
+        rec_all += rbest;
+        if (facts.ok() && file.user_sgprs >= 0) {
+            ++user_total;
+            user_match += u32(file.user_sgprs) == before.props.num_user_data;
+        }
+        if (facts.ok()) {
+            const auto scan = Lifter::ScanCode(Lifter::Decode(cap.code));
+            bool past = false, past_u = false;
+            for (u32 reg = 0; reg < Lifter::SgprReads::Count; ++reg) {
+                if (reg >= 16 || !scan.reads.Reads(reg) || C::Covers(facts, reg)) continue;
+                past = true;
+                const bool system = C::SystemSgpr(reg, before.props.num_user_data);
+                past_u |= !system;
+                ++past_kinds[std::string(system ? "system s" : "user s") + std::to_string(reg) + " stage " +
+                             std::to_string(cap.header.hw_stage) + " kind " + std::to_string(int(scan.reads.first[reg]))];
+            }
+            past_slots += past;
+            past_system += past && !past_u;
+            past_user += past_u;
+        }
+        if (!rlift.ok()) {
+            ++rec_declined;
+        }
+        if (!cwhy.empty()) {
+            why = cwhy;
+            ++declined;
+            ++whys[why];
+            row(rlift.ok() ? "declined" : "both-declined");
+            continue;
+        }
+        rec_total += rbest;
+        con_total += cbest;
+        const bool fetch_ok = rinfo.has_fetch_shader == cinfo.has_fetch_shader &&
+                              (!rinfo.has_fetch_shader || rinfo.fetch_shader_sgpr_base == cinfo.fetch_shader_sgpr_base);
+        fetch_total += rinfo.has_fetch_shader || cinfo.has_fetch_shader;
+        fetch_same += fetch_ok && (rinfo.has_fetch_shader || cinfo.has_fetch_shader);
+        const bool ud_ok = rinfo.ud_mask.mask == cinfo.ud_mask.mask;
+        std::set<std::string> rplan, cplan;
+        for (u32 i = 0; i < rinfo.table_plan.entries.size(); ++i) rplan.insert(FlatPath(rinfo.table_plan, 16 + i));
+        for (u32 i = 0; i < cinfo.table_plan.entries.size(); ++i) cplan.insert(FlatPath(cinfo.table_plan, 16 + i));
+        const bool plan_ok = rinfo.table_plan.valid && std::includes(rplan.begin(), rplan.end(), cplan.begin(), cplan.end());
+        for (u32 i = 0; i < cinfo.table_plan.entries.size(); ++i) {
+            const auto& e = cinfo.table_plan.entries[i];
+            if (e.parent < 16) {
+                ++table_entries;
+                const auto place = C::InTable(facts, e.parent, e.offset);
+                table_on_slot += place.kind != C::Kind::None;
+            }
+        }
+        std::string flag_why;
+        Info pinfo = rinfo;
+        pinfo.ud_mask = cinfo.ud_mask;
+        pinfo.has_fetch_shader = cinfo.has_fetch_shader;
+        pinfo.fetch_shader_sgpr_base = cinfo.fetch_shader_sgpr_base;
+        std::map<std::string, size_t> cbuf, cimg, csamp;
+        u32 cguest = 0, rguest = 0;
+        for (size_t i = 0; i < cinfo.buffers.size(); ++i) {
+            if (cinfo.buffers[i].buffer_type == BufferType::Guest) {
+                ++cguest;
+                cbuf[SharpKey(cinfo.buffers[i].sharp_fetch, cinfo.table_plan, 4)] = i;
+            }
+        }
+        for (size_t i = 0; i < cinfo.images.size(); ++i) {
+            cimg[SharpKey(cinfo.images[i].sharp_fetch, cinfo.table_plan, cinfo.images[i].is_r128 ? 4 : 8) +
+                 (cinfo.images[i].is_array ? "a" : "")] = i;
+        }
+        for (size_t i = 0; i < cinfo.samplers.size(); ++i) {
+            csamp[SharpKey(cinfo.samplers[i].sharp_fetch, cinfo.table_plan, 4) + (cinfo.samplers[i].is_depth ? "d" : "")] = i;
+        }
+        bool res_ok = cinfo.images.size() == rinfo.images.size() && cinfo.samplers.size() == rinfo.samplers.size();
+        std::string res_why;
+        for (auto& b : pinfo.buffers) {
+            if (b.buffer_type != BufferType::Guest) continue;
+            ++rguest;
+            const auto it = cbuf.find(SharpKey(b.sharp_fetch, rinfo.table_plan, 4));
+            if (it == cbuf.end() || b.post_op != SharpFetchPostOp::None) {
+                res_ok = false;
+                res_why += b.post_op != SharpFetchPostOp::None ? " buffer-postop" : " buffer-unmatched";
+                continue;
+            }
+            const auto& c = cinfo.buffers[it->second];
+            if (b.is_written != c.is_written || b.is_formatted != c.is_formatted || b.is_uniform != c.is_uniform ||
+                b.only_const_reads != c.only_const_reads) {
+                flag_why += " buffer(w" + std::to_string(b.is_written) + std::to_string(c.is_written) + " f" +
+                            std::to_string(b.is_formatted) + std::to_string(c.is_formatted) + " u" +
+                            std::to_string(b.is_uniform) + std::to_string(c.is_uniform) + " c" +
+                            std::to_string(b.only_const_reads) + std::to_string(c.only_const_reads) + ")";
+            }
+            b.is_written = c.is_written;
+            b.is_formatted = c.is_formatted;
+            b.is_uniform = c.is_uniform;
+            b.only_const_reads = c.only_const_reads;
+        }
+        res_ok &= cguest == rguest;
+        for (auto& img : pinfo.images) {
+            const auto it = cimg.find(SharpKey(img.sharp_fetch, rinfo.table_plan, img.is_r128 ? 4 : 8) + (img.is_array ? "a" : ""));
+            if (it == cimg.end() || img.post_op != SharpFetchPostOp::None || img.mip_fallback_mode != MipStorageFallbackMode::None) {
+                res_ok = false;
+                res_why += img.post_op != SharpFetchPostOp::None ? " image-postop" : " image-unmatched";
+                continue;
+            }
+            const auto& c = cinfo.images[it->second];
+            if (img.is_depth != c.is_depth || img.is_atomic != c.is_atomic || img.is_written != c.is_written ||
+                img.is_r128 != c.is_r128 || img.needs_native != c.needs_native) {
+                flag_why += " image(d" + std::to_string(img.is_depth) + std::to_string(c.is_depth) + " a" +
+                            std::to_string(img.is_atomic) + std::to_string(c.is_atomic) + " w" +
+                            std::to_string(img.is_written) + std::to_string(c.is_written) + " r" +
+                            std::to_string(img.is_r128) + std::to_string(c.is_r128) + " n" +
+                            std::to_string(img.needs_native) + std::to_string(c.needs_native) + ")";
+            }
+            img.is_depth = c.is_depth;
+            img.is_atomic = c.is_atomic;
+            img.is_written = c.is_written;
+            img.is_r128 = c.is_r128;
+            img.needs_native = c.needs_native;
+            const auto tsharp = c.GetSharp(cinfo);
+            const auto sharp_fetch0 = c.sharp_fetch.offsets[0];
+            C::Place place;
+            if ((c.sharp_fetch.load_mask & 1) && sharp_fetch0 < 16) {
+                place = C::InUserData(facts, sharp_fetch0);
+            } else if ((c.sharp_fetch.load_mask & 1) && sharp_fetch0 >= 16 && sharp_fetch0 - 16u < cinfo.table_plan.entries.size()) {
+                const auto& e = cinfo.table_plan.entries[sharp_fetch0 - 16];
+                if (e.parent < 16) place = C::InTable(facts, e.parent, e.offset);
+            }
+            if (place.kind == C::Kind::Image) {
+                for (const auto& [reg, tag] : file.refl) {
+                    if (reg == place.api && C::IsTextureTag(tag)) {
+                        ++tag_total;
+                        const auto view = tsharp.GetViewType(c.is_array);
+                        const auto tv = C::ViewOfTag(tag);
+                        static constexpr const char* tag_names[] = {"Unknown", "1D", "2D", "3D", "Cube", "1DArray", "2DArray", "CubeArray", "2DMsaa"};
+                        const std::string tn = tag_names[u32(tv)];
+                        const std::string vn = tsharp.IsCube() ? "Cube" : ViewName(view);
+                        const bool m = tn == vn || (tn == "2D" && vn == "2DArray" && !c.is_array);
+                        tag_match += m;
+                        ++tag_pairs["tag " + std::to_string(tag & 0xff) + " (" + tn + ") T# " + vn + (c.is_array ? " da" : "")];
+                    }
+                }
+            }
+        }
+        for (auto& smp : pinfo.samplers) {
+            const auto it = csamp.find(SharpKey(smp.sharp_fetch, rinfo.table_plan, 4) + (smp.is_depth ? "d" : ""));
+            if (it == csamp.end() || smp.post_op != SharpFetchPostOp::None) {
+                res_ok = false;
+                res_why += smp.post_op != SharpFetchPostOp::None ? " sampler-postop" : " sampler-unmatched";
+            }
+        }
+        const bool flags_ok = flag_why.empty() && rinfo.mrt_mask == cinfo.mrt_mask && rinfo.has_discard == cinfo.has_discard;
+        if (rinfo.mrt_mask != cinfo.mrt_mask) flag_why += " mrt";
+        if (rinfo.has_discard != cinfo.has_discard) flag_why += " discard";
+        if (rinfo.has_bitwise_xor != cinfo.has_bitwise_xor) flag_why += " xor";
+        bool spirv_ok = false;
+        if (rlift.ok()) {
+            Lifter::Input pin = Lifter::MakeInput(pinfo, before, profile, spec.start, cap.code);
+            pin.opt.strict_sharps = true;
+            const auto plift = Lifter::Lift(pin);
+            spirv_ok = plift.ok() && plift.spirv == rlift.spirv;
+            if (!spirv_ok && !ud_ok && (rinfo.ud_mask.mask & cinfo.ud_mask.mask) == cinfo.ud_mask.mask) {
+                Info uinfo = pinfo;
+                uinfo.ud_mask = rinfo.ud_mask;
+                Lifter::Input uin = Lifter::MakeInput(uinfo, before, profile, spec.start, cap.code);
+                uin.opt.strict_sharps = true;
+                const auto ulift = Lifter::Lift(uin);
+                unused_push += ulift.ok() && ulift.spirv == rlift.spirv;
+            }
+        }
+        fetch_same += 0;
+        ud_same += ud_ok;
+        plan_same += plan_ok;
+        res_same += res_ok;
+        flags_same += flags_ok;
+        spirv_same += spirv_ok;
+        const bool all = fetch_ok && ud_ok && plan_ok && res_ok && flags_ok && spirv_ok;
+        all ? ++same : ++differ;
+        why = (fetch_ok ? "" : "fetch ") + std::string(ud_ok ? "" : "ud ") + (plan_ok ? "" : "plan ") +
+              (res_ok ? "" : "res" + res_why + " ") + (flags_ok ? "" : "flags" + flag_why + " ") + (spirv_ok ? "" : "spirv");
+        if (!all) ++whys["differ: " + why];
+        char ud[64];
+        std::snprintf(ud, sizeof(ud), "%04x,%04x", rinfo.ud_mask.mask, cinfo.ud_mask.mask);
+        csv << name << ',' << cap.header.hw_stage << ',' << (all ? "same" : "differ") << ',' << why << ',' << fetch_ok << ','
+            << ud << ',' << plan_ok << ',' << rinfo.buffers.size() << '/' << cinfo.buffers.size() << ',' << rinfo.images.size()
+            << '/' << cinfo.images.size() << ',' << rinfo.samplers.size() << '/' << cinfo.samplers.size() << ',' << flags_ok
+            << ',' << spirv_ok << ',' << rbest << ',' << cbest << '\n';
+    }
+    std::printf("%u states: %u in no container file, %u the container path declines (%u of them the recompiler-fed lifter too)\n",
+                total, no_container, declined, rec_declined);
+    std::printf("container-fed against recompiler-fed lifter over the %u it takes: %u same, %u differ\n", same + differ, same, differ);
+    std::printf("  fetch sgpr %u/%u, ud mask %u, table plan %u, resources %u, flags %u, SPIR-V %u (of %u)\n", fetch_same,
+                fetch_total, ud_same, plan_same, res_same, flags_same, spirv_same, same + differ);
+    std::printf("  of the differing: %u only in user SGPRs the recompiler pushes and no live instruction of the lifted module reads (same SPIR-V with the recompiler's mask)\n",
+                unused_push);
+    std::printf("  user SGPR count from the Gnmx header = state's: %u/%u\n", user_match, user_total);
+    std::printf("  states reading SGPRs past the slots: %u (%u only system SGPRs, %u a user SGPR)\n", past_slots, past_system, past_user);
+    std::printf("  table entries under a container pointer slot: %u/%u\n", table_on_slot, table_entries);
+    std::printf("  texture tags against T# views: %u/%u\n", tag_match, tag_total);
+    for (const auto& [k, v] : tag_pairs) std::printf("    %5u %s\n", v, k.c_str());
+    for (const auto& [k, v] : past_kinds) std::printf("    past %5u %s\n", v, k.c_str());
+    std::printf("translation over the states both take: recompiler path %.1f ms, container path %.1f ms (all states through the recompiler path %.1f ms)\n",
+                rec_total / 1e6, con_total / 1e6, rec_all / 1e6);
+    for (const auto& [k, v] : whys) std::printf("%5u %s\n", v, k.c_str());
+    return 0;
+}
+
+int HleCopyLayout(const fs::path& dir, const fs::path& game, const fs::path& eboot) {
+    namespace C = Lifter::Container;
+    const auto profile_bytes = ReadAll(dir / "profile.bin");
+    Profile profile{};
+    if (!ProfileOf(profile_bytes, profile) || !ApplyLabProfile(profile)) {
+        std::printf("FAIL hle-copy: profile in %s\n", dir.string().c_str());
+        return 3;
+    }
+    LoadedCapture cap;
+    const fs::path state = dir / (std::string("0x00000000fefebf9f_0") + Native::StateExtension);
+    if (const char* why = cap.Load(state)) {
+        std::printf("FAIL hle-copy: %s: %s\n", state.string().c_str(), why);
+        return 3;
+    }
+    CodeIndex index;
+    std::error_code error;
+    for (const auto& entry : fs::directory_iterator(game / "dvdroot_ps4" / "shader", error)) {
+        if (entry.path().extension() == ".dcx") index.Add(CodeIndex::Undcx(ReadBytes(entry.path())));
+    }
+    index.Add(ReadBytes(eboot));
+    const auto found = index.programs.find(cap.header.hash);
+    if (found == index.programs.end()) {
+        std::printf("FAIL hle-copy: program %016llx not in the game's files\n", (unsigned long long)cap.header.hash);
+        return 4;
+    }
+    const auto& blob = index.blobs[found->second.first];
+    const C::Facts facts = C::Parse(std::span<const u8>(blob.data(), blob.size()), found->second.second);
+    ShaderParams params = cap.Params();
+    const RuntimeInfo before = cap.Runtime();
+    Pools pools;
+    Info rinfo(HwStage(cap.header.hw_stage), SwStage(cap.header.sw_stage), params);
+    RuntimeInfo rt = before;
+    TranslateProgram(cap.code, pools, rinfo, rt, profile);
+    rinfo.flattened_ud_buf = cap.flat;
+    Info cinfo(HwStage(cap.header.hw_stage), SwStage(cap.header.sw_stage), params);
+    const std::string cwhy = Lifter::ContainerInfo(cinfo, before, profile, cap.code, facts);
+    if (!cwhy.empty()) {
+        std::printf("hle-copy: the container path declines %016llx (%s)\n", (unsigned long long)cap.header.hash, cwhy.c_str());
+    } else {
+        std::vector<u32> flat(cinfo.table_plan.flat_dwords, 0);
+        std::memcpy(flat.data(), cap.user_data.data(), std::min<size_t>(flat.size(), 16) * 4);
+        std::map<std::string, u32> rflat;
+        for (u32 i = 0; i < rinfo.table_plan.entries.size(); ++i) {
+            rflat[FlatPath(rinfo.table_plan, Native::TablePlan::FirstFlat + i)] = Native::TablePlan::FirstFlat + i;
+        }
+        for (u32 i = 0; i < cinfo.table_plan.entries.size(); ++i) {
+            const auto it = rflat.find(FlatPath(cinfo.table_plan, Native::TablePlan::FirstFlat + i));
+            if (it != rflat.end() && it->second < cap.flat.size()) flat[Native::TablePlan::FirstFlat + i] = cap.flat[it->second];
+        }
+        cinfo.flattened_ud_buf = flat;
+    }
+    int failed = 0;
+    const auto show = [&](const char* path, const Info& info) {
+        std::printf("hle-copy %s: %016llx, %zu buffers\n", path, (unsigned long long)info.pgm_hash, info.buffers.size());
+        for (u32 i = 0; i < info.buffers.size(); ++i) {
+            const auto& b = info.buffers[i];
+            const auto sharp = b.GetSharp(info);
+            std::printf("  buffers[%u]: type %u, written %d, formatted %d, stride %u, records %u, fetch %s\n", i,
+                        u32(b.buffer_type), int(b.is_written), int(b.is_formatted), u32(sharp.GetStride()),
+                        u32(sharp.num_records), SharpKey(b.sharp_fetch, info.table_plan, 4).c_str());
+        }
+        std::array<const Shader::BufferResource*, 3> guest{};
+        if (!Shader::CopyShaderBuffers(info, guest)) {
+            std::printf("  ExecuteCopyShaderHLE: not three guest buffers, the dispatch runs as compiled\n");
+            return;
+        }
+        const u32 ctl = guest[0]->GetSharp(info).GetStride();
+        const u32 src = guest[1]->GetSharp(info).GetStride();
+        const u32 dst = guest[2]->GetSharp(info).GetStride();
+        const bool holds = src == dst && ctl == 12;
+        std::printf("  ExecuteCopyShaderHLE reads guest ctl stride %u, src stride %u, dst stride %u: %s\n",
+                    ctl, src, dst, src != dst ? "ASSERT(buf_stride == dst_buf_sharp.GetStride()) fails (vk_shader_hle.cpp:350)"
+                                   : ctl != 12 ? "ASSERT(ctl stride == 12) fails" : "asserts hold");
+        failed += !holds;
+    };
+    show("recompiler path", rinfo);
+    if (cwhy.empty()) show("container path", cinfo);
+    std::printf("hle-copy: %d of %d paths break the HLE copy shader's layout\n", failed, cwhy.empty() ? 2 : 1);
+    return 0;
+}
+
+int ContainerDiscover(const fs::path& game, const fs::path& eboot, const fs::path& report) {
+    namespace C = Lifter::Container;
+    CodeIndex index;
+    std::error_code error;
+    for (const auto& entry : fs::directory_iterator(game / "dvdroot_ps4" / "shader", error)) {
+        if (entry.path().extension() == ".dcx") index.Add(CodeIndex::Undcx(ReadBytes(entry.path())));
+    }
+    const size_t bundles = index.blobs.size();
+    index.Add(ReadBytes(eboot));
+    std::ofstream csv(report);
+    csv << "hash,source,gnmx_type,stage,user_sgprs,slots,result,why,past\n";
+    std::map<std::string, u32> whys, past_kinds;
+    u32 total = 0, parsed = 0, ok = 0, past = 0, past_system = 0, past_unknown = 0, rt_entries = 0, rt_aligned = 0, rt_refl = 0, rt_with_refl = 0;
+    u32 user_known = 0;
+    unsigned long long ns = 0;
+    std::map<u64, std::pair<size_t, size_t>> programs;
+    for (const auto& [hash, where] : index.programs) {
+        if (where.first < bundles) programs.emplace(hash, where);
+    }
+    {
+        const auto& blob = index.blobs[bundles];
+        for (size_t at = 0; at + 8 <= blob.size(); ++at) {
+            if (blob[at] != 0xff || blob[at + 1] != 0x03 || blob[at + 2] != 0xeb || blob[at + 3] != 0xbe) continue;
+            u32 imm;
+            std::memcpy(&imm, blob.data() + at + 4, 4);
+            const size_t foot = at + (size_t(imm) + 1) * 8;
+            if (foot + 28 > blob.size() || std::memcmp(blob.data() + foot, "OrbShdr", 7) != 0) continue;
+            u32 bits;
+            std::memcpy(&bits, blob.data() + foot + 8, 4);
+            if ((bits >> 2 & 15) == 6) continue;
+            u64 hash;
+            std::memcpy(&hash, blob.data() + foot + 16, 8);
+            programs.emplace(hash, std::make_pair(bundles, at));
+        }
+    }
+    for (const auto& [hash, where] : programs) {
+        const auto& blob = index.blobs[where.first];
+        const size_t code_at = where.second;
+        u32 imm, bits;
+        std::memcpy(&imm, blob.data() + code_at + 4, 4);
+        std::memcpy(&bits, blob.data() + code_at + (size_t(imm) + 1) * 8 + 8, 4);
+        if (code_at + (bits >> 8) > blob.size()) continue;
+        std::vector<u32> code((bits >> 8) / 4);
+        std::memcpy(code.data(), blob.data() + code_at, code.size() * 4);
+        if (code.empty()) continue;
+        ++total;
+        const auto file = FileAround(blob, code_at);
+        const auto facts = C::Parse(std::span<const u8>(blob.data(), blob.size()), code_at);
+        parsed += facts.ok();
+        const auto decoded = Lifter::Decode(code);
+        bool has_lds_write = false, has_ring_store = false, exports_pos = false, exports_color = false, has_interp = false;
+        for (const auto& inst : decoded.insts) {
+            has_lds_write |= inst.enc == Lifter::Enc::Ds && (inst.op == Lifter::Op::DS_WRITE_B32 || inst.op == Lifter::Op::DS_WRITE2_B32);
+            has_ring_store |= inst.enc == Lifter::Enc::Mubuf && inst.glc && inst.slc;
+            exports_pos |= inst.enc == Lifter::Enc::Exp && inst.target >= 12 && inst.target < 16;
+            exports_color |= inst.enc == Lifter::Enc::Exp && inst.target < 10;
+            has_interp |= inst.enc == Lifter::Enc::Vintrp;
+        }
+        Lifter::Input in;
+        in.discover = true;
+        in.code = code;
+        switch (file.gnmx_type) {
+        case 1: in.stage = has_ring_store ? Lifter::Stage::Export : Lifter::Stage::Vertex; break;
+        case 2: in.stage = Lifter::Stage::Fragment; break;
+        case 4: in.stage = Lifter::Stage::Compute; break;
+        case 3: in.stage = Lifter::Stage::Geometry; break;
+        case 5: in.stage = Lifter::Stage::Export; break;
+        case 6: in.stage = Lifter::Stage::Local; break;
+        case 7: in.stage = Lifter::Stage::Hull; break;
+        default:
+            in.stage = has_lds_write && !exports_color && !exports_pos ? Lifter::Stage::Local
+                       : exports_color || has_interp ? Lifter::Stage::Fragment
+                       : exports_pos ? (has_ring_store ? Lifter::Stage::Export : Lifter::Stage::Vertex)
+                                     : Lifter::Stage::Compute;
+        }
+        const u32 num_user = file.user_sgprs >= 0 ? u32(file.user_sgprs) : 16u;
+        user_known += file.user_sgprs >= 0;
+        in.num_user_sgprs = num_user;
+        in.num_input_vgprs = 3;
+        in.opt.khr_barycentric = true;
+        in.opt.uniform_dword_layout = true;
+        in.opt.szinp_ok = true;
+        for (u32 i = 0; i < 32; ++i) in.ps_inputs.push_back({u8(i), false, false, 0});
+        in.z_export_format = 9;
+        in.mrtz_mask = 15;
+        in.workgroup_size = {1, 1, 1};
+        in.tess.ls_stride = 64;
+        in.tess.hs_cp_stride = 64;
+        in.tess.output_vertices = 3;
+        in.tess.domain = 1;
+        in.gs.in_vertices = 3;
+        in.gs.output_vertices = 4;
+        in.gs.invocations = 1;
+        in.gs.out_primitive = 2;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto out = Lifter::Lift(in);
+        const auto scan = Lifter::ScanCode(decoded);
+        std::string why = Lifter::CheckDiscovery(facts, scan, out, num_user);
+        ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        ok += why.empty();
+        ++whys[why.empty() ? "covered" : why];
+        std::string past_list;
+        bool any = false, any_unknown = false;
+        if (facts.ok()) {
+            for (u32 reg = 0; reg < 16; ++reg) {
+                if (!scan.reads.Reads(reg) || C::Covers(facts, reg)) continue;
+                any = true;
+                const bool known = file.user_sgprs >= 0;
+                const bool system = known && C::SystemSgpr(reg, num_user);
+                any_unknown |= !system;
+                past_list += "s" + std::to_string(reg) + (system ? "(sys)" : known ? "(user)" : "(?)") + " ";
+                ++past_kinds[std::string(system ? "system" : known ? "user" : "unknown count") + " stage " +
+                             std::to_string(int(in.stage)) + " kind " + std::to_string(int(scan.reads.first[reg]))];
+            }
+            for (const auto& e : out.flat_table) {
+                if (e.parent >= 16) continue;
+                for (u32 i = 0; i < facts.num_slots; ++i) {
+                    const auto& slot = facts.slots[i];
+                    if (slot.start == e.parent && (slot.usage == C::PtrResourceTable || slot.usage == C::PtrRwResourceTable)) {
+                        for (const auto& img : out.images) {
+                            if (img.sharp.flat[0] == e.flat) {
+                                ++rt_entries;
+                                rt_aligned += e.offset == C::ResourceTableDword(e.offset / 8);
+                                for (const auto& [reg, tag] : file.refl) {
+                                    if (C::IsTextureTag(tag) && C::ResourceTableDword(reg) == e.offset) {
+                                        ++rt_refl;
+                                        break;
+                                    }
+                                }
+                                rt_with_refl += !file.refl.empty();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        past += any;
+        past_system += any && !any_unknown;
+        past_unknown += any_unknown;
+        char h[32];
+        std::snprintf(h, sizeof(h), "%016llx", (unsigned long long)hash);
+        csv << h << ',' << (where.first < bundles ? "bundle" : "eboot") << ',' << file.gnmx_type << ',' << int(in.stage) << ','
+            << file.user_sgprs << ',' << facts.num_slots << ',' << (why.empty() ? "covered" : "declined") << ',' << why << ','
+            << past_list << '\n';
+    }
+    std::printf("%u programs (%u with a parsed footer and slots), %u covered by the container path, %.1f ms; user SGPR count known for %u\n",
+                total, parsed, ok, ns / 1e6, user_known);
+    std::printf("programs reading SGPRs below 16 past their slots: %u (%u only system SGPRs, %u not shown to be)\n", past, past_system,
+                past_unknown);
+    std::printf("T#s read from a resource table at a multiple of 8 dwords: %u/%u; a texture of the reflection at api slot x 8: %u/%u\n", rt_aligned, rt_entries, rt_refl, rt_with_refl);
+    for (const auto& [k, v] : past_kinds) std::printf("  past %5u %s\n", v, k.c_str());
+    for (const auto& [k, v] : whys) std::printf("%5u %s\n", v, k.c_str());
+    return 0;
+}
+
+int InfoDiff(const fs::path& dir, const fs::path& game, const fs::path& eboot, const fs::path& report) {
+    namespace C = Lifter::Container;
+    const auto profile_bytes = ReadAll(dir / "profile.bin");
+    Profile profile{};
+    if (!ProfileOf(profile_bytes, profile) || !ApplyLabProfile(profile)) {
+        std::printf("FAIL info-diff: profile in %s\n", dir.string().c_str());
+        return 3;
+    }
+    CodeIndex index;
+    std::error_code error;
+    for (const auto& entry : fs::directory_iterator(game / "dvdroot_ps4" / "shader", error)) {
+        if (entry.path().extension() == ".dcx") index.Add(CodeIndex::Undcx(ReadBytes(entry.path())));
+    }
+    index.Add(ReadBytes(eboot));
+    std::ofstream csv(report);
+    csv << "name,stage,differs\n";
+    Pools pools;
+    std::map<std::string, u32> fields;
+    u32 total = 0, taken = 0, clean = 0;
+    const auto types = [](const Info& info) {
+        std::string s;
+        for (const auto& b : info.buffers) s += char('0' + u32(b.buffer_type));
+        return s;
+    };
+    for (const auto& name : SpvNames(dir)) {
+        unsigned long long pgm = 0;
+        size_t perm = 0;
+        if (std::sscanf(name.c_str(), "0x%llx_%zu", &pgm, &perm) != 2) continue;
+        StageSpecialization spec;
+        size_t meta_perm = ~size_t{};
+        const auto meta = ReadAll(MetaPath(dir, pgm, perm));
+        LoadedCapture cap;
+        if (meta.empty() || !Vulkan::ReadShaderMetaSpec(std::vector<u8>(meta.begin(), meta.end()), spec, meta_perm) ||
+            meta_perm != perm || cap.Load(dir / (name + Native::StateExtension)) || cap.code.empty()) {
+            continue;
+        }
+        ++total;
+        Gcn::fetch_override = cap.fetch.empty() && cap.header.fetch_sgpr != ~0u && spec.fetch_shader_data
+                                  ? &*spec.fetch_shader_data
+                                  : nullptr;
+        const auto found = index.programs.find(cap.header.hash);
+        if (found == index.programs.end()) continue;
+        const auto& blob = index.blobs[found->second.first];
+        const C::Facts facts = C::Parse(std::span<const u8>(blob.data(), blob.size()), found->second.second);
+        ShaderParams params = cap.Params();
+        const RuntimeInfo before = cap.Runtime();
+        Info rinfo(HwStage(cap.header.hw_stage), SwStage(cap.header.sw_stage), params);
+        RuntimeInfo rt = before;
+        TranslateProgram(cap.code, pools, rinfo, rt, profile);
+        Info cinfo(HwStage(cap.header.hw_stage), SwStage(cap.header.sw_stage), params);
+        if (!Lifter::ContainerInfo(cinfo, before, profile, cap.code, facts).empty()) continue;
+        ++taken;
+        rinfo.flattened_ud_buf = cap.flat;
+        {
+            std::vector<u32> flat(cinfo.table_plan.flat_dwords, 0);
+            std::memcpy(flat.data(), cap.user_data.data(), std::min<size_t>(flat.size(), 16) * 4);
+            std::map<std::string, u32> rflat;
+            for (u32 i = 0; i < rinfo.table_plan.entries.size(); ++i) {
+                rflat[FlatPath(rinfo.table_plan, Native::TablePlan::FirstFlat + i)] = Native::TablePlan::FirstFlat + i;
+            }
+            for (u32 i = 0; i < cinfo.table_plan.entries.size(); ++i) {
+                const auto it = rflat.find(FlatPath(cinfo.table_plan, Native::TablePlan::FirstFlat + i));
+                if (it != rflat.end() && it->second < cap.flat.size()) flat[Native::TablePlan::FirstFlat + i] = cap.flat[it->second];
+            }
+            cinfo.flattened_ud_buf = flat;
+        }
+        std::vector<std::string> diffs;
+        const auto note = [&](const std::string& field, bool same) {
+            if (!same) diffs.push_back(field);
+        };
+        note("buffer types " + types(rinfo) + "/" + types(cinfo), types(rinfo) == types(cinfo));
+        std::map<std::string, const BufferResource*> cbuf;
+        for (const auto& b : cinfo.buffers) {
+            if (b.buffer_type == BufferType::Guest) cbuf[SharpKey(b.sharp_fetch, cinfo.table_plan, 4)] = &b;
+        }
+        for (const auto& b : rinfo.buffers) {
+            if (b.buffer_type != BufferType::Guest) continue;
+            const auto it = cbuf.find(SharpKey(b.sharp_fetch, rinfo.table_plan, 4));
+            if (it == cbuf.end()) {
+                note("guest buffer unmatched", false);
+                continue;
+            }
+            const auto& c = *it->second;
+            note("buffer used_types " + std::to_string(u32(b.used_types)) + "/" + std::to_string(u32(c.used_types)),
+                 b.used_types == c.used_types);
+            note("buffer is_uniform " + std::to_string(b.is_uniform) + "/" + std::to_string(c.is_uniform), b.is_uniform == c.is_uniform);
+            note("buffer is_written", b.is_written == c.is_written);
+            note("buffer is_formatted", b.is_formatted == c.is_formatted);
+            note("buffer only_const_reads", b.only_const_reads == c.only_const_reads);
+            note("buffer post_op", b.post_op == c.post_op);
+        }
+        note("images " + std::to_string(rinfo.images.size()) + "/" + std::to_string(cinfo.images.size()),
+             rinfo.images.size() == cinfo.images.size());
+        for (size_t i = 0; i < rinfo.images.size() && i < cinfo.images.size(); ++i) {
+            const auto& a = rinfo.images[i];
+            const auto& b = cinfo.images[i];
+            note("image constant_mip_index", a.constant_mip_index == b.constant_mip_index);
+            note("image mip_fallback_mode", a.mip_fallback_mode == b.mip_fallback_mode);
+            note("image needs_native", a.needs_native == b.needs_native);
+            note("image is_written", a.is_written == b.is_written);
+            note("image is_depth", a.is_depth == b.is_depth);
+            note("image is_array", a.is_array == b.is_array);
+            note("image post_op", a.post_op == b.post_op);
+            note("image bindings", a.NumBindings(rinfo) == b.NumBindings(cinfo));
+        }
+        note("samplers " + std::to_string(rinfo.samplers.size()) + "/" + std::to_string(cinfo.samplers.size()),
+             rinfo.samplers.size() == cinfo.samplers.size());
+        note("fmasks", rinfo.fmasks.size() == cinfo.fmasks.size());
+        note("ud_mask", rinfo.ud_mask.mask == cinfo.ud_mask.mask);
+        note("mrt_mask", rinfo.mrt_mask == cinfo.mrt_mask);
+        note("has_fetch_shader", rinfo.has_fetch_shader == cinfo.has_fetch_shader);
+        note("fetch_shader_sgpr_base", rinfo.fetch_shader_sgpr_base == cinfo.fetch_shader_sgpr_base);
+        note("uses_dma " + std::to_string(rinfo.uses_dma) + "/" + std::to_string(cinfo.uses_dma), rinfo.uses_dma == cinfo.uses_dma);
+        note("has_bitwise_xor", rinfo.has_bitwise_xor == cinfo.has_bitwise_xor);
+        note("has_storage_images " + std::to_string(rinfo.has_storage_images) + "/" + std::to_string(cinfo.has_storage_images),
+             rinfo.has_storage_images == cinfo.has_storage_images);
+        note("has_discard " + std::to_string(rinfo.has_discard) + "/" + std::to_string(cinfo.has_discard),
+             rinfo.has_discard == cinfo.has_discard);
+        note("discard_kind " + std::to_string(u32(rinfo.discard_kind)) + "/" + std::to_string(u32(cinfo.discard_kind)),
+             rinfo.discard_kind == cinfo.discard_kind);
+        note("has_image_gather", rinfo.has_image_gather == cinfo.has_image_gather);
+        note("has_image_query", rinfo.has_image_query == cinfo.has_image_query);
+        note("has_readconst " + std::to_string(rinfo.has_readconst) + "/" + std::to_string(cinfo.has_readconst),
+             rinfo.has_readconst == cinfo.has_readconst);
+        note("readconst_types", rinfo.readconst_types == cinfo.readconst_types);
+        note("uses_lane_id", rinfo.uses_lane_id == cinfo.uses_lane_id);
+        note("uses_group", rinfo.uses_group_quad == cinfo.uses_group_quad && rinfo.uses_group_shuffle == cinfo.uses_group_shuffle &&
+                               rinfo.uses_group_ballot == cinfo.uses_group_ballot);
+        note("uses_fp16/fp64", rinfo.uses_fp16 == cinfo.uses_fp16 && rinfo.uses_fp64 == cinfo.uses_fp64);
+        note("shared_types", rinfo.shared_types == cinfo.shared_types);
+        note("shared_memory_scratch_size", rinfo.shared_memory_scratch_size == cinfo.shared_memory_scratch_size);
+        note("uses_patches", rinfo.uses_patches == cinfo.uses_patches);
+        note("loads", rinfo.loads.flags == cinfo.loads.flags);
+        note("stores", rinfo.stores.flags == cinfo.stores.flags);
+        bool interp = true;
+        for (size_t i = 0; i < rinfo.fs_interpolation.size(); ++i) {
+            interp &= rinfo.fs_interpolation[i].primary == cinfo.fs_interpolation[i].primary &&
+                      rinfo.fs_interpolation[i].auxiliary == cinfo.fs_interpolation[i].auxiliary;
+        }
+        note("fs_interpolation", interp);
+        note("flattened_bufsize_dw " + std::string(rinfo.srt_info.flattened_bufsize_dw < cinfo.srt_info.flattened_bufsize_dw ? "<"
+                                                   : rinfo.srt_info.flattened_bufsize_dw > cinfo.srt_info.flattened_bufsize_dw ? ">" : "="),
+             rinfo.srt_info.flattened_bufsize_dw == cinfo.srt_info.flattened_bufsize_dw);
+        note("walker_func", (rinfo.srt_info.walker_func != nullptr) == (cinfo.srt_info.walker_func != nullptr));
+        note("tess_consts", rinfo.tess_consts_dword_offset == cinfo.tess_consts_dword_offset &&
+                                rinfo.tess_consts_ptr_base == cinfo.tess_consts_ptr_base);
+        note("uses_shader_clock", rinfo.uses_shader_clock == cinfo.uses_shader_clock);
+        std::string line;
+        for (const auto& d : diffs) {
+            ++fields[d];
+            line += d + ";";
+        }
+        clean += diffs.empty();
+        csv << name << ',' << cap.header.hw_stage << ',' << line << '\n';
+    }
+    std::printf("info-diff: %u states, %u the container path takes, %u with every compared field the same\n", total, taken, clean);
+    for (const auto& [k, v] : fields) std::printf("  %5u %s\n", v, k.c_str());
+    return 0;
+}
+
+struct SpvShape {
+    u32 words = 0, insts = 0, body = 0, model = ~0u;
+    std::map<u32, u32> ops;
+    std::map<std::string, u32> keys;
+};
+
+const char* SpvOpName(u32 op) {
+    static const std::map<u32, const char*> names = {
+        {12, "ExtInst"}, {54, "Function"}, {57, "FunctionCall"}, {59, "Variable"}, {61, "Load"}, {62, "Store"},
+        {65, "AccessChain"}, {71, "Decorate"}, {72, "MemberDecorate"}, {77, "VectorExtractDynamic"},
+        {78, "VectorInsertDynamic"}, {79, "VectorShuffle"}, {80, "CompositeConstruct"}, {81, "CompositeExtract"},
+        {82, "CompositeInsert"}, {86, "SampledImage"}, {87, "ImageSampleImplicitLod"}, {88, "ImageSampleExplicitLod"},
+        {89, "ImageSampleDrefImplicitLod"}, {90, "ImageSampleDrefExplicitLod"}, {95, "ImageFetch"}, {96, "ImageGather"},
+        {97, "ImageDrefGather"}, {98, "ImageRead"}, {99, "ImageWrite"}, {100, "Image"}, {103, "ImageQuerySizeLod"},
+        {104, "ImageQuerySize"}, {106, "ImageQueryLevels"}, {109, "ConvertFToU"}, {110, "ConvertFToS"},
+        {111, "ConvertSToF"}, {112, "ConvertUToF"}, {113, "UConvert"}, {114, "SConvert"}, {115, "FConvert"},
+        {124, "Bitcast"}, {126, "FNegate"}, {128, "IAdd"}, {129, "FAdd"}, {130, "ISub"}, {131, "FSub"}, {132, "IMul"},
+        {133, "FMul"}, {134, "UDiv"}, {135, "SDiv"}, {136, "FDiv"}, {137, "UMod"}, {141, "FMod"},
+        {142, "VectorTimesScalar"}, {148, "Dot"}, {150, "IAddCarry"}, {151, "ISubBorrow"}, {164, "LogicalEqual"},
+        {165, "LogicalNotEqual"}, {166, "LogicalOr"}, {167, "LogicalAnd"}, {168, "LogicalNot"}, {169, "Select"},
+        {170, "IEqual"}, {171, "INotEqual"}, {172, "UGreaterThan"}, {173, "SGreaterThan"}, {174, "UGreaterThanEqual"},
+        {175, "SGreaterThanEqual"}, {176, "ULessThan"}, {177, "SLessThan"}, {178, "ULessThanEqual"},
+        {179, "SLessThanEqual"}, {180, "FOrdEqual"}, {181, "FUnordEqual"}, {182, "FOrdNotEqual"},
+        {183, "FUnordNotEqual"}, {184, "FOrdLessThan"}, {185, "FUnordLessThan"}, {186, "FOrdGreaterThan"},
+        {187, "FUnordGreaterThan"}, {188, "FOrdLessThanEqual"}, {189, "FUnordLessThanEqual"},
+        {190, "FOrdGreaterThanEqual"}, {191, "FUnordGreaterThanEqual"}, {194, "ShiftRightLogical"},
+        {195, "ShiftRightArithmetic"}, {196, "ShiftLeftLogical"}, {197, "BitwiseOr"}, {198, "BitwiseXor"},
+        {199, "BitwiseAnd"}, {200, "Not"}, {201, "BitFieldInsert"}, {202, "BitFieldSExtract"},
+        {203, "BitFieldUExtract"}, {205, "BitCount"}, {207, "DPdx"}, {208, "DPdy"}, {245, "Phi"}, {246, "LoopMerge"},
+        {247, "SelectionMerge"}, {248, "Label"}, {249, "Branch"}, {250, "BranchConditional"}, {251, "Switch"},
+        {252, "Kill"}, {253, "Return"}, {4416, "TerminateInvocation"}, {5380, "DemoteToHelperInvocation"},
+        {4421, "SubgroupBallotKHR"}, {4422, "SubgroupFirstInvocationKHR"}, {4432, "SubgroupReadInvocationKHR"},
+        {337, "GroupNonUniformElect"}, {339, "GroupNonUniformBallot"}, {345, "GroupNonUniformBroadcastFirst"}};
+    const auto it = names.find(op);
+    return it == names.end() ? nullptr : it->second;
+}
+
+std::string SpvOpLabel(u32 op) {
+    const char* name = SpvOpName(op);
+    return name ? std::string(name) : "op" + std::to_string(op);
+}
+
+bool ShapeOf(const std::vector<char>& bytes, SpvShape& shape) {
+    if (bytes.size() < 20 || bytes.size() % 4) return false;
+    std::vector<u32> w(bytes.size() / 4);
+    std::memcpy(w.data(), bytes.data(), bytes.size());
+    if (w[0] != 0x07230203u) return false;
+    shape.words = u32(w.size());
+    bool in_body = false;
+    for (size_t at = 5; at < w.size();) {
+        const u32 count = w[at] >> 16, op = w[at] & 0xffff;
+        if (count == 0 || at + count > w.size()) return false;
+        ++shape.insts;
+        ++shape.ops[op];
+        if (op == 54) in_body = true;
+        if (in_body) ++shape.body;
+        if (op == 15 && count > 1 && shape.model == ~0u) shape.model = w[at + 1];
+        if (op == 59 && count >= 4) {
+            static const std::map<u32, const char*> classes = {
+                {0, "var UniformConstant"}, {1, "var Input"}, {2, "var Uniform"}, {3, "var Output"}, {4, "var Workgroup"},
+                {6, "var Private"}, {7, "var Function"}, {9, "var PushConstant"}, {12, "var StorageBuffer"}};
+            const auto it = classes.find(w[at + 3]);
+            if (it != classes.end()) ++shape.keys[it->second];
+        }
+        if (op == 71 && count >= 3) {
+            static const std::map<u32, const char*> decos = {
+                {42, "deco NoContraction"}, {23, "deco Coherent"}, {24, "deco NonWritable"}, {25, "deco NonReadable"},
+                {19, "deco Restrict"}, {21, "deco Volatile"}, {14, "deco Flat"}, {5300, "deco NonUniform"},
+                {6, "deco ArrayStride"}};
+            const auto it = decos.find(w[at + 2]);
+            if (it != decos.end()) ++shape.keys[it->second];
+        }
+        if (op == 246 && count >= 4) {
+            const u32 control = w[at + 3];
+            ++shape.keys[(control & 1) ? "loop Unroll" : (control & 2) ? "loop DontUnroll" : "loop None"];
+        }
+        if (op == 247 && count >= 3) {
+            const u32 control = w[at + 2];
+            ++shape.keys[(control & 1) ? "selection Flatten" : (control & 2) ? "selection DontFlatten" : "selection None"];
+        }
+        if (op == 17 && count >= 2) ++shape.keys["capability " + std::to_string(w[at + 1])];
+        if (op == 12 && count >= 5) ++shape.keys["ext " + std::to_string(w[at + 4])];
+        at += count;
+    }
+    return true;
+}
+
+const char* ModelName(u32 model) {
+    switch (model) {
+    case 0: return "vs";
+    case 1: return "tcs";
+    case 2: return "tes";
+    case 3: return "gs";
+    case 4: return "fs";
+    case 5: return "cs";
+    default: return "?";
+    }
+}
+
+int SpvDiff(const fs::path& rec_dir, const fs::path& con_dir, const fs::path& report) {
+    std::ofstream csv(report);
+    csv << "name,stage,rec_words,con_words,rec_body,con_body,ratio,deltas\n";
+    struct Row {
+        std::string name, stage, deltas;
+        long long rbody, cbody;
+        double ratio;
+    };
+    std::vector<Row> rows;
+    std::map<u32, long long> rsum, csum;
+    std::map<std::string, long long> rkeys, ckeys;
+    std::map<std::string, std::pair<long long, long long>> stage_body;
+    std::map<std::string, u32> stage_count;
+    u32 pairs = 0, bigger = 0, smaller = 0, equal = 0, same_bytes = 0;
+    long long rbody_all = 0, cbody_all = 0;
+    std::error_code error;
+    for (const auto& entry : fs::directory_iterator(con_dir, error)) {
+        if (entry.path().extension() != ".spv") continue;
+        const fs::path other = rec_dir / entry.path().filename();
+        if (!fs::exists(other)) continue;
+        const auto rbytes = ReadAll(other), cbytes = ReadAll(entry.path());
+        SpvShape r, c;
+        if (!ShapeOf(rbytes, r) || !ShapeOf(cbytes, c)) continue;
+        ++pairs;
+        same_bytes += rbytes == cbytes;
+        bigger += c.body > r.body;
+        smaller += c.body < r.body;
+        equal += c.body == r.body;
+        rbody_all += r.body;
+        cbody_all += c.body;
+        const std::string stage = ModelName(r.model);
+        stage_body[stage].first += r.body;
+        stage_body[stage].second += c.body;
+        ++stage_count[stage];
+        std::map<u32, long long> delta;
+        for (const auto& [op, n] : r.ops) {
+            rsum[op] += n;
+            delta[op] -= n;
+        }
+        for (const auto& [op, n] : c.ops) {
+            csum[op] += n;
+            delta[op] += n;
+        }
+        for (const auto& [k, n] : r.keys) rkeys[k] += n;
+        for (const auto& [k, n] : c.keys) ckeys[k] += n;
+        std::vector<std::pair<long long, u32>> ranked;
+        for (const auto& [op, d] : delta) {
+            if (d) ranked.push_back({d, op});
+        }
+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return std::llabs(a.first) > std::llabs(b.first); });
+        std::string deltas;
+        for (size_t i = 0; i < ranked.size() && i < 8; ++i) {
+            deltas += (i ? " " : "") + SpvOpLabel(ranked[i].second) + (ranked[i].first > 0 ? "+" : "") + std::to_string(ranked[i].first);
+        }
+        std::set<std::string> names;
+        for (const auto& [k, n] : r.keys) names.insert(k);
+        for (const auto& [k, n] : c.keys) names.insert(k);
+        for (const auto& k : names) {
+            const long long a = r.keys.count(k) ? r.keys.at(k) : 0, b = c.keys.count(k) ? c.keys.at(k) : 0;
+            if (a != b) deltas += " [" + k + " " + std::to_string(a) + "->" + std::to_string(b) + "]";
+        }
+        const double ratio = r.body ? double(c.body) / double(r.body) : 0.0;
+        const std::string name = entry.path().stem().string();
+        rows.push_back({name, stage, deltas, r.body, c.body, ratio});
+        csv << name << ',' << stage << ',' << r.words << ',' << c.words << ',' << r.body << ',' << c.body << ',' << ratio << ','
+            << deltas << '\n';
+    }
+    std::printf("spv-diff: %u modules in both caches, %u byte-identical; container body bigger in %u, smaller in %u, equal in %u\n",
+                pairs, same_bytes, bigger, smaller, equal);
+    std::printf("spv-diff: function-body instructions recompiler-fed %lld, container %lld (x%.3f)\n", rbody_all, cbody_all,
+                rbody_all ? double(cbody_all) / double(rbody_all) : 0.0);
+    for (const auto& [stage, sums] : stage_body) {
+        std::printf("  stage %s: %u modules, body %lld -> %lld (x%.3f)\n", stage.c_str(), stage_count[stage], sums.first,
+                    sums.second, sums.first ? double(sums.second) / double(sums.first) : 0.0);
+    }
+    std::vector<std::pair<long long, u32>> ops;
+    std::set<u32> all_ops;
+    for (const auto& [op, n] : rsum) all_ops.insert(op);
+    for (const auto& [op, n] : csum) all_ops.insert(op);
+    for (u32 op : all_ops) {
+        const long long d = csum[op] - rsum[op];
+        if (d) ops.push_back({d, op});
+    }
+    std::sort(ops.begin(), ops.end(), [](const auto& a, const auto& b) { return std::llabs(a.first) > std::llabs(b.first); });
+    std::printf("spv-diff: opcode totals that differ (recompiler-fed -> container), largest first\n");
+    for (size_t i = 0; i < ops.size() && i < 40; ++i) {
+        const u32 op = ops[i].second;
+        std::printf("  %-28s %8lld -> %8lld (%+lld)\n", SpvOpLabel(op).c_str(), rsum[op], csum[op], ops[i].first);
+    }
+    std::set<std::string> keys;
+    for (const auto& [k, n] : rkeys) keys.insert(k);
+    for (const auto& [k, n] : ckeys) keys.insert(k);
+    std::printf("spv-diff: declarations and decorations (recompiler-fed -> container)\n");
+    for (const auto& k : keys) {
+        const long long a = rkeys[k], b = ckeys[k];
+        std::printf("  %-28s %8lld -> %8lld%s\n", k.c_str(), a, b, a != b ? " *" : "");
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.cbody - a.rbody > b.cbody - b.rbody; });
+    std::printf("spv-diff: 40 modules with the most extra body instructions in the container path\n");
+    for (size_t i = 0; i < rows.size() && i < 40; ++i) {
+        std::printf("  %s %s %lld -> %lld (x%.2f) %s\n", rows[i].name.c_str(), rows[i].stage.c_str(), rows[i].rbody, rows[i].cbody,
+                    rows[i].ratio, rows[i].deltas.c_str());
+    }
+    std::printf("spv-diff: 15 modules with the fewest body instructions in the container path against the recompiler-fed\n");
+    for (size_t i = rows.size(), shown = 0; i-- > 0 && shown < 15; ++shown) {
+        std::printf("  %s %s %lld -> %lld (x%.2f) %s\n", rows[i].name.c_str(), rows[i].stage.c_str(), rows[i].rbody, rows[i].cbody,
+                    rows[i].ratio, rows[i].deltas.c_str());
+    }
+    return 0;
+}
+
+SpvShape ShapeOfWords(const std::vector<u32>& words) {
+    std::vector<char> bytes(words.size() * 4);
+    std::memcpy(bytes.data(), words.data(), bytes.size());
+    SpvShape shape;
+    ShapeOf(bytes, shape);
+    return shape;
+}
+
+int LeanFlat(const fs::path& dir, const fs::path& game, const fs::path& eboot) {
+    namespace C = Lifter::Container;
+    const auto profile_bytes = ReadAll(dir / "profile.bin");
+    Profile profile{};
+    if (!ProfileOf(profile_bytes, profile) || !ApplyLabProfile(profile)) {
+        std::printf("FAIL lean-flat: profile in %s\n", dir.string().c_str());
+        return 3;
+    }
+    Profile lean_profile = profile;
+    lean_profile.container_lean_flat = true;
+    profile.container_lean_flat = false;
+    CodeIndex index;
+    std::error_code error;
+    for (const auto& entry : fs::directory_iterator(game / "dvdroot_ps4" / "shader", error)) {
+        if (entry.path().extension() == ".dcx") index.Add(CodeIndex::Undcx(ReadBytes(entry.path())));
+    }
+    index.Add(ReadBytes(eboot));
+    Pools pools;
+    u32 taken = 0, full_ok = 0, lean_ok = 0, dropped = 0, kept = 0, lean_declined_full_ok = 0;
+    u32 full_has_flat = 0, lean_has_flat = 0, rec_has_flat = 0, kept_rec_flat = 0;
+    u32 body_same = 0, ops_same = 0, uniform_same_rec = 0, full_bytes_rec = 0, lean_bytes_rec = 0, rec_ok = 0, off_same = 0;
+    long long full_uniforms = 0, lean_uniforms = 0, rec_uniforms = 0, full_body = 0, lean_body = 0, rec_body = 0;
+    const auto has_flat = [](const Info& info) {
+        return std::ranges::any_of(info.buffers, [](const BufferResource& b) { return b.buffer_type == BufferType::Flatbuf; });
+    };
+    for (const auto& name : SpvNames(dir)) {
+        unsigned long long pgm = 0;
+        size_t perm = 0;
+        if (std::sscanf(name.c_str(), "0x%llx_%zu", &pgm, &perm) != 2) continue;
+        StageSpecialization spec;
+        size_t meta_perm = ~size_t{};
+        const auto meta = ReadAll(MetaPath(dir, pgm, perm));
+        LoadedCapture cap;
+        if (meta.empty() || !Vulkan::ReadShaderMetaSpec(std::vector<u8>(meta.begin(), meta.end()), spec, meta_perm) ||
+            meta_perm != perm || cap.Load(dir / (name + Native::StateExtension)) || cap.code.empty()) {
+            continue;
+        }
+        Gcn::fetch_override = cap.fetch.empty() && cap.header.fetch_sgpr != ~0u && spec.fetch_shader_data
+                                  ? &*spec.fetch_shader_data
+                                  : nullptr;
+        const auto found = index.programs.find(cap.header.hash);
+        if (found == index.programs.end()) continue;
+        const auto& blob = index.blobs[found->second.first];
+        const C::Facts facts = C::Parse(std::span<const u8>(blob.data(), blob.size()), found->second.second);
+        ShaderParams params = cap.Params();
+        const RuntimeInfo before = cap.Runtime();
+        Info rinfo(HwStage(cap.header.hw_stage), SwStage(cap.header.sw_stage), params);
+        RuntimeInfo rt = before;
+        TranslateProgram(cap.code, pools, rinfo, rt, profile);
+        rinfo.flattened_ud_buf = cap.flat;
+        Info cinfo(HwStage(cap.header.hw_stage), SwStage(cap.header.sw_stage), params);
+        if (!Lifter::ContainerInfo(cinfo, before, profile, cap.code, facts).empty()) continue;
+        ++taken;
+        std::vector<u32> flat(cinfo.table_plan.flat_dwords, 0);
+        std::memcpy(flat.data(), cap.user_data.data(), std::min<size_t>(flat.size(), 16) * 4);
+        std::map<std::string, u32> rflat;
+        for (u32 i = 0; i < rinfo.table_plan.entries.size(); ++i) {
+            rflat[FlatPath(rinfo.table_plan, Native::TablePlan::FirstFlat + i)] = Native::TablePlan::FirstFlat + i;
+        }
+        for (u32 i = 0; i < cinfo.table_plan.entries.size(); ++i) {
+            const auto it = rflat.find(FlatPath(cinfo.table_plan, Native::TablePlan::FirstFlat + i));
+            if (it != rflat.end() && it->second < cap.flat.size()) flat[Native::TablePlan::FirstFlat + i] = cap.flat[it->second];
+        }
+        cinfo.flattened_ud_buf = flat;
+        Info off_info = cinfo;
+        const auto off = Lifter::LiftContainerInto(off_info, before, profile, spec.start, cap.code, nullptr);
+        const auto full = Lifter::LiftContainer(cinfo, before, profile, spec.start, cap.code);
+        off_same += off.ok() == full.ok() && off.spirv == full.spirv && off_info.buffers.size() == cinfo.buffers.size();
+        Info lean_info = cinfo;
+        const auto lean = Lifter::LiftContainerInto(lean_info, before, lean_profile, spec.start, cap.code, nullptr);
+        const auto rlift = Lifter::Lift(Lifter::MakeInput(rinfo, before, profile, spec.start, cap.code));
+        full_ok += full.ok();
+        lean_ok += lean.ok();
+        rec_ok += rlift.ok();
+        full_has_flat += has_flat(cinfo);
+        lean_has_flat += has_flat(lean_info);
+        rec_has_flat += has_flat(rinfo);
+        if (has_flat(cinfo) && !has_flat(lean_info)) ++dropped;
+        if (has_flat(cinfo) && has_flat(lean_info)) {
+            ++kept;
+            kept_rec_flat += has_flat(rinfo);
+        }
+        lean_declined_full_ok += full.ok() && !lean.ok();
+        if (!full.ok() || !lean.ok() || !rlift.ok()) continue;
+        const SpvShape f = ShapeOfWords(full.spirv), l = ShapeOfWords(lean.spirv), r = ShapeOfWords(rlift.spirv);
+        const auto uniforms = [](const SpvShape& s) {
+            const auto it = s.keys.find("var Uniform");
+            return it == s.keys.end() ? 0u : it->second;
+        };
+        full_uniforms += uniforms(f);
+        lean_uniforms += uniforms(l);
+        rec_uniforms += uniforms(r);
+        full_body += f.body;
+        lean_body += l.body;
+        rec_body += r.body;
+        body_same += l.body == f.body;
+        ops_same += l.ops == r.ops;
+        uniform_same_rec += uniforms(l) == uniforms(r);
+        full_bytes_rec += full.spirv == rlift.spirv;
+        lean_bytes_rec += lean.spirv == rlift.spirv;
+    }
+    std::printf("lean-flat: %u states the container path takes; lifts ok: container %u, lean %u, recompiler-fed %u\n", taken,
+                full_ok, lean_ok, rec_ok);
+    std::printf("lean-flat: switch off: %u of %u the same SPIR-V and buffers as the container path today\n", off_same, taken);
+    std::printf("lean-flat: flat table bound: container %u, lean %u, recompiler %u; dropped %u, kept %u (%u of the kept also bound by the recompiler)\n",
+                full_has_flat, lean_has_flat, rec_has_flat, dropped, kept, kept_rec_flat);
+    std::printf("lean-flat: lean declines where the container lift takes it: %u\n", lean_declined_full_ok);
+    std::printf("lean-flat: over the states all three lift: uniform variables container %lld, lean %lld, recompiler-fed %lld\n",
+                full_uniforms, lean_uniforms, rec_uniforms);
+    std::printf("lean-flat: function-body instructions container %lld, lean %lld, recompiler-fed %lld; lean body = container body in %u\n",
+                full_body, lean_body, rec_body, body_same);
+    std::printf("lean-flat: lean = recompiler-fed: opcode counts %u, uniform variables %u, bytes %u (container = recompiler-fed bytes %u)\n",
+                ops_same, uniform_same_rec, lean_bytes_rec, full_bytes_rec);
+    const bool pass = lean_declined_full_ok == 0 && off_same == taken && lean_ok == full_ok;
+    std::printf("%s lean-flat\n", pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     std::vector<char*> args;
     for (int i = 0; i < argc; ++i) {
@@ -3011,6 +4229,25 @@ int main(int argc, char** argv) {
         });
     }
 #endif
+    if (argc >= 5 && std::strcmp(argv[1], "--container") == 0) {
+        return ContainerCompare(argv[2], argv[3], argv[4], argc >= 6 ? fs::path(argv[5]) : fs::path("lab-container.csv"),
+                                argc >= 7 ? std::max(1, std::atoi(argv[6])) : 1);
+    }
+    if (argc >= 5 && std::strcmp(argv[1], "--info-diff") == 0) {
+        return InfoDiff(argv[2], argv[3], argv[4], argc >= 6 ? fs::path(argv[5]) : fs::path("lab-info-diff.csv"));
+    }
+    if (argc >= 5 && std::strcmp(argv[1], "--lean-flat") == 0) {
+        return LeanFlat(argv[2], argv[3], argv[4]);
+    }
+    if (argc >= 4 && std::strcmp(argv[1], "--spv-diff") == 0) {
+        return SpvDiff(argv[2], argv[3], argc >= 5 ? fs::path(argv[4]) : fs::path("lab-spv-diff.csv"));
+    }
+    if (argc >= 5 && std::strcmp(argv[1], "--hle-copy") == 0) {
+        return HleCopyLayout(argv[2], argv[3], argv[4]);
+    }
+    if (argc >= 4 && std::strcmp(argv[1], "--container-files") == 0) {
+        return ContainerDiscover(argv[2], argv[3], argc >= 5 ? fs::path(argv[4]) : fs::path("lab-container-files.csv"));
+    }
     if (argc >= 3 && std::strcmp(argv[1], "--lift-files") == 0) {
         return LiftFiles(argv[2], argc >= 4 ? fs::path(argv[3]) : fs::path("lab-lift-files.csv"), g_spv_dir);
     }

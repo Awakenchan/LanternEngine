@@ -9,11 +9,12 @@
     <LanternBinaryName>Lantern Engine</LanternBinaryName>
     <RootNamespace>BloodborneLauncher</RootNamespace>
     <DefineConstants>$(DefineConstants);AVALONIA</DefineConstants>
-    <ApplicationIcon>..\BloodborneLauncher\app.ico</ApplicationIcon>
+    <ApplicationIcon>app.ico</ApplicationIcon>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
     <StartupObject>BloodborneLauncher.Program</StartupObject>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>0.9.9</Version>
+    <LanternUnstampedVersion>0.9.9</LanternUnstampedVersion>
+    <Version>$(LanternUnstampedVersion)</Version>
     <PublishAot>true</PublishAot>
     <RuntimeFrameworkVersion>8.0.33</RuntimeFrameworkVersion>
     <IsAotCompatible>true</IsAotCompatible>
@@ -23,8 +24,12 @@
   </PropertyGroup>
 
   <PropertyGroup Condition="$(RuntimeIdentifier.StartsWith('win')) Or ('$(RuntimeIdentifier)' == '' And '$(OS)' == 'Windows_NT')">
-    <ApplicationManifest>..\BloodborneLauncher\app.manifest</ApplicationManifest>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="LanternUnstampedVersion" Value="$(LanternUnstampedVersion)" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Avalonia" Version="11.2.3" />
@@ -35,16 +40,14 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="..\BloodborneLauncher\Core\**\*.cs" Link="Core\%(RecursiveDir)%(Filename)%(Extension)" />
     <Compile Include="..\Shared\SourceStamp.cs" Link="Core\SourceStamp.cs" />
-    <Compile Include="..\BloodborneLauncher\GlobalUsings.cs" Link="GlobalUsings.cs" />
-    <EmbeddedResource Include="..\BloodborneLauncher\app.ico" LogicalName="app.ico" />
-    <EmbeddedResource Include="..\BloodborneLauncher\lantern-purple.ico" LogicalName="lantern-purple.ico" />
-    <EmbeddedResource Include="..\BloodborneLauncher\lantern-orange.ico" LogicalName="lantern-orange.ico" />
-    <EmbeddedResource Include="..\BloodborneLauncher\Assets\lantern-purple.png" LogicalName="lantern-purple.png" />
-    <EmbeddedResource Include="..\BloodborneLauncher\Assets\lantern-orange.png" LogicalName="lantern-orange.png" />
-    <EmbeddedResource Include="..\BloodborneLauncher\Localization\*.json" LogicalName="BloodborneLauncher.Localization.%(Filename)%(Extension)" />
-    <AvaloniaResource Include="..\BloodborneLauncher\Assets\discord-logo.png" Link="Assets\discord-logo.png" />
+    <EmbeddedResource Include="app.ico" LogicalName="app.ico" />
+    <EmbeddedResource Include="lantern-purple.ico" LogicalName="lantern-purple.ico" />
+    <EmbeddedResource Include="lantern-orange.ico" LogicalName="lantern-orange.ico" />
+    <EmbeddedResource Include="Assets\lantern-purple.png" LogicalName="lantern-purple.png" />
+    <EmbeddedResource Include="Assets\lantern-orange.png" LogicalName="lantern-orange.png" />
+    <EmbeddedResource Include="Localization\*.json" LogicalName="BloodborneLauncher.Localization.%(Filename)%(Extension)" />
+    <AvaloniaResource Include="Assets\discord-logo.png" />
     <AvaloniaResource Include="Assets\Fonts\*.ttf" />
   </ItemGroup>
 

@@ -19,12 +19,17 @@
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "bbport_toggles.h"
+#include "engine/vram_census.h"
+#include "video_core/renderer_vulkan/vk_vram_owners.h"
 #include "lantern_anti_lag.h"
+#include "lantern_switches.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_streamline.h"
 #include "video_core/renderer_vulkan/vk_fsr4vk.h"
+#include "video_core/renderer_vulkan/vk_fsr_framegen.h"
+#include "video_core/renderer_vulkan/vk_fsr_framegen_rules.h"
 #include "video_core/renderer_vulkan/vk_fsr_sdk.h"
 #include "video_core/renderer_vulkan/vk_occlusion.h"
 #include "video_core/renderer_vulkan/vk_optiscaler.h"
@@ -395,6 +400,8 @@ bool Instance::CreateDevice() {
     buffer_marker = add_extension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
     device_fault = feature_chain.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault &&
                    add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    const bool fault_vendor_binary =
+        device_fault && feature_chain.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFaultVendorBinary;
     address_binding_report =
         device_fault &&
         feature_chain.get<vk::PhysicalDeviceAddressBindingReportFeaturesEXT>().reportAddressBinding &&
@@ -416,6 +423,21 @@ bool Instance::CreateDevice() {
             feature_chain.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
         LOG_INFO(Render_Vulkan, "- extendedDynamicState3ColorWriteMask: {}",
                  dynamic_state_3_features.extendedDynamicState3ColorWriteMask);
+    }
+    const auto has_extension = [&](std::string_view name) {
+        return std::ranges::find(available_extensions, name) != available_extensions.end();
+    };
+    if (Lantern::Switches::Get().gpl_fast_link && has_extension(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+        has_extension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+        const auto gpl_features = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                                               vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
+        const auto gpl_properties = physical_device.getProperties2<
+            vk::PhysicalDeviceProperties2, vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>();
+        gpl_fast_link =
+            gpl_features.get<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>().graphicsPipelineLibrary &&
+            gpl_properties.get<vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>().graphicsPipelineLibraryFastLinking &&
+            add_extension(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+            add_extension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
     }
     custom_border_color = add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     depth_clip_control = add_extension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
@@ -612,6 +634,59 @@ bool Instance::CreateDevice() {
             }
         }
     }
+    static const std::array<float, 32> fsr_fg_priorities = [] {
+        std::array<float, 32> priorities{};
+        priorities.fill(1.0f);
+        return priorities;
+    }();
+    std::vector<vk::DeviceQueueCreateInfo> fsr_fg_infos;
+    FsrFgRules::QueuePlan fsr_fg_plan;
+    if (FsrFrameGen::SelectedAtStart()) {
+        const char* why = nullptr;
+        if (!FsrFrameGen::FilesPresent()) {
+            why = "amd_fidelityfx_framegeneration_vk.dll or the FSR SDK loader is missing from fsr_sdk";
+        } else if (!OptiScaler::Detect().frame_generation.empty()) {
+            why = "OptiScaler's own frame generation is on";
+        } else {
+            std::vector<FsrFgRules::Family> families;
+            for (u32 i = 0; i < family_properties.size(); ++i) {
+                families.push_back({u32(family_properties[i].queueFlags),
+                                    std::min<u32>(family_properties[i].queueCount, u32(fsr_fg_priorities.size())),
+                                    QueueFamilyCanPresent(*instance, physical_device, i)});
+            }
+            fsr_fg_plan = FsrFgRules::PlanQueues(families, queue_family_index, readback_family_index, true);
+            if (fsr_fg_plan.Extra()) {
+                const auto add = [&](u32 family) {
+                    if (family < fsr_fg_plan.counts.size() && fsr_fg_plan.counts[family]) {
+                        fsr_fg_infos.push_back({.queueFamilyIndex = family,
+                                                .queueCount = fsr_fg_plan.counts[family],
+                                                .pQueuePriorities = fsr_fg_priorities.data()});
+                        fsr_fg_plan.counts[family] = 0;
+                    }
+                };
+                const auto counts = fsr_fg_plan.counts;
+                add(queue_family_index);
+                add(readback_family_index);
+                for (u32 i = 0; i < counts.size(); ++i) {
+                    add(i);
+                }
+                fsr_fg_plan.counts = counts;
+                std::printf("AMD FSR Frame Generation: queues present %u.%u, image acquire %u.%u, "
+                            "async compute %s (the game's is %u.0)\n",
+                            fsr_fg_plan.present.family, fsr_fg_plan.present.index,
+                            fsr_fg_plan.acquire.family, fsr_fg_plan.acquire.index,
+                            fsr_fg_plan.async.Valid()
+                                ? fmt::format("{}.{}", fsr_fg_plan.async.family, fsr_fg_plan.async.index).c_str()
+                                : "none",
+                            queue_family_index);
+            } else {
+                why = fsr_fg_plan.problem;
+            }
+        }
+        if (why) {
+            FsrFrameGen::Fallback(why);
+        }
+    }
 
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
@@ -624,13 +699,15 @@ bool Instance::CreateDevice() {
         return std::find(available_extensions.begin(), available_extensions.end(), extension) !=
                available_extensions.end();
     };
-    if (BbSettings::Get().startup_effects[BbSettings::EffectRayTracing] &&
+    ray_query_possible =
         vk12_features.bufferDeviceAddress && vk13_features.synchronization2 &&
         feature_chain.get<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>().accelerationStructure &&
         feature_chain.get<vk::PhysicalDeviceRayQueryFeaturesKHR>().rayQuery &&
         extension_available(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
         extension_available(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
-        extension_available(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
+        extension_available(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+    if (ray_query_possible && (Lantern::Switches::Get().rt_extensions ||
+                               BbSettings::RayScene(BbSettings::Get().startup_effects))) {
         ray_query = add_extension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
                     add_extension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
                     add_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME);
@@ -702,8 +779,8 @@ bool Instance::CreateDevice() {
     const bool fsr_shared = fsr4vk || fsr_sdk;
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
-            .queueCreateInfoCount = queue_info_count,
-            .pQueueCreateInfos = queue_infos.data(),
+            .queueCreateInfoCount = fsr_fg_infos.empty() ? queue_info_count : u32(fsr_fg_infos.size()),
+            .pQueueCreateInfos = fsr_fg_infos.empty() ? queue_infos.data() : fsr_fg_infos.data(),
             .enabledExtensionCount = static_cast<u32>(enabled_extensions.size()),
             .ppEnabledExtensionNames = enabled_extensions.data(),
         },
@@ -880,6 +957,7 @@ bool Instance::CreateDevice() {
         },
         vk::PhysicalDeviceFaultFeaturesEXT{
             .deviceFault = true,
+            .deviceFaultVendorBinary = fault_vendor_binary,
         },
         vk::PhysicalDeviceAddressBindingReportFeaturesEXT{
             .reportAddressBinding = true,
@@ -893,7 +971,14 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceRayQueryFeaturesKHR{
             .rayQuery = true,
         },
+        vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT{
+            .graphicsPipelineLibrary = true,
+        },
     };
+
+    if (!gpl_fast_link) {
+        device_chain.unlink<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
+    }
 
     if (!ray_query) {
         device_chain.unlink<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>();
@@ -985,6 +1070,24 @@ bool Instance::CreateDevice() {
         }
         return created;
     });
+    if (device_result != vk::Result::eSuccess && !fsr_fg_infos.empty()) {
+        std::printf("AMD FSR Frame Generation: the device with its queues failed (%s); made again without\n",
+                    vk::to_string(device_result).c_str());
+        FsrFrameGen::Fallback("the device could not be made with AMD's queues");
+        fsr_fg_infos.clear();
+        fsr_fg_plan = {};
+        device_chain.get<vk::DeviceCreateInfo>().queueCreateInfoCount = queue_info_count;
+        device_chain.get<vk::DeviceCreateInfo>().pQueueCreateInfos = queue_infos.data();
+        auto retried = OptiScaler::OnCleanThread([&] {
+            auto created = physical_device.createDeviceUnique(device_chain.get());
+            if (created.result == vk::Result::eSuccess) {
+                VULKAN_HPP_DEFAULT_DISPATCHER.init(*created.value);
+            }
+            return created;
+        });
+        device_result = retried.result;
+        dev = std::move(retried.value);
+    }
     if (device_result != vk::Result::eSuccess) {
         LOG_CRITICAL(Render_Vulkan, "Failed to create device: {}", vk::to_string(device_result));
         return false;
@@ -999,6 +1102,16 @@ bool Instance::CreateDevice() {
 
     graphics_queue = device->getQueue(queue_family_index, 0);
     present_queue = device->getQueue(queue_family_index, 0);
+    if (fsr_fg_plan.Extra()) {
+        fsr_fg_queues.present = device->getQueue(fsr_fg_plan.present.family, fsr_fg_plan.present.index);
+        fsr_fg_queues.present_family = fsr_fg_plan.present.family;
+        fsr_fg_queues.acquire = device->getQueue(fsr_fg_plan.acquire.family, fsr_fg_plan.acquire.index);
+        fsr_fg_queues.acquire_family = fsr_fg_plan.acquire.family;
+        if (fsr_fg_plan.async.Valid()) {
+            fsr_fg_queues.async = device->getQueue(fsr_fg_plan.async.family, fsr_fg_plan.async.index);
+            fsr_fg_queues.async_family = fsr_fg_plan.async.family;
+        }
+    }
     if (readback_family_index != NoFamily) {
         readback_queue = device->getQueue(readback_family_index, 0);
         LOG_INFO(Render_Vulkan, "Readback queue: family {}", readback_family_index);
@@ -1057,6 +1170,83 @@ void VmaDeviceUsage(u64& block_bytes, u64& allocation_bytes) {
             allocation_bytes += budgets[heap].statistics.allocationBytes;
         }
     }
+}
+
+bool VideoMemoryGlance(u64& vram, u64& cache, u64& shared) {
+    vram = cache = shared = 0;
+    if (!stats_instance) {
+        return false;
+    }
+    const vk::PhysicalDevice physical = stats_instance->GetPhysicalDevice();
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT driver{};
+    vk::PhysicalDeviceMemoryProperties2 props{};
+    const bool counted = stats_instance->CanReportMemoryUsage();
+    if (counted) {
+        props.pNext = &driver;
+    }
+    physical.getMemoryProperties2(&props);
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> ours{};
+    if (!counted) {
+        vmaGetHeapBudgets(stats_instance->GetAllocator(), ours.data());
+    }
+    const auto& heaps = props.memoryProperties;
+    for (u32 heap = 0; heap < heaps.memoryHeapCount; ++heap) {
+        const u64 used = counted ? driver.heapUsage[heap] : ours[heap].usage;
+        if (heaps.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+            vram += used;
+        } else {
+            shared += used;
+        }
+    }
+    cache = std::min(BbStats::live_image_bytes.load(std::memory_order_relaxed), vram);
+    return true;
+}
+
+void LogVideoMemoryCensus() {
+    BbEngine::VramCensus::Parts parts;
+    u64 cache = 0, shared = 0;
+    if (!VideoMemoryGlance(parts.used, cache, shared)) {
+        return;
+    }
+    if (stats_instance->CanReportMemoryUsage()) {
+        parts.budget = stats_instance->GetDeviceMemoryBudgetNow();
+    }
+    parts.images = BbStats::vk_image_bytes.load(std::memory_order_relaxed);
+    parts.cache_images = BbStats::live_image_bytes.load(std::memory_order_relaxed);
+    parts.ui_images = BbStats::ui_image_bytes.load(std::memory_order_relaxed);
+    parts.game_data = BbStats::residency_alloc_bytes.load(std::memory_order_relaxed);
+    parts.game_data_unused = BbStats::residency_unused_bytes.load(std::memory_order_relaxed);
+    parts.staging = BbStats::staging_vram_bytes.load(std::memory_order_relaxed);
+    parts.engine_buffers = BbStats::engine_buffer_bytes.load(std::memory_order_relaxed);
+    parts.cache_vulkan = BbStats::cache_vk_bytes.load(std::memory_order_relaxed);
+    parts.cache_extra_copies = BbStats::cache_extra_copy_bytes.load(std::memory_order_relaxed);
+    parts.freeing = BbStats::freeing_image_bytes.load(std::memory_order_relaxed);
+    {
+        using BbEngine::VramOwners::Owner;
+        const auto owners = VramOwners::ledger.Snapshot();
+        const auto at = [&](Owner owner) { return owners[std::size_t(owner)]; };
+        parts.rt_scratch = at(Owner::RtScratch);
+        parts.rt_positions = at(Owner::RtPositions);
+        parts.rt_structures = at(Owner::RtStructures);
+        parts.rt_images = at(Owner::RtImages);
+        parts.rt = parts.rt_scratch + parts.rt_positions + parts.rt_structures + parts.rt_images;
+        parts.rt_pool_held = VramOwners::rt_pool_held_bytes.load(std::memory_order_relaxed);
+        parts.rt_pool_used = VramOwners::rt_pool_used_bytes.load(std::memory_order_relaxed);
+        parts.upscaler = at(Owner::Upscaler);
+        parts.presenter = at(Owner::Presenter);
+        parts.engine_owned = at(Owner::EngineBuffers) + at(Owner::StreamBuffers) + at(Owner::PageTable);
+        parts.unnamed = at(Owner::Unnamed);
+        for (std::size_t i = 0; i < owners.size(); ++i) {
+            if (Owner(i) != Owner::GameData) {
+                parts.vma_noted += owners[i];
+            }
+        }
+        stats_instance->GetVmaHeapBytes(parts.vma_blocks, parts.vma_allocations);
+        parts.swapchain = VramOwners::swapchain_bytes.load(std::memory_order_relaxed);
+    }
+    char line[1280];
+    BbEngine::VramCensus::Format(line, sizeof line, parts);
+    std::printf("%s\n", line);
 }
 
 void Instance::CreateAllocator() {
@@ -1170,6 +1360,14 @@ void Instance::CollectPhysicalMemoryInfo() {
             largest_heap_size = memory_props.memoryHeaps[i].size;
         }
     }
+    constexpr u64 kSmallVramBytes = 3_GB;
+    if (!IsIntegrated() && largest_heap_size != 0 && largest_heap_size < kSmallVramBytes) {
+        std::printf("GPU: warning, %llu MiB of VRAM is under the 3 GB the game needs; it starts, but "
+                    "busy scenes can stop it with out of video memory (exit 23). Keep Display > "
+                    "Output resolution at 1280x720 with a lower upscaler preset, \"Use more "
+                    "VRAM for textures\" off, and resolution or heap patches and texture mods off\n",
+                    (unsigned long long)(largest_heap_size >> 20));
+    }
     const char* low_vram_env = std::getenv("BB_AMD_LOW_VRAM");
     low_vram_amd = low_vram_env && low_vram_env[0] == '1';
     if (!low_vram_env && properties.vendorID == 0x1002 && !IsIntegrated() &&
@@ -1276,6 +1474,17 @@ u64 Instance::GetDeviceMemoryUsage() const {
         total_usage += memory_budget_props.heapUsage[heap];
     }
     return total_usage;
+}
+
+void Instance::GetVmaHeapBytes(u64& blocks, u64& allocations) const {
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(allocator, budgets);
+    blocks = 0;
+    allocations = 0;
+    for (const size_t heap : valid_heaps) {
+        blocks += budgets[heap].statistics.blockBytes;
+        allocations += budgets[heap].statistics.allocationBytes;
+    }
 }
 
 u64 Instance::GetVmaFreeInBlocks() const {
