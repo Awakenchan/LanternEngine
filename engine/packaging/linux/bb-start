@@ -17,6 +17,26 @@ export BB_PREBUILT=1
 export BB_DATA_DIR=${BB_DATA_DIR:-$package}
 export BB_CONFIG=${BB_CONFIG:-$BB_DATA_DIR/lantern.ini}
 [[ -f $BB_CONFIG ]] || cp "$engine/lantern.default.ini" "$BB_CONFIG"
+# RecompLauncher (RECOMPLAUNCHER=1) may write the settings shown on its game page into a new
+# lantern.ini before the first start: the shipped settings it left out are added to it.
+if [[ ${RECOMPLAUNCHER:-} == 1 ]]; then
+    declare -A have=()
+    missing=''
+    while IFS= read -r line || [[ -n $line ]]; do
+        key=${line%%=*}
+        key=${key//[[:space:]]/}
+        if [[ $line == *=* && -n $key ]]; then have[$key]=1; fi
+    done < "$BB_CONFIG"
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        key=${line%%=*}
+        if [[ $line == *=* && -n $key && $key != [\#\;]* && -z ${have[$key]:-} ]]; then missing+=$line$'\n'; fi
+    done < "$engine/lantern.default.ini"
+    if [[ -n $missing ]]; then
+        if [[ -s $BB_CONFIG && -n $(tail -c1 "$BB_CONFIG") ]]; then echo >> "$BB_CONFIG"; fi
+        printf '%s' "$missing" >> "$BB_CONFIG"
+    fi
+fi
 # The shader and pipeline caches in user/cache, as bb-start.exe keeps them on Windows.
 export BB_GPU_USER_DIR=${BB_GPU_USER_DIR:-$BB_DATA_DIR/user}
 mkdir -p "$BB_GPU_USER_DIR"
