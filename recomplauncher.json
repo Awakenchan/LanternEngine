@@ -3,14 +3,17 @@
   "format": 1,
   "name": "Lantern Engine",
   "repo": "Awakenchan/LanternEngine",
-  "game": {
-    "kind": "folder",
-    "label": "Your dumped Bloodborne game folder (CUSA03173) with update 1.09: the one that holds eboot.bin.",
-    "check": { "file": "eboot.bin" }
-  },
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your dumped Bloodborne game folder (CUSA03173) with update 1.09: the one that holds eboot.bin.",
+      "formats": [{ "type": "folder" }],
+      "check": { "file": "eboot.bin", "ids": ["CUSA03173"] }
+    }
+  ],
   "start": {
     "program": ["engine/out/bb-start.exe", "engine/out/bb-start"],
-    "args": ["--game-dir", "{game}"]
+    "args": ["--game-dir", "{input:game}"]
   },
   "config": [
     {
@@ -33,7 +36,7 @@
         { "label": "Windowed", "set": { "fullscreen": "0" } },
         { "label": "Fullscreen", "set": { "fullscreen": "1" } }
       ],
-      "defaults": { "fullscreen": "0" }
+      "defaults": { "fullscreen": "1" }
     },
     {
       "id": "output_res",
@@ -72,7 +75,7 @@
         { "label": "Performance", "set": { "preset": "3" } },
         { "label": "Ultra Performance", "set": { "preset": "4" } }
       ],
-      "defaults": { "preset": "4" }
+      "defaults": { "preset": "1" }
     },
     {
       "id": "skip_intro",
@@ -82,7 +85,7 @@
         { "label": "Play them", "set": { "skip_intro": "0" } },
         { "label": "Skip them", "set": { "skip_intro": "1" } }
       ],
-      "defaults": { "skip_intro": "0" }
+      "defaults": { "skip_intro": "1" }
     },
     {
       "id": "show_fps",
