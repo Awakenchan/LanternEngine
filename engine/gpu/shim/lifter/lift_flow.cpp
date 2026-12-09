@@ -670,20 +670,27 @@ void Lift_::MarkLive(std::vector<u8>& live) {
             mark(i);
         }
     }
+    const auto keep = [&](u32 id) {
+        id = m.Forward(id);
+        if (id == 0 || m.IsConst(id)) {
+            return;
+        }
+        const u32 n = m.NodeOf(id);
+        if (n < nodes.size() && nodes[n].result == id) {
+            mark(n);
+        }
+    };
     while (!stack.empty()) {
         const Node node = nodes[stack.back()];
         stack.pop_back();
+        for (const auto& [merged, value] : lane_keeps) {
+            if (merged == node.result) {
+                keep(value);
+            }
+        }
         for (u32 a = 0; a < node.nargs; ++a) {
-            if (a < 32 && ((node.lits >> a) & 1)) {
-                continue;
-            }
-            const u32 id = m.Forward(args[node.first + a]);
-            if (id == 0 || m.IsConst(id)) {
-                continue;
-            }
-            const u32 n = m.NodeOf(id);
-            if (n < nodes.size() && nodes[n].result == id) {
-                mark(n);
+            if (a >= 32 || ((node.lits >> a) & 1) == 0) {
+                keep(args[node.first + a]);
             }
         }
     }
@@ -692,6 +699,25 @@ void Lift_::MarkLive(std::vector<u8>& live) {
 std::vector<u32> Lift_::Serialize() {
     std::vector<u8> live(nodes.size(), 0);
     MarkLive(live);
+    for (const auto& [reg, id] : user_reads) {
+        const u32 n = m.NodeOf(id);
+        if (reg < 16 && n < nodes.size() && nodes[n].result == id && live[n]) {
+            out.user_values |= 1u << reg;
+        }
+    }
+    for (const auto& [parent, id] : table_reads) {
+        const u32 n = m.NodeOf(id);
+        if (n >= nodes.size() || nodes[n].result != id || !live[n]) {
+            continue;
+        }
+        u32 root = parent;
+        for (u32 depth = 0; root >= UserSgprs && root != NoFlat && depth < UserSgprs; ++depth) {
+            root = FlatParent(root);
+        }
+        if (root + 1 < UserSgprs) {
+            out.table_roots |= 3u << root;
+        }
+    }
     bool exact = !fp_contract();
     std::vector<u32> fn;
     fn.reserve(nodes.size() * 6 + out_blocks.size() * 2);

@@ -4,7 +4,7 @@
     <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../BloodborneLauncher/Core/SaveBackups.cs" Link="SaveBackups.cs" />
-    <Compile Include="../../BloodborneLauncher/Core/SaveGuard.cs" Link="SaveGuard.cs" />
+    <Compile Include="../../LanternLauncher/Core/SaveBackups.cs" Link="SaveBackups.cs" />
+    <Compile Include="../../LanternLauncher/Core/SaveGuard.cs" Link="SaveGuard.cs" />
   </ItemGroup>
 </Project>

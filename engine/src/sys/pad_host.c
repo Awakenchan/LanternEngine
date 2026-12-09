@@ -593,7 +593,7 @@ static void report_guest_heap(void) {
            m.most_in_use / 1048576.0, m.from_system / 1048576.0, m.most_from_system / 1048576.0);
 }
 
-void pad_host_sample(PadData *pad) {
+void pad_host_sample(PadData *pad, int captured) {
     report_guest_heap();
     memset(pad, 0, sizeof(*pad));
     pad->left_x = pad->left_y = pad->right_x = pad->right_y = 128;
@@ -604,7 +604,7 @@ void pad_host_sample(PadData *pad) {
     pad_actions = 0;
     SDL_Gamepad *g = current_gamepad();
     ensure_bindings();
-    if (bbgpu_overlay_captures_input()) return;
+    if (captured) return;
     const bool *keys = SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     if (g) read_gamepad(g, pad);
     pc_layer(pad, keys, g != NULL);

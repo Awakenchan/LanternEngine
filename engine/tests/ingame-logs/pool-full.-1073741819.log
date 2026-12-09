@@ -1,0 +1,7 @@
+Lantern Engine v0.9.43 beta 2, engine lantern-test, 2026-11-19 12:00:00, saves {HOME}\Games\Lantern\user
+Online: configured server profile and automatic game redirect
+Memory: game 4100 MiB in RAM (5200 MiB committed, peak 5300 MiB); PC 9000 of 16000 MiB free, 20000 MiB commit left
+VRAM at start: 3000 of 7000 MiB budget in use; 0 MiB of the game's data evicted so far
+Starting: '{HOME_UPPER}\Games\Lantern\engine\out\bb-probe.exe'
+Runtime: the game's memory pool is full (allocation of 64 MiB refused)
+Guest fault 0xc0000005 at guest+0x123, writing address 0

@@ -43,6 +43,8 @@ std::string host_binding_ini_value(int action);
 std::uint64_t host_bindings_serial();
 
 int host_binding_key(int action);
+
+bool host_bindings_use_key(int scancode);
 int host_binding_mouse(int action);
 
 void host_binding_describe(int action, char* out, std::size_t size);

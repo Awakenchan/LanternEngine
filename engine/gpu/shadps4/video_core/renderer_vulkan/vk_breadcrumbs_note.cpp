@@ -17,10 +17,6 @@ namespace {
 constexpr std::string_view kLogFolder = "logs";
 constexpr std::string_view kUserFolder = "user";
 
-std::filesystem::path FromUtf8(std::string_view text) {
-    return std::filesystem::path(std::u8string(text.begin(), text.end()));
-}
-
 enum class ReadOnce : std::uint8_t { Read, Absent, Failed };
 
 ReadOnce TryRead(const std::filesystem::path& path, Note& note) {
@@ -49,20 +45,21 @@ ReadOnce TryRead(const std::filesystem::path& path, Note& note) {
 
 } // namespace
 
-std::filesystem::path UserFolder(const char* user_dir) {
-    if (user_dir == nullptr || user_dir[0] == '\0') {
+std::filesystem::path UserFolder(const std::filesystem::path& user_dir) {
+    if (user_dir.empty()) {
         return {};
     }
-    std::filesystem::path folder = FromUtf8(user_dir).lexically_normal();
+    std::filesystem::path folder = user_dir.lexically_normal();
     if (!folder.has_filename()) {
         folder = folder.parent_path();
     }
     return folder;
 }
 
-std::filesystem::path NotePath(const char* log_file, const char* user_dir) {
-    if (log_file != nullptr && log_file[0] != '\0') {
-        const std::filesystem::path folder = FromUtf8(log_file).parent_path();
+std::filesystem::path NotePath(const std::filesystem::path& log_file,
+                               const std::filesystem::path& user_dir) {
+    if (!log_file.empty()) {
+        const std::filesystem::path folder = log_file.parent_path();
         if (!folder.empty()) {
             return folder / kNoteName;
         }
@@ -118,7 +115,8 @@ RemoveResult RemoveNote(const std::filesystem::path& path) {
     return error ? RemoveResult::Failed : RemoveResult::Absent;
 }
 
-std::filesystem::path FallbackNotePath(const char* user_dir, const std::filesystem::path& primary) {
+std::filesystem::path FallbackNotePath(const std::filesystem::path& user_dir,
+                                       const std::filesystem::path& primary) {
     const std::filesystem::path user = UserFolder(user_dir);
     if (user.empty()) {
         return {};

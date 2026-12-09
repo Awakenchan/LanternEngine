@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <stop_token>
 #include <thread>
 #include <unordered_map>
@@ -26,11 +27,13 @@ class Instance;
 class ObjectMotion;
 class Scheduler;
 
-class RtShadow {
+class RtShadowCore {
 public:
-    RtShadow(const Instance& instance, Scheduler& scheduler, CameraMotion& camera_motion,
-             const ObjectMotion& object_motion);
-    ~RtShadow();
+    RtShadowCore(const Instance& instance, Scheduler& scheduler, CameraMotion& camera_motion,
+                 const ObjectMotion& object_motion);
+    ~RtShadowCore();
+    RtShadowCore(const RtShadowCore&) = delete;
+    RtShadowCore& operator=(const RtShadowCore&) = delete;
 
     [[nodiscard]] bool Capturing() const noexcept {
         return capturing;
@@ -64,6 +67,7 @@ public:
         bool solid = false;
         bool skinned = false;
         bool alpha = false;
+        bool screen_discard = false;
     };
     u32 PrepareDraw(const Draw& draw);
     [[nodiscard]] u32 LampRayMask() const noexcept;
@@ -114,6 +118,9 @@ private:
     struct Entry {
         Buffer storage;
         Buffer indices;
+        Buffer index_upload;
+        u64 index_offset = 0;
+        u64 index_size = 0;
         Slice storage_slice;
         Slice index_slice;
         u64 storage_offset = 0;
@@ -155,6 +162,7 @@ private:
     };
 
     bool Setup(const ObjectMotion& object_motion);
+    void FollowTuning(bool report);
     bool Make(Buffer& out, vk::DeviceSize size, bool host, VkBufferUsageFlags usage);
     void Free(Buffer& buffer);
     void Destroy(Entry& entry);
@@ -189,7 +197,8 @@ private:
     };
     Made CreateEntry(const Source& source, u8 mask, u64 scene_bytes, u64 at_frame);
     void Settle(const Made& made);
-    bool MakeBounds();
+    bool MakeBounds(bool vram);
+    bool MakeBoxBuffer(Buffer& out, bool host, VkBufferUsageFlags usage);
     u32 BoundsBox(Entry& entry);
     void ReadBounds(u32 slot);
     void PickOffscreen(const std::array<float, 12>& view, const std::array<float, 12>& inv_view,
@@ -284,20 +293,40 @@ private:
     std::vector<const void*> frame_cameras;
     RtRules::CameraSlots camera_slots;
     bool camera_map = true;
+    bool path_sun_option = true;
+    bool path_samples_option = true;
+    bool path_sun_on = false;
     RtRules::NewEntryBudget new_budget;
     std::array<float, 3> eye{};
     bool eye_valid = false;
     RtRules::RetryGate retry;
     bool evict_hold = false;
+    bool area_release = false;
+    RtRules::AreaEntry area_entry;
+    u64 area_freed = 0;
+    u64 area_freed_bytes = 0;
+    u32 area_freed_reports = 0;
     bool keep_previous = true;
     bool rigid = false;
     bool cutout_map = false;
     bool cutout_lamps = false;
+    bool cutout_classify = false;
     bool pool = false;
     bool pool_full = false;
     u64 pool_retry_frame = 0;
     u32 pool_fails = 0, pool_returned = 0;
     void ReturnEmptyChunks();
+    void PublishPool();
+    void FitScratch();
+    bool memory_fit = false;
+    u64 scratch_capacity = 0;
+    u64 scratch_wanted = 0;
+    u64 scratch_peak = 0;
+    u64 scratch_report_peak = 0;
+    u64 scratch_window_frame = 0;
+    u32 positions_capacity = 0;
+    u32 positions_peak = 0;
+    bool scratch_refused = false;
     std::vector<Chunk> as_chunks, index_chunks;
     struct Retired {
         std::mutex mutex;
@@ -316,16 +345,17 @@ private:
     u32 alpha_casters = 0;
     u32 missed = 0;
     u32 tlas_count = 0;
+    u32 instances_used = 0;
     u32 rays = 1;
     u64 scratch_align = 256;
     u64 blas_bytes = 0;
-    u64 blas_limit = 320ull << 20;
+    std::atomic<u64> blas_limit{320ull << 20};
 
     struct Stats {
         u64 draws = 0, camera_draws = 0, not_ortho = 0, no_camera = 0, alpha = 0, unsupported = 0,
             over_budget = 0, instanced = 0, dynamic_draws = 0, strips = 0, frames = 0, instances = 0,
             triangles = 0, shared_builds = 0, merged = 0, cut_characters = 0,
-            built_triangles = 0, evicted = 0;
+            built_triangles = 0, evicted = 0, screen_solid = 0, screen_characters = 0, instance_regions_full = 0;
     } stats;
 
     bool diag = false;
@@ -343,11 +373,14 @@ private:
             cut_casters = 0, cut_camera = 0, pose_refits = 0, pose_still = 0, pose_waited = 0;
     } path_window;
 
+    bool index_vram = false;
     bool persistent = false;
     vk::UniqueDescriptorSetLayout bounds_set;
     vk::UniquePipelineLayout bounds_layout;
     vk::UniquePipeline bounds_pipeline;
     Buffer bounds;
+    Buffer bounds_readback;
+    u32* box_words = nullptr;
     std::array<std::vector<Entry*>, 4> bounds_pending;
     std::vector<Entry*> offscreen;
     std::vector<Entry*> offscreen_candidates;
@@ -393,6 +426,90 @@ private:
     std::condition_variable_any free_wake;
     RtRules::TickQueue<Common::UniqueFunction<void>> free_queue;
     std::jthread free_thread;
+};
+
+class RtShadow {
+public:
+    using Draw = RtShadowCore::Draw;
+    using Inputs = RtShadowCore::Inputs;
+
+    RtShadow(const Instance& instance, Scheduler& scheduler, CameraMotion& camera_motion,
+             const ObjectMotion& object_motion);
+    ~RtShadow();
+    RtShadow(const RtShadow&) = delete;
+    RtShadow& operator=(const RtShadow&) = delete;
+
+    [[nodiscard]] int Unavailable() const noexcept {
+        return unavailable;
+    }
+    [[nodiscard]] bool Available() const noexcept;
+    [[nodiscard]] bool Enable();
+    void Disable();
+    [[nodiscard]] u32 Generation() const noexcept {
+        return generation;
+    }
+
+    [[nodiscard]] bool Capturing() const noexcept {
+        return core && core->Capturing();
+    }
+    [[nodiscard]] bool Wanted() const {
+        return core && core->Wanted();
+    }
+    [[nodiscard]] bool Complete() const {
+        return core && core->Complete();
+    }
+    [[nodiscard]] bool KeepMap() const noexcept {
+        return core && core->KeepMap();
+    }
+    u32 PrepareDraw(const Draw& draw) {
+        return core ? core->PrepareDraw(draw) : 0;
+    }
+    [[nodiscard]] u32 LampRayMask() const noexcept {
+        return core ? core->LampRayMask() : 0xffu;
+    }
+    [[nodiscard]] bool RigidWanted() const noexcept {
+        return core && core->RigidWanted();
+    }
+    [[nodiscard]] u64* CaptureClock() noexcept {
+        return core ? core->CaptureClock() : nullptr;
+    }
+    [[nodiscard]] bool BindAddresses(vk::PipelineLayout layout, u32 mode) {
+        if (!Capturing()) {
+            return false;
+        }
+        core->BindAddresses(layout, mode);
+        return true;
+    }
+    bool PrepareScene() {
+        return core && core->PrepareScene();
+    }
+    [[nodiscard]] vk::AccelerationStructureKHR Scene() const noexcept {
+        return core ? core->Scene() : vk::AccelerationStructureKHR{};
+    }
+    bool Record(const Inputs& inputs) {
+        return core && core->Record(inputs);
+    }
+    void RecordBuilds() {
+        if (core) {
+            core->RecordBuilds();
+        }
+    }
+    void OnFrameEnd() {
+        if (core) {
+            core->OnFrameEnd();
+        }
+    }
+
+private:
+    [[nodiscard]] int FindUnavailable() const;
+
+    const Instance& instance;
+    Scheduler& scheduler;
+    CameraMotion& camera_motion;
+    const ObjectMotion& object_motion;
+    int unavailable = 0;
+    u32 generation = 0;
+    std::unique_ptr<RtShadowCore> core;
 };
 
 }

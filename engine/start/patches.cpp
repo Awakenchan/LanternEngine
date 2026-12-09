@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "patches.h"
+#include "reflection_heaps.h"
 #include "online_rules.h"
 #include "elf.h"
 #include "game_heaps.h"
@@ -379,7 +380,8 @@ game_heaps::Decision DecideHeaps(game_heaps::Inputs in) {
     return d;
 }
 
-Writes HeapWrites(const game_heaps::Decision& d, int chosen_sun, std::uint64_t gx_region_extra) {
+Writes HeapWrites(const game_heaps::Decision& d, int chosen_sun, std::uint64_t gx_region_extra,
+                  std::uint64_t feature_extra) {
     using game_heaps::Outcome;
     if (d.outcome == Outcome::PatchOwnsTable) {
         if (chosen_sun > game_heaps::kSunShadowGame)
@@ -406,14 +408,19 @@ Writes HeapWrites(const game_heaps::Decision& d, int chosen_sun, std::uint64_t g
     if (d.write_private_b)
         out.emplace_back(game_heaps::kGraphicsPrivateBAt, Le<std::uint64_t>(d.sizes.graphics_private_b));
     if (!out.empty())
-        Log("Patches: the game's graphics heaps %llu and %llu MiB (the PS4's %llu and %llu): GX range +%llu MiB, sun "
-            "shadow atlas %llux%llu +%llu MiB; %llu of %llu MiB direct memory",
+        Log("Patches: the game's graphics heaps %llu and %llu MiB (the PS4's %llu and %llu): GX range +%llu MiB, "
+            "reflection pass +%llu MiB, sun shadow atlas %llux%llu +%llu MiB; %llu of %llu MiB direct memory",
             Mib(d.sizes.graphics_private), Mib(d.sizes.graphics_private_b), Mib(game_heaps::kGraphicsPrivatePs4),
             Mib(game_heaps::kGraphicsPrivateBPs4), Mib(d.base == game_heaps::Base::Ps4 ? gx_region_extra : 0),
+            Mib(d.base == game_heaps::Base::Ps4 ? feature_extra : 0),
             (unsigned long long)game_heaps::SunAtlasSide(d.sun_quality),
             (unsigned long long)game_heaps::SunAtlasSide(d.sun_quality),
             Mib(game_heaps::SunShadowExtraBytes(d.sun_quality)), Mib(game_heaps::DirectMemoryNeed(d.sizes)),
             (unsigned long long)PoolFor(d.base));
+    if (!d.fits)
+        Log("Patches: the game's graphics heaps need %llu MiB of direct memory, more than the %llu MiB pool: the game "
+            "cannot make them at the start (BB_DMEM_MB)",
+            Mib(game_heaps::DirectMemoryNeed(d.sizes)), (unsigned long long)PoolFor(d.base));
     return out;
 }
 
@@ -896,20 +903,31 @@ PatchResult CompilePatches(const PatchRequest& request) {
         Log("Patches: scene %dx%d; UI %dx%d", size->w, size->h, ui.w, ui.h);
     }
     bool enlarge_wanted = false;
+    std::uint64_t feature_extra = 0;
     {
-        const bool large_scene = size && std::int64_t(size->w) * size->h > std::int64_t(kOutput.w) * kOutput.h;
-        const bool mod_models = std::strtoull(Env("BB_MOD_MODELS", "0").c_str(), nullptr, 10) > 0;
-        const bool needs = large_scene || mod_models ||
-                           std::find(names.begin(), names.end(), "Model LOD -2 (Highest)") != names.end() ||
-                           std::find(names.begin(), names.end(), "Enable Screen Space Reflections (READ NOTE)") != names.end();
+        const bool ssr_patch =
+            std::find(names.begin(), names.end(), "Enable Screen Space Reflections (READ NOTE)") != names.end();
+        const bool rt_pass = RtReflectionPassAtStart(Setting(settings, "rt_reflections"), Setting(settings, "effect_ray_tracing"),
+                                                     Setting(settings, "effect_path_tracing"), Env("LANTERN_RT_REFLECTIONS"),
+                                                     Env("BB_PATH_TRACING"));
+        const Size scene = size ? *size : kOutput;
+        const game_heaps::Features features{
+            .large_scene = size && std::int64_t(size->w) * size->h > std::int64_t(kOutput.w) * kOutput.h,
+            .mod_models = std::strtoull(Env("BB_MOD_MODELS", "0").c_str(), nullptr, 10) > 0,
+            .highest_lod = std::find(names.begin(), names.end(), "Model LOD -2 (Highest)") != names.end(),
+            .reflection_pass = ssr_patch || rt_pass,
+            .scene_pixels = std::uint64_t(scene.w) * std::uint64_t(scene.h),
+        };
+        const game_heaps::Need need = game_heaps::NeedFor(features);
+        const bool needs = need == game_heaps::Need::Enlarged;
         const std::uint64_t commit = CommitLimitMb();
         const auto dmem = Env("BB_DMEM_MB");
         std::string keep;
         if (Env("BB_GAME_HEAPS", "") == "0")
             keep = "BB_GAME_HEAPS=0";
         else if (!needs && Env("BB_GAME_HEAPS", "") != "1")
-            keep = "a 1080p or smaller scene without highest model detail, screen space reflections or mod models fits "
-                   "them; BB_GAME_HEAPS=1 enlarges them";
+            keep = "a 1080p or smaller scene without highest model detail or mod models fits them; BB_GAME_HEAPS=1 "
+                   "enlarges them";
         else if (dmem && std::strtoull(dmem->c_str(), nullptr, 10) < 9152)
             keep = "BB_DMEM_MB=" + *dmem;
         else if (commit && commit < 16384)
@@ -923,7 +941,16 @@ PatchResult CompilePatches(const PatchRequest& request) {
             }
         }
         if (!keep.empty() && (!needs || refused || Env("BB_GAME_HEAPS", "") == "0")) {
-            Log("Patches: the game's graphics heaps at their PS4 size (%s)", keep.c_str());
+            if (need == game_heaps::Need::ReflectionPass && Env("BB_GAME_HEAPS", "") != "0") {
+                feature_extra = game_heaps::FeatureExtraBytes(features);
+                Log("Patches: the game's graphics heaps sized for its reflection pass (%s at start): +%llu MiB in the "
+                    "first heap for its full-resolution targets at %dx%d, not the enlarged heaps; BB_GAME_HEAPS=1 "
+                    "enlarges them",
+                    ssr_patch ? "the Screen Space Reflections patch" : "ray traced reflections", Mib(feature_extra),
+                    scene.w, scene.h);
+            } else {
+                Log("Patches: the game's graphics heaps at their PS4 size (%s)", keep.c_str());
+            }
         } else {
             enlarge_wanted = true;
         }
@@ -1004,9 +1031,10 @@ PatchResult CompilePatches(const PatchRequest& request) {
                                                         .table_written_by_patch = table_written_by_patch,
                                                         .enlarge_wanted = enlarge_wanted,
                                                         .gx_region_extra = gx_region_extra,
-                                                        .sun_quality = sun});
+                                                        .sun_quality = sun,
+                                                        .feature_extra = feature_extra});
         result.heap_patch = heaps.heap_patch;
-        const Writes heap_writes = HeapWrites(heaps, sun, gx_region_extra);
+        const Writes heap_writes = HeapWrites(heaps, sun, gx_region_extra, feature_extra);
         writes.insert(writes.end(), heap_writes.begin(), heap_writes.end());
     }
     Bytes blob;

@@ -1,0 +1,915 @@
+case off
+set discord_status 6f6666
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 -1 52 12480 9
+started 1795089600
+look none
+case off-empty
+set discord_status 
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 -1 52 12480 9
+started 1795089600
+look none
+case lantern-no-game
+set discord_status 6c616e7465726e
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e343320626574612032
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game none
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Hunting in Yharnam","state":"v0.9.43 beta 2","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Hunting in Yharnam","state":"v0.9.43 beta 2","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case lantern-central
+set discord_status 6c616e7465726e
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 -1 52 12480 9
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"In Central Yharnam","state":"Level 52 \u2022 12,480 Blood Echoes \u2022 Insight 9","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"In Central Yharnam","state":"Level 52 \u2022 12,480 Blood Echoes \u2022 Insight 9","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case lantern-boss
+set discord_status 6c616e7465726e
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 271000 30 1234567 3
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Fighting Father Gascoigne","state":"Level 30 \u2022 1,234,567 Blood Echoes \u2022 Insight 3","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Fighting Father Gascoigne","state":"Level 30 \u2022 1,234,567 Blood Echoes \u2022 Insight 3","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case lantern-unknown-boss
+set discord_status 6c616e7465726e
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 15000000 123 1 0 0
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Fighting a boss","state":"Level 1 \u2022 0 Blood Echoes \u2022 Insight 0","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Fighting a boss","state":"Level 1 \u2022 0 Blood Echoes \u2022 Insight 0","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case lantern-workshop
+set discord_status 6c616e7465726e
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 15010000 -1 999 999999999 99
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"In Abandoned Old Workshop","state":"Level 999 \u2022 999,999,999 Blood Echoes \u2022 Insight 99","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"In Abandoned Old Workshop","state":"Level 999 \u2022 999,999,999 Blood Echoes \u2022 Insight 99","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case lantern-upper-ward
+set discord_status 6c616e7465726e
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18020000 -1 70 0 0
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"In Upper Cathedral Ward","state":"Level 70 \u2022 0 Blood Echoes \u2022 Insight 0","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"In Upper Cathedral Ward","state":"Level 70 \u2022 0 Blood Echoes \u2022 Insight 0","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case lantern-no-area
+set discord_status 6c616e7465726e
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 28000000 -1 5 100 1
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Hunting in Yharnam","state":"Level 5 \u2022 100 Blood Echoes \u2022 Insight 1","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Hunting in Yharnam","state":"Level 5 \u2022 100 Blood Echoes \u2022 Insight 1","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case lantern-place-off
+set discord_status 6c616e7465726e
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 30
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 271000 30 1234567 3
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Hunting in Yharnam","state":"Level 30 \u2022 1,234,567 Blood Echoes \u2022 Insight 3","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Hunting in Yharnam","state":"Level 30 \u2022 1,234,567 Blood Echoes \u2022 Insight 3","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case lantern-stats-off
+set discord_status 6c616e7465726e
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 30
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 271000 30 1234567 3
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Fighting Father Gascoigne","state":"v0.9.43","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Fighting Father Gascoigne","state":"v0.9.43","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case lantern-german
+set discord_status 6c616e7465726e
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3436
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 271000 30 1234567 3
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Fighting Father Gascoigne","state":"Level 30 \u2022 1.234.567 Blood Echoes \u2022 Insight 3","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Fighting Father Gascoigne","state":"Level 30 \u2022 1.234.567 Blood Echoes \u2022 Insight 3","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case lantern-french
+set discord_status 6c616e7465726e
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 38323339
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 271000 30 1234567 3
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Fighting Father Gascoigne","state":"Level 30 \u2022 1\u202F234\u202F567 Blood Echoes \u2022 Insight 3","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Fighting Father Gascoigne","state":"Level 30 \u2022 1\u202F234\u202F567 Blood Echoes \u2022 Insight 3","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case lantern-swiss
+set discord_status 6c616e7465726e
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 38323137
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 271000 30 1234567 3
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Fighting Father Gascoigne","state":"Level 30 \u2022 1\u2019234\u2019567 Blood Echoes \u2022 Insight 3","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Fighting Father Gascoigne","state":"Level 30 \u2022 1\u2019234\u2019567 Blood Echoes \u2022 Insight 3","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case custom-full
+set discord_status 637573746f6d
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 7b424f53537d20696e207b617265617d206f6e207b56657273696f6e7d
+set discord_state 4c76207b6c6576656c7d2c207b6563686f65737d206563686f65732c207b696e73696768747d20696e7369676874
+set discord_picture 75726c
+set discord_image_url 2068747470733a2f2f6578616d706c652e636f6d2f68756e7465722e706e6720
+set discord_image_text 5468652068756e7420f09f8c99
+set discord_badge_url 68747470733a2f2f6578616d706c652e636f6d2f62616467652e706e67
+set discord_badge_text 7b696e73696768747d20696e7369676874
+set discord_button1_label 4c616e7465726e20456e67696e6520646f776e6c6f61647320616e64207468652068656c70207061676573
+set discord_button1_url 68747470733a2f2f6177616b656e6368616e2e6769746875622e696f2f4c616e7465726e456e67696e652f
+set discord_button2_label 4a6f696e
+set discord_button2_url 68747470733a2f2f646973636f72642e67672f6578616d706c65
+set discord_timer 30
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 271000 30 1234567 3
+started 1795089600
+activity {"assets":{"large_image":"https://example.com/hunter.png","large_text":"The hunt \uD83C\uDF19","small_image":"https://example.com/badge.png","small_text":"3 insight"},"details":"Father Gascoigne in Central Yharnam on v0.9.43","state":"Lv 30, 1,234,567 echoes, 3 insight","buttons":[{"label":"Lantern Engine downloads and the","url":"https://awakenchan.github.io/LanternEngine/"},{"label":"Join","url":"https://discord.gg/example"}]}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://example.com/hunter.png","large_text":"The hunt \uD83C\uDF19","small_image":"https://example.com/badge.png","small_text":"3 insight"},"details":"Father Gascoigne in Central Yharnam on v0.9.43","state":"Lv 30, 1,234,567 echoes, 3 insight","buttons":[{"label":"Lantern Engine downloads and the","url":"https://awakenchan.github.io/LanternEngine/"},{"label":"Join","url":"https://discord.gg/example"}]}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case custom-own-app
+set discord_status 637573746f6d
+set discord_app 6f776e
+set discord_app_id 2031323334353637383930313233343536373820
+set discord_app_name 4d792048756e74
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 -1 52 12480 9
+started 1795089600
+activity {"assets":{"large_text":"Lantern Engine"},"details":"In Central Yharnam","state":"Level 52 \u2022 12,480 Blood Echoes \u2022 Insight 9","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_text":"Lantern Engine"},"details":"In Central Yharnam","state":"Level 52 \u2022 12,480 Blood Echoes \u2022 Insight 9","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000280000007b2276223a312c22636c69656e745f6964223a22313233343536373839303132333435363738227d
+case custom-own-app-unnamed
+set discord_status 637573746f6d
+set discord_app 6f776e
+set discord_app_id 313233343536373839303132333435
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 75726c
+set discord_image_url 68747470733a2f2f6578616d706c652e636f6d2f612e706e67
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 -1 52 12480 9
+started 1795089600
+activity {"assets":{"large_image":"https://example.com/a.png","large_text":"Lantern Engine"},"details":"In Central Yharnam","state":"Level 52 \u2022 12,480 Blood Echoes \u2022 Insight 9","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://example.com/a.png","large_text":"Lantern Engine"},"details":"In Central Yharnam","state":"Level 52 \u2022 12,480 Blood Echoes \u2022 Insight 9","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000250000007b2276223a312c22636c69656e745f6964223a22313233343536373839303132333435227d
+case custom-own-app-bad-id
+set discord_status 637573746f6d
+set discord_app 6f776e
+set discord_app_id 3132333435616263
+set discord_app_name 4e6f7065
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 -1 52 12480 9
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"In Central Yharnam","state":"Level 52 \u2022 12,480 Blood Echoes \u2022 Insight 9","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"In Central Yharnam","state":"Level 52 \u2022 12,480 Blood Echoes \u2022 Insight 9","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case custom-bloodborne-app
+set discord_status 637573746f6d
+set discord_app 626c6f6f64626f726e65
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 -1 52 12480 9
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"In Central Yharnam","state":"Level 52 \u2022 12,480 Blood Echoes \u2022 Insight 9","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"In Central Yharnam","state":"Level 52 \u2022 12,480 Blood Echoes \u2022 Insight 9","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case custom-bad-links
+set discord_status 637573746f6d
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 75726c
+set discord_image_url 687474703a2f2f6578616d706c652e636f6d2f612e706e67
+set discord_image_text 
+set discord_badge_url 68747470733a2f2f
+set discord_badge_text 756e75736564
+set discord_button1_label 
+set discord_button1_url 68747470733a2f2f6578616d706c652e636f6d
+set discord_button2_label 426164
+set discord_button2_url 6e6f74616c696e6b
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 -1 52 12480 9
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"In Central Yharnam","state":"Level 52 \u2022 12,480 Blood Echoes \u2022 Insight 9","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"In Central Yharnam","state":"Level 52 \u2022 12,480 Blood Echoes \u2022 Insight 9","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case custom-uppercase-https
+set discord_status 637573746f6d
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 
+set discord_state 
+set discord_picture 75726c
+set discord_image_url 48545450533a2f2f4578616d706c652e636f6d3a383434332f782e706e673f613d3126623d3c323e
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 506f7274
+set discord_button1_url 68747470733a2f2f75736572406578616d706c652e636f6d3a3434332f7061746823746f70
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 -1 52 12480 9
+started 1795089600
+activity {"assets":{"large_image":"HTTPS://Example.com:8443/x.png?a=1\u0026b=\u003C2\u003E","large_text":"Lantern Engine"},"details":"In Central Yharnam","state":"Level 52 \u2022 12,480 Blood Echoes \u2022 Insight 9","timestamps":{"start":1795089600},"buttons":[{"label":"Port","url":"https://user@example.com:443/path#top"}]}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"HTTPS://Example.com:8443/x.png?a=1\u0026b=\u003C2\u003E","large_text":"Lantern Engine"},"details":"In Central Yharnam","state":"Level 52 \u2022 12,480 Blood Echoes \u2022 Insight 9","timestamps":{"start":1795089600},"buttons":[{"label":"Port","url":"https://user@example.com:443/path#top"}]}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case custom-escapes
+set discord_status 637573746f6d
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 51756f74652022206261636b205c20746162200920616d702026206c74203c206774203e2061706f73202720706c7573202b207469636b206020636166c3a920e6bca2e5ad97
+set discord_state 78
+set discord_picture 
+set discord_image_url 
+set discord_image_text 41
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 -1 52 12480 9
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png"},"details":"Quote \u0022 back \\ tab \t amp \u0026 lt \u003C gt \u003E apos \u0027 plus \u002B tick \u0060 caf\u00E9 \u6F22\u5B57","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png"},"details":"Quote \u0022 back \\ tab \t amp \u0026 lt \u003C gt \u003E apos \u0027 plus \u002B tick \u0060 caf\u00E9 \u6F22\u5B57","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case custom-long
+set discord_status 637573746f6d
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161f09f8c997461696c
+set discord_state 62626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262
+set discord_picture 
+set discord_image_url 
+set discord_image_text 6363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 -1 52 12480 9
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},"details":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\uFFFD","state":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},"details":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\uFFFD","state":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case custom-no-game
+set discord_status 637573746f6d
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 7b617265617d7b626f73737d
+set discord_state 5b7b6c6576656c7d5d5b7b6563686f65737d5d5b7b696e73696768747d5d
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game none
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"state":"[][][]","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"state":"[][][]","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case custom-place-off
+set discord_status 637573746f6d
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 6174207b617265617d207673207b626f73737d
+set discord_state 
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 30
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 271000 30 1234567 3
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"at  vs ","state":"Level 30 \u2022 1,234,567 Blood Echoes \u2022 Insight 3","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"at  vs ","state":"Level 30 \u2022 1,234,567 Blood Echoes \u2022 Insight 3","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case custom-blank-lines
+set discord_status 637573746f6d
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 202020
+set discord_state 2020
+set discord_picture 
+set discord_image_url 
+set discord_image_text 20
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76302e392e3433
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game 18010000 271000 30 1234567 3
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Fighting Father Gascoigne","state":"Level 30 \u2022 1,234,567 Blood Echoes \u2022 Insight 3","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"Fighting Father Gascoigne","state":"Level 30 \u2022 1,234,567 Blood Echoes \u2022 Insight 3","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+case custom-version-text
+set discord_status 637573746f6d
+set discord_app 
+set discord_app_id 
+set discord_app_name 
+set discord_details 7b76657273696f6e7d7b56455253494f4e7d
+set discord_state 7b76657273696f7d
+set discord_picture 
+set discord_image_url 
+set discord_image_text 
+set discord_badge_url 
+set discord_badge_text 
+set discord_button1_label 
+set discord_button1_url 
+set discord_button2_label 
+set discord_button2_url 
+set discord_timer 31
+set discord_game_place 31
+set discord_game_stats 31
+set trophy_notifications 31
+set trophy_sound 31
+set trophy_volume 3730
+set trophy_position 746f702d7269676874
+set trophy_sound_file 
+set launcher_label 76312e302e3020626574612037
+set launcher_number_group 3434
+set launcher_language 656e
+set trophy_icons 
+set trophy_sound_wav 
+game none
+started 1795089600
+activity {"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"v1.0.0 beta 7v1.0.0 beta 7","state":"{versio}","timestamps":{"start":1795089600}}
+payload {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":{"assets":{"large_image":"https://awakenchan.github.io/LanternEngine/lantern-logo.png","large_text":"Lantern Engine"},"details":"v1.0.0 beta 7v1.0.0 beta 7","state":"{versio}","timestamps":{"start":1795089600}}},"nonce":"00000000-0000-4000-8000-000000000000"}
+frame 00000000290000007b2276223a312c22636c69656e745f6964223a2231353631383336353732333634353035303839227d
+clear {"cmd":"SET_ACTIVITY","args":{"pid":4242,"activity":null},"nonce":"00000000-0000-4000-8000-000000000000"}

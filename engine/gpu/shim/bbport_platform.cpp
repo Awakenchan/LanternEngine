@@ -11,6 +11,7 @@
 #include <psapi.h>
 #include "bbport_platform.h"
 #include "bbport_threads.h"
+#include "engine/ram_census.h"
 
 namespace BbPlatform {
 
@@ -56,7 +57,7 @@ bool GetMemory(Memory& out) {
     return true;
 }
 
-bool GetMemoryBreakdown(MemoryBreakdown& out) {
+bool GetMemoryBreakdown(MemoryBreakdown& out, const PoolCensusInput* pool) {
     std::vector<ULONG_PTR> buffer(1 << 20);
     for (int attempt = 0; attempt < 4; ++attempt) {
         if (QueryWorkingSet(GetCurrentProcess(), buffer.data(), DWORD(buffer.size() * sizeof(ULONG_PTR)))) break;
@@ -75,6 +76,12 @@ bool GetMemoryBreakdown(MemoryBreakdown& out) {
     }
     std::sort(pages.begin(), pages.end());
     constexpr std::uint64_t kGameMin = 0x1000000000ull, kGameMax = 0x1000000000ull * 16;
+    const bool census = pool && pool->backing && pool->bytes;
+    BbEngine::RamCensus::PoolPages pool_pages(census ? pool->bytes : 0);
+    BbEngine::RamCensus::Tally tally;
+    const std::uint64_t backing_lo = census ? std::uint64_t(reinterpret_cast<std::uintptr_t>(pool->backing)) : 0;
+    const std::uint64_t backing_hi = backing_lo + (census ? pool->bytes : 0);
+    std::uint64_t direct_at = 0, direct_end = 0, direct_phys = 0;
     MEMORY_BASIC_INFORMATION region{};
     std::uint64_t region_end = 0;
     for (const std::uint64_t page : pages) {
@@ -85,8 +92,67 @@ bool GetMemoryBreakdown(MemoryBreakdown& out) {
         if (region.Type == MEM_IMAGE) out.images += 4096;
         else if (region.Type == MEM_MAPPED) (page >= kGameMin && page < kGameMax ? out.game_pool : out.mapped) += 4096;
         else out.priv += 4096;
+        if (!census || region.Type != MEM_MAPPED) continue;
+        if (page >= backing_lo && page < backing_hi) {
+            out.backing_ws += 4096;
+            BbEngine::RamCensus::AddWorkingSetPage(pool_pages, tally, page - backing_lo);
+            continue;
+        }
+        if (!(page >= direct_at && page < direct_end)) {
+            std::uint64_t phys = 0;
+            std::uintptr_t end = 0;
+            if (pool->phys_of && pool->phys_of(std::uintptr_t(page), &phys, &end) && end > page) {
+                direct_at = page;
+                direct_end = end;
+                direct_phys = phys;
+            } else {
+                direct_at = direct_end = 0;
+            }
+        }
+        const std::uint64_t phys = direct_phys + (page - direct_at);
+        if (page >= direct_at && page < direct_end && phys < pool->bytes) {
+            BbEngine::RamCensus::AddWorkingSetPage(pool_pages, tally, phys);
+        } else if (page >= kGameMin && page < kGameMax) {
+            out.game_other_ws += 4096;
+        }
     }
     out.shared = shared;
+    if (census) {
+        for (std::size_t i = 0; i < pool->pinned; ++i) {
+            BbEngine::RamCensus::AddPinned(pool_pages, tally, pool->pinned_phys[i], pool->pinned_size[i]);
+        }
+        BbEngine::RamCensus::Finish(pool_pages, tally);
+        out.pool_counted = true;
+        out.pool_ws_seen = tally.seen_ws;
+        out.pool_ws_once = tally.once_ws;
+        out.pool_twice = BbEngine::RamCensus::Twice(tally);
+        out.pool_pinned = tally.pinned;
+        out.pool_pinned_outside = tally.pinned_outside_ws;
+        out.pool_ram = tally.once_total;
+    }
+    constexpr std::uint64_t kBigRegion = std::uint64_t(64) << 20;
+    for (std::uint64_t at = 0x10000; at < 0x800000000000ull;) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &info, sizeof info) || !info.RegionSize) break;
+        const std::uint64_t base = std::uint64_t(info.BaseAddress), size = info.RegionSize;
+        if (info.State == MEM_RESERVE) {
+            out.reserved += size;
+        } else if (info.State == MEM_COMMIT && info.Type == MEM_PRIVATE) {
+            out.priv_commit += size;
+            if (base >= kGameMin && base < kGameMax) out.priv_commit_game += size;
+            if (size >= kBigRegion) {
+                ++out.big_regions;
+                out.big_bytes += size;
+            }
+            if (size > out.largest) {
+                out.largest = size;
+                out.largest_at = base;
+            }
+        } else if (info.State == MEM_COMMIT && info.Type == MEM_MAPPED) {
+            out.mapped_commit += size;
+        }
+        at = base + size;
+    }
     return true;
 }
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "camera_timing.h"
+#include "camera_timing_rules.h"
 #include "hook_entries.h"
 #include "engine_hooks.h"
 #include "engine_state.h"
@@ -18,7 +19,6 @@ namespace {
 enum class Take { Rate, Rates, Step, Swap, Restore };
 
 constexpr std::size_t kFrameTime = 0x535a908;
-constexpr float kGameStep = 1.0f / 30.0f;
 
 constexpr const auto& kChase = HookEntries::kCameraTimingChase;
 constexpr const auto& kFollow = HookEntries::kCameraTimingFollow;
@@ -29,6 +29,7 @@ constexpr const auto& kPitchBack = HookEntries::kCameraTimingPitchBack;
 constexpr const auto& kFocus = HookEntries::kCameraTimingFocus;
 constexpr const auto& kPitch = HookEntries::kCameraTimingPitch;
 constexpr const auto& kPitchLimit = HookEntries::kCameraTimingPitchLimit;
+constexpr const auto& kWanted = HookEntries::kCameraTimingWanted;
 
 struct Site {
     std::size_t offset;
@@ -48,18 +49,20 @@ constexpr Site kSites[] = {
     {0x143e7ef, kFocus, Take::Rates, 1, 0},
     {0x143f97e, kPitch, Take::Step, 0, 0x23c},
     {0x143fa9f, kPitchLimit, Take::Step, 1, 0x23c},
+    {0x143bc9b, kWanted, Take::Rate, 0, 0},
 };
 constexpr std::size_t kCount = std::size(kSites);
 
 std::uint8_t* g_image = nullptr;
 float g_kept = 0.0f;
 
+std::atomic<bool> g_live{true};
+bool g_installed = false;
+
 float ForFrame(float rate) {
-    if (!(rate > 0.0f) || rate >= 1.0f) return rate;
     float frame;
     std::memcpy(&frame, g_image + kFrameTime, sizeof frame);
-    if (!(frame > 0.0f) || frame >= kGameStep) return rate;
-    return 1.0f - std::pow(1.0f - rate, frame / kGameStep);
+    return CameraTimingRules::Applied(g_live.load(std::memory_order_relaxed), rate, frame);
 }
 
 template <std::size_t N> GUEST_ABI std::int64_t Apply(std::uint64_t, std::uint64_t* saved) noexcept {
@@ -104,7 +107,13 @@ bool Install(std::uint8_t* image, std::size_t size) {
         host_log("Camera timing off: the camera code could not be written (%s)", Describe(result));
         return false;
     }
-    host_log("Camera timing: on, the camera's smoothing follows the frame time");
+    g_installed = true;
+    host_log("Camera timing: on, the camera's smoothing and the wanted point's chase follow the frame time; Insert menu, "
+             "FPS counter: Camera keeps 30 FPS feel switches it during the run");
     return true;
 }
+
+bool Installed() { return g_installed; }
+
+std::atomic<bool>& Live() { return g_live; }
 }

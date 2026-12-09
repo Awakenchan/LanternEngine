@@ -433,6 +433,23 @@ static void facts(void) {
     EXPECT(alloc(0, (int64_t)pool, 3 * PAGE, 0, 0, &a) == 0);
     x = NULL;
     EXPECT(map(&x, 3 * PAGE, 3, 0, a, 0) == 0);
+    memset(x, 0x5a, 3 * PAGE);
+    EXPECT(unmap(x, 3 * PAGE) == 0 && release((uint64_t)a + PAGE, PAGE) == 0);
+    EXPECT(alloc(0, (int64_t)pool, PAGE, 0, 0, &b) == 0 && b == a + (int64_t)PAGE);
+    x = NULL;
+    EXPECT(map(&x, 3 * PAGE, 3, 0, a, 0) == 0);
+    EXPECT(((volatile unsigned char *)x)[0] == 0x5a && ((volatile unsigned char *)x)[3 * PAGE - 1] == 0x5a);
+    EXPECT(((volatile unsigned char *)x)[PAGE] == 0 && ((volatile unsigned char *)x)[2 * PAGE - 1] == 0);
+    EXPECT(unmap(x, 3 * PAGE) == 0 && release((uint64_t)a, 3 * PAGE) == 0);
+    EXPECT(alloc(0, (int64_t)pool, 3 * PAGE, 0, 0, &a) == 0);
+    x = NULL;
+    EXPECT(map(&x, 3 * PAGE, 3, 0, a, 0) == 0);
+    for (uint64_t at = 0; at < 3 * PAGE; at += PAGE / 2) EXPECT(((volatile unsigned char *)x)[at] == 0);
+    EXPECT(unmap(x, 3 * PAGE) == 0 && release((uint64_t)a, 3 * PAGE) == 0);
+
+    EXPECT(alloc(0, (int64_t)pool, 3 * PAGE, 0, 0, &a) == 0);
+    x = NULL;
+    EXPECT(map(&x, 3 * PAGE, 3, 0, a, 0) == 0);
     EXPECT(protect((char *)x + 0x100, PAGE, 1) == 0);
     EXPECT(query_prot(x, &first, &last, &prot) == 0 && prot == 1 && first == x && last == (char *)x + 2 * PAGE);
     EXPECT(query_prot((char *)x + 2 * PAGE, &first, &last, &prot) == 0 && prot == 3 && first == (char *)x + 2 * PAGE && last == (char *)x + 3 * PAGE);

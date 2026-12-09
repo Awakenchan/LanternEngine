@@ -25,6 +25,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/texture_cache/texture_cache.h"
+#include "video_core/renderer_vulkan/vk_vram_owners.h"
 
 namespace Vulkan {
 
@@ -152,6 +153,7 @@ HdrNative::HdrNative(const Instance& instance_, Scheduler& scheduler_,
     const VkResult result = vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci,
                                             &buffer, &state.allocation, nullptr);
     ASSERT_MSG(result == VK_SUCCESS, "HDR native: exposure buffer allocation failed");
+    Vulkan::VramOwners::Note(BbEngine::VramOwners::Owner::Presenter, instance.GetAllocator(), state.allocation);
     state.buffer = vk::Buffer{buffer};
     state.size = StateSize;
 }
@@ -166,7 +168,7 @@ HdrNative::~HdrNative() {
     }
     for (Buffer* buffer : {&partials, &state}) {
         if (buffer->buffer) {
-            vmaDestroyBuffer(instance.GetAllocator(), buffer->buffer, buffer->allocation);
+            Vulkan::VramOwners::DestroyBuffer(instance.GetAllocator(), buffer->buffer, buffer->allocation);
         }
     }
 }
@@ -361,7 +363,7 @@ void HdrNative::EnsurePartials(u32 groups) {
     }
     if (partials.buffer) {
         scheduler.DeferOperation([allocator = instance.GetAllocator(), old = partials] {
-            vmaDestroyBuffer(allocator, old.buffer, old.allocation);
+            Vulkan::VramOwners::DestroyBuffer(allocator, old.buffer, old.allocation);
         });
     }
     const VkBufferCreateInfo buffer_ci{
@@ -374,6 +376,7 @@ void HdrNative::EnsurePartials(u32 groups) {
     const VkResult result = vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci,
                                             &buffer, &partials.allocation, nullptr);
     ASSERT_MSG(result == VK_SUCCESS, "HDR native: statistics buffer allocation failed");
+    Vulkan::VramOwners::Note(BbEngine::VramOwners::Owner::Presenter, instance.GetAllocator(), partials.allocation);
     partials.buffer = vk::Buffer{buffer};
     partials.size = size;
 }

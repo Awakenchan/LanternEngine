@@ -8,6 +8,6 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../BloodborneLauncher/Core/Trophies.cs" Link="Trophies.cs" />
+    <Compile Include="../../LanternLauncher/Core/Trophies.cs" Link="Trophies.cs" />
   </ItemGroup>
 </Project>

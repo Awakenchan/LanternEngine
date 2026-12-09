@@ -21,6 +21,8 @@
 
 namespace Vulkan {
 
+constexpr u64 kDepthCopyAlignment = 16;
+
 static vk::ImageType ConvertImageType(AmdGpu::ImageType type) noexcept {
     switch (type) {
     case AmdGpu::ImageType::Color1D:
@@ -402,8 +404,7 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
 }
 
-void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
-                                  const VideoCore::Buffer* buffer, u64 offset) {
+void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst) {
     const u32 num_mips = std::min(src->info.resources.levels, dst->info.resources.levels);
     SetBackingSamples(dst, dst->info.num_samples, false);
     SetBackingSamples(src, src->info.num_samples);
@@ -416,7 +417,7 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
             continue;
         }
         vk::BufferImageCopy download{
-            .bufferOffset = offset,
+            .bufferOffset = 0,
             .imageSubresource{
                 .aspectMask = src->aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
                 .mipLevel = mip,
@@ -436,8 +437,14 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
     if (regions.empty()) {
         return;
     }
-    ASSERT(copy_size <= 128_MB && offset <= buffer->SizeBytes() &&
-           copy_size <= buffer->SizeBytes() - offset);
+    const auto staging =
+        staging_pool.Request(copy_size, VideoCore::MemoryType::DeviceLocal, kDepthCopyAlignment);
+    const VideoCore::Buffer* buffer = staging.buffer;
+    const u64 offset = staging.offset;
+    for (auto& [download, upload] : regions) {
+        download.bufferOffset = offset;
+        upload.bufferOffset = offset;
+    }
 
     scheduler.EndRendering();
 
@@ -539,11 +546,7 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
             src->info.props.is_depth == dst->info.props.is_depth) {
             CopyImage(src, dst);
         } else {
-            // Perform depth from/to color copy using the intermediate copy buffer.
-            static constexpr size_t COPY_BUFFER_SIZE = 128_MB;
-            const auto copy_ref =
-                staging_pool.Request(COPY_BUFFER_SIZE, VideoCore::MemoryType::DeviceLocal);
-            CopyImageWithBuffer(src, dst, copy_ref.buffer, copy_ref.offset);
+            CopyImageWithBuffer(src, dst);
         }
     } else if (src->info.num_samples == 1 && dst->info.num_samples > 1 &&
                dst->info.props.is_depth) {
@@ -791,6 +794,7 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
         new_backing->state.pl_stage = dst_stage;
     }
 
+    BbEngine::GxTextureViews::Moved(image->view_entry);
     backing = new_backing;
     ++image->write_seq; // other contents from here on (BB_IMAGE_TILE_MEMO)
 }

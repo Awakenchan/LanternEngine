@@ -94,9 +94,18 @@ void OtherVersionServer(int port, int protocol, std::atomic<bool>& ready) {
     at.sin_family = AF_INET;
     at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     at.sin_port = htons(static_cast<std::uint16_t>(port));
-    ::bind(listener, reinterpret_cast<sockaddr*>(&at), sizeof at);
-    ::listen(listener, 1);
+#ifndef _WIN32
+    const int reuse = 1;
+    ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
+#endif
+    const bool open = ::bind(listener, reinterpret_cast<sockaddr*>(&at), sizeof at) == 0 && ::listen(listener, 1) == 0;
     ready = true;
+    if (!open) {
+        std::printf("FAIL: the other-version server could not open port %d\n", port);
+        ++failures;
+        CloseRaw(listener);
+        return;
+    }
     const RawSock peer = ::accept(listener, nullptr, nullptr);
     std::string head;
     char buffer[1024];

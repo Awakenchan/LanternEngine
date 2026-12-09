@@ -112,6 +112,11 @@ public:
 
     void SetHDR(bool hdr);
 
+    bool PresentChoiceChanged() const;
+    void FollowPresentChoice();
+    bool HdrChoiceChanged() const;
+    void FollowHdrChoice();
+
     bool GetHDR() const {
         return needs_hdr;
     }
@@ -221,8 +226,10 @@ private:
     // bbport: HDR output (GetHdrFormat, IsHdrOutput).
     vk::SurfaceFormatKHR hdr_format{vk::Format::eUndefined, vk::ColorSpaceKHR::eSrgbNonlinear};
     bool hdr_output = false;
+    bool hdr_wanted = false;
     bool hdr_unavailable_logged = false;
     bool full_screen_exclusive = false; ///< VK_EXT_full_screen_exclusive: DISALLOWED chained
+    int present_choice = -1;
     PresentPolicy::State policy;
     std::unique_ptr<FsrFrameGen> fsr_fg;
     std::atomic<bool> fsr_fg_swapchain{false};

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "bbport_toggles.h"
+#include "engine/gx_texture_bind.h"
 #include <atomic>
 #include <cstdio>
 #include <mutex>
@@ -19,6 +20,7 @@
 #include "video_core/texture_cache/image.h"
 
 #include <vk_mem_alloc.h>
+#include "video_core/renderer_vulkan/vk_vram_owners.h"
 
 namespace VideoCore {
 
@@ -119,14 +121,14 @@ static vk::FormatFeatureFlags2 FormatFeatureFlags(const vk::ImageUsageFlags usag
 UniqueImage::~UniqueImage() {
     if (image) {
         BbStats::vk_image_bytes.fetch_sub(size_bytes, std::memory_order_relaxed);
-        vmaDestroyImage(allocator, image, allocation);
+        Vulkan::VramOwners::DestroyImage(allocator, image, allocation);
     }
 }
 
 void UniqueImage::Destroy() {
     if (image) {
         BbStats::vk_image_bytes.fetch_sub(size_bytes, std::memory_order_relaxed);
-        vmaDestroyImage(allocator, image, allocation);
+        Vulkan::VramOwners::DestroyImage(allocator, image, allocation);
         image = vk::Image{};
         allocation = {};
     }
@@ -184,10 +186,19 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
                         vk::to_string(vk::Result{result}).c_str());
         }
     }
+    if (result != VK_SUCCESS) {
+        Vulkan::Breadcrumbs::PrintVram("out of memory");
+    }
     ASSERT_MSG(result == VK_SUCCESS, "Failed allocating image with error {}",
                vk::to_string(vk::Result{result}));
     image = vk::Image{unsafe_image};
     size_bytes = alloc_info.size;
+    Vulkan::VramOwners::Note(BbEngine::VramOwners::FromScopeOr(
+                                 image_ci.usage & (vk::ImageUsageFlagBits::eColorAttachment |
+                                                   vk::ImageUsageFlagBits::eDepthStencilAttachment)
+                                     ? BbEngine::VramOwners::Owner::Targets
+                                     : BbEngine::VramOwners::Owner::Textures),
+                             allocator, allocation);
     BbStats::vk_image_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
 }
 
@@ -316,6 +327,9 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                         std::optional<SubresourceRange> subres_range) {
     auto& last_state = backing->state;
     auto& subresource_states = backing->subresource_states;
+    const std::size_t barriers_before = barriers.size();
+    const std::size_t states_before = subresource_states.size();
+    const State last_before = last_state;
 
     const bool needs_partial_transition =
         subres_range &&
@@ -427,6 +441,14 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
     last_state.layout = dst_layout;
     last_state.access_mask = dst_mask;
     last_state.pl_stage = dst_stage;
+    const bool last_same = last_before.layout == last_state.layout &&
+                           last_before.access_mask == last_state.access_mask &&
+                           last_before.pl_stage == last_state.pl_stage;
+    if (BbEngine::GxTextureBind::StateMoved(barriers_before, barriers.size(), states_before,
+                                            subresource_states.size(), last_same)) {
+        ++layout_version;
+        BbEngine::GxTextureViews::Moved(view_entry);
+    }
 }
 
 } // namespace VideoCore

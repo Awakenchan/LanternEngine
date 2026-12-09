@@ -48,7 +48,7 @@ enum class Mutant : u8 {
     None, CoverageIgnoresVertexShader, CountOnlyNeedsCapture, RouteAtCompare, RouteWhenDisabled, SampleEveryDraw,
     OverlayIgnoresMask, OverlaySkipsLast, RestoreForward, GroupSkipsLastByte, JudgeIgnoresPipeline, MissingRecordIsSame,
     MissingRegisterIsDifference, SuspectMissesUnchecked, CompareAfterDisable, FeedWithWhole, MarksAfterDisable,
-    DisabledDropsPrepared, kCount
+    DisabledDropsPrepared, StandInIsDifference, StandInWhenReady, SkippedFollowsDisable, SkippedCompared, SkippedNeedsUse, kCount
 };
 inline Mutant selected_mutant = Mutant::None;
 inline bool Mutated(Mutant mutant) {
@@ -179,6 +179,17 @@ inline Outcome Judge(bool record_key, bool register_key, u32 groups, bool same_p
     if (Mutated(Mutant::JudgeIgnoresPipeline)) return Outcome::Same;
 #endif
     return same_pipeline ? Outcome::Same : Outcome::PipelineDiffers;
+}
+
+template <class Pipeline>
+inline bool SameChoice(const Pipeline* used, const Pipeline* by_key, bool by_key_compiling, const Pipeline* stand_in) {
+    if (used == by_key) return true;
+    bool standing_in = by_key_compiling && used != nullptr && used == stand_in;
+#ifdef LANTERN_GX_STAGE_A_MUTANTS
+    if (Mutated(Mutant::StandInIsDifference)) standing_in = false;
+    if (Mutated(Mutant::StandInWhenReady)) standing_in = used != nullptr && used == stand_in;
+#endif
+    return standing_in;
 }
 
 inline bool IsDifference(Outcome outcome) {
@@ -323,6 +334,36 @@ struct Chooser {
     u64 covered_seen = 0;
 };
 
+inline bool SkippedByRecord(bool body_skipped, Mode mode, Left left) {
+    bool use = mode == Mode::Use;
+#ifdef LANTERN_GX_STAGE_A_MUTANTS
+    if (Mutated(Mutant::SkippedNeedsUse)) use = true;
+#endif
+    return body_skipped && left == Left::Covered && use;
+}
+
+inline bool SkippedCompares(bool body_skipped, bool decided) {
+#ifdef LANTERN_GX_STAGE_A_MUTANTS
+    if (Mutated(Mutant::SkippedCompared)) return decided;
+#endif
+    return decided && !body_skipped;
+}
+
+inline Route SkippedRoute(bool body_skipped, Route decided) {
+#ifdef LANTERN_GX_STAGE_A_MUTANTS
+    if (Mutated(Mutant::SkippedFollowsDisable)) return decided;
+#endif
+    return body_skipped ? Route::Record : decided;
+}
+
+template <typename State> bool BodySkipped(const State* state) {
+    if constexpr (requires { state->body_skipped; }) {
+        return state && state->body_skipped;
+    } else {
+        return false;
+    }
+}
+
 template <typename Port, typename Prepared>
 auto Choose(Port& port, Chooser& chooser, Mode mode, Prepared prepared, u64 record, bool indexed) {
     Counts& counts = chooser.counts;
@@ -331,8 +372,9 @@ auto Choose(Port& port, Chooser& chooser, Mode mode, Prepared prepared, u64 reco
     Count(counts, left);
     if (mode == Mode::Off) return port.Registers(prepared, record);
     const bool disabled = port.Disabled();
-    const bool compare = ShouldCompare(mode, left, chooser.covered_seen, disabled);
-    const Route route = RouteOf(mode, left, disabled);
+    const bool body_skipped = SkippedByRecord(BodySkipped(state), mode, left);
+    const bool compare = SkippedCompares(body_skipped, ShouldCompare(mode, left, chooser.covered_seen, disabled));
+    const Route route = SkippedRoute(body_skipped, RouteOf(mode, left, disabled));
     if (left == Left::Covered) {
         ++chooser.covered_seen;
         if (mode == Mode::Use && disabled) ++counts.after_disable;

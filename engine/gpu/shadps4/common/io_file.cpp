@@ -190,6 +190,7 @@ int IOFile::Open(const fs::path& path, FileAccessMode mode, FileType type, FileS
         result = _wfopen_s(&file, path.c_str(), AccessModeToWStr(mode, type));
     }
 #else
+    (void)flag;
     file = std::fopen(path.c_str(), AccessModeToStr(mode, type));
     result = errno;
 #endif

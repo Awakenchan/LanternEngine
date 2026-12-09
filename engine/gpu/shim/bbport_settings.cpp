@@ -9,6 +9,7 @@
 #include "bbport_menu_i18n.h"
 #include "dlss_rules.h"
 #include "input/ini_bindings.h"
+#include "input/menu_key.h"
 
 #include <algorithm>
 #include <atomic>
@@ -89,10 +90,23 @@ int CheatChoice(const std::string& key, const std::string& value, const int (&ch
     return choices[0];
 }
 
+struct MenuKeyStore {
+    std::mutex mutex;
+    std::string name{BbMenuKey::kDefaultName};
+    std::atomic<std::uint32_t> serial{0};
+};
+
+MenuKeyStore& MenuKeyStored() {
+    static MenuKeyStore store;
+    return store;
+}
+
 void Set(Values& v, const std::string& key, const std::string& value) {
     const float f = float(std::atof(value.c_str()));
     const int i = std::atoi(value.c_str());
-    if (key == "menu_language") {
+    if (key == "menu_key") {
+        SetMenuKeyName(value);
+    } else if (key == "menu_language") {
         if (value == "zh" || value == "zh-CN" || value == "zh_CN") {
             v.menu_language = MenuLanguage::ChineseSimplified;
             return;
@@ -141,6 +155,22 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.render_scale = Clamp(std::isfinite(f) && f > 0.0f ? f : 1.3f, RenderScaleMin, RenderScaleMax);
     } else if (key == "mip_bias") {
         v.mip_bias = Clamp(std::isfinite(f) ? f : 0.0f, MipBiasMin, MipBiasMax);
+    } else if (key == "aniso") {
+        v.aniso = std::clamp(i, 0, AnisoDefault);
+    } else if (key == "volumetric_steady") {
+        v.volumetric_steady = i != 0;
+    } else if (key == "point_fog_steady") {
+        v.point_fog_steady = i != 0;
+    } else if (key == "upscaler_no_blur") {
+        v.upscaler_no_blur = std::clamp(i, 0, 2);
+    } else if (key == "background_fps") {
+        v.background_fps = std::clamp(i, 0, BackgroundFpsMax);
+    } else if (key == "low_latency") {
+        v.low_latency = i != 0;
+    } else if (key == "present_mode") {
+        for (int m = 0; m < PresentChoiceCount; ++m) {
+            if (value == PresentModeNames[m]) v.present_mode = m;
+        }
     } else if (key == "upscale_before_post") {
         v.upscale_before_post = i != 0;
     } else if (key == "dlss_jitter_fade") {
@@ -212,6 +242,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.show_fps_cpu = i != 0;
     } else if (key == "show_fps_gpu") {
         v.show_fps_gpu = i != 0;
+    } else if (key == "show_fps_vram") {
+        v.show_fps_vram = i != 0;
+    } else if (key == "show_fps_clock") {
+        v.show_fps_clock = i != 0;
     } else if (key == "compile_note") {
         v.show_compile_note = i != 0;
     } else if (key == "fps_position") {
@@ -312,6 +346,12 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.camera_distance_scale = Clamp(std::isfinite(f) ? f : 1.0f, 0.5f, 1.5f);
     } else if (key == "camera_height_scale") {
         v.camera_height_scale = Clamp(std::isfinite(f) ? f : 1.0f, 0.5f, 1.5f);
+    } else if (key == "rt_reflections") {
+        v.rt_reflections = i != 0;
+    } else if (key == "rt_reflections_sun") {
+        v.rt_reflections_sun = i != 0;
+    } else if (key == "rt_path_quality") {
+        v.rt_path_quality = PathQuality(i);
     } else if (key == "graphics_controls") {
         v.graphics_controls=i!=0;
     } else if (key == "graphics_vignette") {
@@ -960,6 +1000,27 @@ void SetValue(const std::string& key, const std::string& value) {
     Set(Get(), key, value);
 }
 
+std::string MenuKeyName() {
+    MenuKeyStore& store = MenuKeyStored();
+    const std::scoped_lock lock{store.mutex};
+    return store.name;
+}
+
+void SetMenuKeyName(std::string_view name) {
+    std::string text = BbMenuKey::Stored(name);
+    MenuKeyStore& store = MenuKeyStored();
+    {
+        const std::scoped_lock lock{store.mutex};
+        if (store.name == text) return;
+        store.name = std::move(text);
+    }
+    store.serial.fetch_add(1, std::memory_order_release);
+}
+
+std::uint32_t MenuKeySerial() {
+    return MenuKeyStored().serial.load(std::memory_order_acquire);
+}
+
 std::string SavedValue(const char* key, const char* fallback) {
     std::optional<std::string> found;
     const SettingsFileText file = ReadSettingsFile(Path());
@@ -971,8 +1032,104 @@ std::string SavedValue(const char* key, const char* fallback) {
     return found.value_or(fallback);
 }
 
+std::vector<std::pair<std::string, std::string>> SavedValues() {
+    std::vector<std::pair<std::string, std::string>> values;
+    const SettingsFileText file = ReadSettingsFile(Path());
+    ForEachSetting(file.text, [&](std::string_view name, std::string_view value) {
+        values.emplace_back(std::string(name), std::string(value));
+    });
+    return values;
+}
+
+namespace {
+
+const char* EnvText(const char* name) {
+    const char* value = std::getenv(name);
+    return value && value[0] ? value : nullptr;
+}
+
+std::mutex g_env_held_mutex;
+std::map<std::string, std::string, std::less<>> g_env_held;
+
+std::string IntText(int value) {
+    return std::to_string(value);
+}
+
+void ResetEngineSwitches(Values& v) {
+    v.aniso = AnisoDefault;
+    v.volumetric_steady = true;
+    v.point_fog_steady = true;
+    v.upscaler_no_blur = 0;
+    v.background_fps = BackgroundFpsDefault;
+    v.low_latency = false;
+    v.present_mode = PresentMailbox;
+    v.rt_scene_mb = RtSceneMbDefault;
+    v.rt_shadow_rays = 1;
+    v.rt_new_budget_us = RtNewBudgetUsDefault;
+}
+
+void ApplyEngineSwitchEnv(Values& v) {
+    const std::scoped_lock held_lock{g_env_held_mutex};
+    g_env_held.clear();
+    const auto hold = [](const char* key, std::string value) { g_env_held.insert_or_assign(key, std::move(value)); };
+    if (const char* aniso = std::getenv("BB_ANISO")) {
+        v.aniso = std::atoi(aniso);
+        hold("aniso", IntText(v.aniso));
+    }
+    if (const char* steady = std::getenv("BB_VOLUMETRIC_STEADY")) {
+        v.volumetric_steady = steady[0] != '0';
+        hold("volumetric_steady", v.volumetric_steady ? "1" : "0");
+    }
+    if (const char* fog = std::getenv("BB_POINT_FOG_STEADY")) {
+        v.point_fog_steady = fog[0] != '0';
+        hold("point_fog_steady", v.point_fog_steady ? "1" : "0");
+    }
+    if (const char* no_blur = EnvText("BB_UPSCALER_NO_BLUR")) {
+        v.upscaler_no_blur = std::clamp(std::atoi(no_blur), 0, 2);
+        hold("upscaler_no_blur", IntText(v.upscaler_no_blur));
+    }
+    if (const char* background = EnvText("BB_BACKGROUND_FPS")) {
+        v.background_fps = std::clamp(std::atoi(background), 0, BackgroundFpsMax);
+        hold("background_fps", IntText(v.background_fps));
+    }
+    if (const char* reflections = EnvText("LANTERN_RT_REFLECTIONS")) {
+        v.rt_reflections = reflections[0] != '0';
+        hold("rt_reflections", v.rt_reflections ? "1" : "0");
+    }
+    if (const char* reflection_sun = EnvText("LANTERN_RT_REFLECTIONS_SUN")) {
+        v.rt_reflections_sun = reflection_sun[0] != '0';
+        hold("rt_reflections_sun", v.rt_reflections_sun ? "1" : "0");
+    }
+    if (const char* quality = EnvText("LANTERN_RT_PATH_QUALITY")) {
+        v.rt_path_quality = PathQuality(std::atoi(quality));
+        hold("rt_path_quality", IntText(v.rt_path_quality));
+    }
+    if (const char* low_latency = std::getenv("BB_LOW_LATENCY")) {
+        v.low_latency = low_latency[0] == '1';
+        hold("low_latency", v.low_latency ? "1" : "0");
+    }
+    if (const char* present = EnvText("BB_PRESENT_MODE")) {
+        for (int m = 0; m < PresentChoiceCount; ++m) {
+            if (std::strcmp(present, PresentModeNames[m]) == 0) {
+                v.present_mode = m;
+                hold("present_mode", PresentModeNames[m]);
+            }
+        }
+    }
+    const char* scene = EnvText("LANTERN_RT_SCENE_MB");
+    v.rt_scene_mb = scene ? int(std::clamp(std::strtoul(scene, nullptr, 10), 64ul, 4096ul)) : RtSceneMbDefault;
+    const char* rays = EnvText("LANTERN_RT_SHADOW_RAYS");
+    v.rt_shadow_rays = rays ? int(std::clamp(std::strtoul(rays, nullptr, 10), 1ul, 16ul)) : 1;
+    const char* budget = EnvText("LANTERN_RT_NEW_BUDGET");
+    v.rt_new_budget_us = budget ? std::clamp(std::atoi(budget), 0, RtNewBudgetUsMax) : RtNewBudgetUsDefault;
+}
+
+}
+
 void Load() {
     auto& v = Get();
+    ResetEngineSwitches(v);
+    SetMenuKeyName(BbMenuKey::kDefaultName);
     for (int e = 0; e < EffectCount; ++e) {
         v.effects[e] = Effects[e].default_on;
     }
@@ -1026,6 +1183,7 @@ void Load() {
     if (std::getenv("BB_HDR_PEAK")) {
         v.hdr_peak_auto = false;
     }
+    ApplyEngineSwitchEnv(v);
     v.startup_preset = v.preset;
     v.startup_render_scale = v.render_scale;
     v.startup_frame_gen = v.frame_gen;
@@ -1035,13 +1193,20 @@ void Load() {
     v.startup_shadow_resolution = v.graphics_shadow_resolution;
     v.startup_local_shadow_resolution = v.graphics_local_shadow_resolution;
     v.startup_object_motion = v.object_motion;
+    v.startup_rt_reflections = v.rt_reflections;
     for (int e = 0; e < EffectCount; ++e) {
         v.startup_effects[e] = v.effects[e];
+    }
+    if (const char* value = std::getenv("BB_PATH_TRACING"); value && std::strcmp(value, "0") == 0) {
+        v.path_tracing_blocked = true;
+        v.startup_effects[EffectPathTracing] = false;
+        std::printf("Path tracing: off for this run (BB_PATH_TRACING=0)\n");
     }
     v.startup_model_lod = v.model_lod;
     v.startup_output_res = v.output_res;
     v.startup_live_resolution = v.live_resolution;
     v.startup_hdr = v.hdr;
+    v.startup_upscale_before_post = v.upscale_before_post;
     v.startup_optiscaler = {v.optiscaler_compat, v.optiscaler_ngx_lock, v.optiscaler_clean_thread,
                             v.optiscaler_sync_submit};
     LoadBaseline(file);
@@ -1102,7 +1267,53 @@ bool ResolutionNeedsRestart() {
         (v.preset != v.startup_preset || v.output_res != v.startup_output_res ||
          (v.preset == PresetCustom && v.render_scale != v.startup_render_scale) ||
          (v.upscaler == UpscalerOff) != (v.startup_upscaler == UpscalerOff) ||
-         (v.upscaler == UpscalerTaa) != (v.startup_upscaler == UpscalerTaa));
+         (v.upscaler == UpscalerTaa) != (v.startup_upscaler == UpscalerTaa) ||
+         v.upscale_before_post != v.startup_upscale_before_post);
+}
+
+std::uint64_t RestartRows(bool optiscaler_loaded) {
+    const auto& v = Get();
+    std::uint64_t rows = 0;
+    const auto mark = [&rows](int row, bool needed) {
+        if (needed) rows |= RestartBit(row);
+    };
+    mark(RestartModelDetail, v.model_lod != v.startup_model_lod);
+    mark(RestartCharacterMotion, v.object_motion != v.startup_object_motion);
+    mark(RestartLiveResolution, v.live_resolution != v.startup_live_resolution);
+    mark(RestartHdr, HdrNeedsRestart(v.hdr, v.startup_hdr, v.hdr_live_blocked));
+    mark(RestartMotionBlurQuality, v.graphics_motion_blur_quality != v.startup_motion_blur_quality);
+    mark(RestartAoQuality, v.graphics_ao_quality != v.startup_ao_quality);
+    mark(RestartSunShadowResolution, v.graphics_shadow_resolution != v.startup_shadow_resolution);
+    mark(RestartLampShadowResolution, v.graphics_local_shadow_resolution != v.startup_local_shadow_resolution);
+    mark(RestartFrameGen, FrameGenNeedsRestart(v.frame_gen, v.startup_frame_gen, v.fsr_fg_running));
+    mark(RestartResolution, ResolutionNeedsRestart());
+    mark(RestartOptiScaler, optiscaler_loaded && (v.optiscaler_compat != v.startup_optiscaler.compat ||
+                                                  v.optiscaler_ngx_lock != v.startup_optiscaler.ngx_lock ||
+                                                  v.optiscaler_clean_thread != v.startup_optiscaler.clean_thread ||
+                                                  v.optiscaler_sync_submit != v.startup_optiscaler.sync_submit));
+    mark(RestartRtReflections, RtReflectionsNeedRestart(v.rt_reflections, v.effects[EffectRayTracing].load(std::memory_order_relaxed) || v.effects[EffectPathTracing].load(std::memory_order_relaxed),
+                                                        v.reflection_pass_at_start.load(std::memory_order_relaxed),
+                                                        v.startup_rt_reflections && RayScene(v.startup_effects)));
+    for (int e = 0; e < EffectCount; ++e) {
+        mark(RestartEffectBit + e, EffectChangeNeedsRestart(e, v.effects[e], v.startup_effects[e],
+                                                            v.ray_unavailable.load(std::memory_order_relaxed)));
+    }
+    return rows;
+}
+
+std::string RestartRowList(std::uint64_t rows) {
+    std::string list;
+    const auto add = [&list](const char* label, const char* label_ru) {
+        if (!list.empty()) list += ", ";
+        list += MenuText(label, label_ru);
+    };
+    for (int row = 0; row < RestartRowCount; ++row) {
+        if (rows & RestartBit(row)) add(RestartRowNames[row].label, RestartRowNames[row].label_ru);
+    }
+    for (int e = 0; e < EffectCount; ++e) {
+        if (rows & RestartBit(RestartEffectBit + e)) add(Effects[e].label, Effects[e].label_ru);
+    }
+    return list;
 }
 
 namespace {
@@ -1118,6 +1329,7 @@ KeyList CurrentKeys() {
     };
     const auto flag = [](bool value) { return std::string(value ? "1" : "0"); };
     put("menu_language", MenuLanguageCodes[int(v.menu_language.load())]);
+    put("menu_key", MenuKeyName());
     put("upscaler", UpscalerName(v.upscaler));
     put("preset", std::to_string(v.preset.load()));
     put("frame_gen", FrameGenNames[std::clamp(v.frame_gen.load(), 0, FrameGenCount - 1)]);
@@ -1158,6 +1370,8 @@ KeyList CurrentKeys() {
     put("show_fps_upscaler", flag(v.show_fps_upscaler));
     put("show_fps_cpu", flag(v.show_fps_cpu));
     put("show_fps_gpu", flag(v.show_fps_gpu));
+    put("show_fps_vram", flag(v.show_fps_vram));
+    put("show_fps_clock", flag(v.show_fps_clock));
     put("compile_note", flag(v.show_compile_note));
     const auto colour = [](unsigned rgb) {
         char text[8];
@@ -1179,6 +1393,23 @@ KeyList CurrentKeys() {
     put("dlss_auto_exposure", flag(v.dlss_auto_exposure));
     put("dlss_jitter_fade", flag(v.dlss_jitter_fade));
     put("upscale_before_post", flag(v.upscale_before_post));
+    const auto engine_switch = [&](const char* key, std::string value) {
+        const std::scoped_lock held_lock{g_env_held_mutex};
+        const auto held = g_env_held.find(key);
+        if (held != g_env_held.end() && held->second == value) return;
+        if (held != g_env_held.end()) g_env_held.erase(held);
+        put(key, std::move(value));
+    };
+    engine_switch("aniso", IntText(v.aniso));
+    engine_switch("volumetric_steady", flag(v.volumetric_steady));
+    engine_switch("point_fog_steady", flag(v.point_fog_steady));
+    engine_switch("upscaler_no_blur", IntText(v.upscaler_no_blur));
+    engine_switch("background_fps", IntText(v.background_fps));
+    engine_switch("low_latency", flag(v.low_latency));
+    engine_switch("rt_reflections", flag(v.rt_reflections));
+    engine_switch("rt_reflections_sun", flag(v.rt_reflections_sun));
+    engine_switch("rt_path_quality", IntText(PathQuality(v.rt_path_quality.load())));
+    engine_switch("present_mode", PresentModeNames[std::clamp(v.present_mode.load(), 0, PresentChoiceCount - 1)]);
     put("optiscaler_compat", flag(v.optiscaler_compat));
     put("optiscaler_ngx_lock", flag(v.optiscaler_ngx_lock));
     put("optiscaler_clean_thread", flag(v.optiscaler_clean_thread));

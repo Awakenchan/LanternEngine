@@ -17,6 +17,7 @@
 #include <thread>
 #include <unistd.h>
 #include "bbport_toggles.h"
+#include "common/path_util.h"
 #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include <vector>
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -403,14 +404,16 @@ void MatchStuckDraws(u64 address) {
 }
 
 vk::Device fault_device{};
+const Instance* memory_instance = nullptr;
 
 void Init(const Instance& instance) {
+    memory_instance = &instance;
     if (instance.IsDeviceFaultSupported()) {
         fault_device = instance.GetDevice();
     }
     MarkerArming& a = marker_arming;
-    const char* user_dir = std::getenv("BB_GPU_USER_DIR");
-    a.note = Arming::NotePath(std::getenv("BB_LOG_FILE"), user_dir);
+    const std::filesystem::path user_dir = Common::FS::EnvPath("BB_GPU_USER_DIR");
+    a.note = Arming::NotePath(Common::FS::EnvPath("BB_LOG_FILE"), user_dir);
     a.fallback = Arming::FallbackNotePath(user_dir, a.note);
     const auto start =
         Arming::Start(Arming::ParseOverride(std::getenv("BB_BREADCRUMBS")), a.note, a.fallback);
@@ -510,7 +513,7 @@ const char* KindName(Kind kind) {
     return "?";
 }
 
-void PrintEntry(const Stream& stream, u64 id, const char* label) {
+void PrintEntry(const Stream& stream, u64 id, const char* label, bool started) {
     const Entry& entry = stream.ring[id & (RingSize - 1)];
     if (entry.id != id) {
         std::printf("    #%llu %s: no longer kept\n", (unsigned long long)id, label);
@@ -545,9 +548,11 @@ void PrintEntry(const Stream& stream, u64 id, const char* label) {
     case Kind::DispatchIndirect: {
         std::printf(" cs %016llx, arguments at %#llx", (unsigned long long)c.hash[0],
                     (unsigned long long)c.address);
-        if (c.args_slot < ArgSlots) {
+        if (c.args_slot < ArgSlots && started) {
             const volatile u32* read = args + c.args_slot * 4;
             std::printf(" (the GPU read %ux%ux%u groups)", read[0], read[1], read[2]);
+        } else if (c.args_slot < ArgSlots) {
+            std::printf(" (not started: its argument copy did not run)");
         }
         std::printf(c.count[0] ? ", in place" : ", a copy");
         u32 now[3]{};
@@ -690,6 +695,18 @@ bool DeviceLost() noexcept {
     return device_lost.load(std::memory_order_acquire);
 }
 
+void PrintVram(const char* when) {
+    if (!memory_instance || !memory_instance->CanReportMemoryUsage()) {
+        return;
+    }
+    std::printf("VRAM at %s: %llu of %llu MiB budget in use; %llu MiB of the game's data evicted "
+                "so far\n",
+                when, (unsigned long long)(memory_instance->GetDeviceMemoryUsage() >> 20),
+                (unsigned long long)(memory_instance->GetDeviceMemoryBudgetNow() >> 20),
+                (unsigned long long)(BbStats::vram_evicted_bytes.load(std::memory_order_relaxed) >> 20));
+    std::fflush(stdout);
+}
+
 void ReportDeviceLost(const char* where) {
     device_lost.store(true, std::memory_order_release);
     static std::atomic_flag reported = ATOMIC_FLAG_INIT;
@@ -717,6 +734,7 @@ void ReportDeviceLost(const char* where) {
                         BbStats::range_bytes[i].load() / 1e6);
         }
     }
+    PrintVram("device lost");
     ReportDeviceFault();
     if (const auto& opti = OptiScaler::Detect(); opti.loaded) {
         std::printf("Device lost with OptiScaler loaded (as %s, compatibility mode %s): it hooks "
@@ -862,8 +880,8 @@ void Report(const char* title, const char* where) {
             std::printf(", the GPU finished #%llu but did not start #%llu: stuck in the work "
                         "recorded between them (copies, clears, barriers) or before it\n",
                         (unsigned long long)id, (unsigned long long)(id + 1));
-            PrintEntry(stream, id, "finished");
-            PrintEntry(stream, id + 1, "next");
+            PrintEntry(stream, id, "finished", true);
+            PrintEntry(stream, id + 1, "next", false);
             if (const auto draw = ReadDraw(s, id + 1)) {
                 PrintDrawResources(id + 1, draw);
                 if (const u32 slot = num_stuck.fetch_add(1); slot < stuck_draws.size()) {
@@ -874,9 +892,9 @@ void Report(const char* title, const char* where) {
             std::printf(", the GPU started #%llu and did not finish it (%llu noted after it)\n",
                         (unsigned long long)id, (unsigned long long)(last - id));
             if (id > 1) {
-                PrintEntry(stream, id - 1, "finished");
+                PrintEntry(stream, id - 1, "finished", true);
             }
-            PrintEntry(stream, id, "STUCK");
+            PrintEntry(stream, id, "STUCK", true);
             PrintDrawResources(id, ReadDraw(s, id));
             if (const u32 slot = num_stuck.fetch_add(1); slot < stuck_draws.size()) {
                 stuck_draws[slot] = {s, id};
@@ -892,7 +910,7 @@ void Report(const char* title, const char* where) {
         // beside the stuck one; Ebrietas' reports never showed it); a finished one printed it as
         // "next".
         for (u64 next = id + ((value & 1) ? 2 : 1); next <= std::min(last, id + 4); ++next) {
-            PrintEntry(stream, next, "later");
+            PrintEntry(stream, next, "later", false);
         }
     }
     std::fflush(stdout);

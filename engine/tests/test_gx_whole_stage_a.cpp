@@ -63,6 +63,18 @@ void TestRoute() {
     Check(A::RouteOf(A::Mode::Off, A::Left::Covered, false) == A::Route::Registers, "=0 uses the register path");
 }
 
+void TestSkippedBody() {
+    const bool skipped = A::SkippedByRecord(true, A::Mode::Use, A::Left::Covered);
+    Check(skipped, "a covered draw whose flushes were skipped is a skipped draw at =1");
+    Check(!A::SkippedByRecord(true, A::Mode::Compare, A::Left::Covered), "at =2 nothing is skipped");
+    Check(!A::SkippedByRecord(true, A::Mode::Use, A::Left::NoPayload), "an uncovered draw is not a skipped draw");
+    const A::Route after_disable = A::SkippedRoute(skipped, A::RouteOf(A::Mode::Use, A::Left::Covered, true));
+    Check(after_disable == A::Route::Record, "a skipped draw in flight after a disable still routes by record");
+    Check(A::SkippedRoute(false, A::RouteOf(A::Mode::Use, A::Left::Covered, true)) == A::Route::Registers, "other draws follow the disable");
+    Check(!A::SkippedCompares(skipped, A::ShouldCompare(A::Mode::Use, A::Left::Covered, 0, false)), "a skipped draw is never compared with registers");
+    Check(A::SkippedCompares(false, A::ShouldCompare(A::Mode::Use, A::Left::Covered, 0, false)), "other draws keep their sampled compare");
+}
+
 void TestSample() {
     Check(A::ShouldCompare(A::Mode::Compare, A::Left::Covered, 7, false), "=2 compares every covered draw");
     Check(!A::ShouldCompare(A::Mode::Compare, A::Left::NoRecord, 0, false), "=2 does not compare uncovered draws");
@@ -292,6 +304,17 @@ void TestJudge() {
     Check(!A::IsChecked(A::Outcome::RegisterKeyMissing) && A::IsChecked(A::Outcome::Same), "checked class");
 }
 
+void TestStandIn() {
+    const int capture = 0, plain = 0, other = 0;
+    Check(A::SameChoice(&capture, &capture, false, &plain), "the key's own pipeline is the same choice");
+    Check(A::SameChoice(&plain, &capture, true, &plain),
+          "the plain stand-in of a capture pipeline still compiling is what the key chooses for now");
+    Check(!A::SameChoice(&plain, &capture, false, &plain), "once the capture pipeline is ready its stand-in is another pipeline");
+    Check(!A::SameChoice(&other, &capture, true, &plain), "a pipeline that is not the stand-in differs while compiling too");
+    Check(!A::SameChoice<int>(nullptr, &capture, true, nullptr), "no pipeline is never the stand-in");
+    Check(!A::SameChoice<int>(&capture, &other, false, nullptr), "another key's pipeline differs");
+}
+
 void TestCounts() {
     A::Counts c;
     A::Count(c, A::Left::Covered);
@@ -348,12 +371,14 @@ int RunSuite() {
     g_failed = 0;
     TestCoverage();
     TestRoute();
+    TestSkippedBody();
     TestSample();
     TestWiring();
     TestOverlay();
     TestOverlayRecord();
     TestGroups();
     TestJudge();
+    TestStandIn();
     TestCounts();
     TestSuspect();
     TestLine();

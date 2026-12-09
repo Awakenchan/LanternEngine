@@ -20,6 +20,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <csignal>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -41,6 +42,8 @@ namespace {
 using Sock = SOCKET;
 constexpr Sock kBad = INVALID_SOCKET;
 void CloseSock(Sock s) { closesocket(s); }
+constexpr int kSendFlags = 0;
+void QuietBrokenPipes() {}
 bool WouldBlock() {
     const int e = WSAGetLastError();
     return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS;
@@ -55,6 +58,8 @@ constexpr Sock kBad = -1;
 void CloseSock(Sock s) { close(s); }
 bool WouldBlock() { return errno == EWOULDBLOCK || errno == EAGAIN || errno == EINPROGRESS; }
 void NonBlocking(Sock s) { fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK); }
+constexpr int kSendFlags = MSG_NOSIGNAL;
+void QuietBrokenPipes() { std::signal(SIGPIPE, SIG_IGN); }
 #endif
 
 using Clock = std::chrono::steady_clock;
@@ -217,7 +222,7 @@ struct WebSocket::Impl {
             if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) closed = true;
             return 0;
         }
-        const int n = static_cast<int>(::send(sock, reinterpret_cast<const char*>(data), size, 0));
+        const int n = static_cast<int>(::send(sock, reinterpret_cast<const char*>(data), size, kSendFlags));
         if (n > 0) return n;
         if (!WouldBlock()) closed = true;
         return 0;
@@ -296,6 +301,7 @@ bool WebSocket::Connect(const std::string& text, int timeout_s, std::string& err
         httplib::tls::load_system_certs(impl_->ctx);
         SSL_CTX_set_verify(impl_->ctx, SSL_VERIFY_PEER, nullptr);
         SSL_CTX_set_mode(impl_->ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+        QuietBrokenPipes();
         impl_->ssl = SSL_new(impl_->ctx);
         SSL_set_tlsext_host_name(impl_->ssl, url.host.c_str());
         SSL_set1_host(impl_->ssl, url.host.c_str());

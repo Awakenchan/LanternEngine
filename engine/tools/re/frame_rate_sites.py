@@ -25,6 +25,7 @@ EFFECT_SECOND_STEP = 0x4d27c4c
 HIGH_STEPS = (0xf383ca, 0x4d29170)
 EFFECT_STEP = 0x1cbdb42
 EFFECT_PREFIX = bytes.fromhex('c7857cffffff')
+CHARACTER_STEP_LOAD = bytes.fromhex('c5fa1083e0000000c5fa11857cffffff')
 COUNT_SIXTH = 0x1929676
 COUNT_THIRD = 0x192c405
 THREE_VECTOR = 0x4cf6420
@@ -33,7 +34,20 @@ THREE = 0x4d27fe0
 EASE_DISTANCE = 0x4d25e68
 EASE_CHASE = 0x4d25e94
 STEP_CONTEXT_VTABLE = 0x56efd40
-HELD_AT_TARGET = (0x4c88688, 0x4d26c9c, 0x4d270e4, 0x4d28418, 0x1bf9b74)
+HELD_AT_TARGET = (0x4d26c9c, 0x4d270e4, 0x1bf9b74)
+GAME_STEPS = (0x4c88688, 0x4cadc08, 0x4cadd28, 0x4d27720, 0x4d28418)
+MOMENTUM = (0x4d0b5b0, 0x1e4abca, 'c5f85905de09ec02', 0.95)
+PER_SECOND = ((0x4d02f10, 0x1c60cc3, 'c5f8590545220a03', 4), (0x4d02f70, 0x1c61281, 'c5f85905e71c0a03', 4),
+              (0x4d25840, 0x16ab623, 'c5fa590d15a26703', 1))
+TARGET_RING_OVERFLOW = (0x16ab6cf, 'c5f25e0d69a16703')
+KEPT_SHARES = ((0x4d26334, 0x1914c4d, 'c5fa5905df164103', 0.8, 'WallBlocked'),
+               (0x4d26338, 0x1914c77, 'c5fa5905b9164103', 1.2, 'WallFree'))
+AMOUNTS = ((0x4d25940, 0x16dc848, 'c5fa5805f0906403', -1 / 30, 'AiGcTick'),
+           (0x4d280ac, 0x1d3251e, 'c5fa5805865bff02', 0.05, 'FadeIn'),
+           (0x4d280c0, 0x1d3259b, 'c5fa58051d5bff02', -0.05, 'FadeOut'),
+           (0x4d2979c, 0x25d6ae2, 'c5fa101db22c7502', 1 / 60, 'YebisFrame'))
+REMOTE_RATES = ((0x4d26440, 0x1923a12, 'c5fa5905262a4003'), (0x4d26478, 0x1925982, 'c5e2591dee0a4003'),
+                (0x4d275e8, 0x1c0f15e, 'c5f2590d82841103'))
 
 
 def lists(path, names=LISTS):
@@ -105,7 +119,9 @@ def sites(eboot, found):
     for address in sorted(common):
         if eboot.read(address, 4) != ONE_THIRTIETH:
             raise SystemExit(f'{address:#x}: not 1/30 in the eboot')
-        if address in HELD_AT_TARGET:
+        if address in GAME_STEPS:
+            out.append((address, 'GameStep'))
+        elif address in HELD_AT_TARGET:
             out.append((address, 'TargetStep'))
         elif in_code(eboot, address) and step_context(eboot, address):
             out.append((address, 'ContextStep'))
@@ -116,9 +132,8 @@ def sites(eboot, found):
             raise SystemExit(f'{address:#x}: not the high-rate step')
         out.append((address, 'HighStep'))
     effect = found['90 FPS++'].get(EFFECT_STEP)
-    if not effect or effect[:6] != EFFECT_PREFIX:
-        raise SystemExit(f'{EFFECT_STEP:#x}: not the effect step store')
-    out.append((EFFECT_STEP + 6, 'EffectStep'))
+    if not effect or effect[:6] != EFFECT_PREFIX or eboot.read(EFFECT_STEP, len(effect)) != CHARACTER_STEP_LOAD:
+        raise SystemExit(f'{EFFECT_STEP:#x}: not the character step store')
     for address, kind, sixty in ((COUNT_SIXTH, 'CountSixth', 10), (COUNT_THIRD, 'CountThird', 20)):
         if found['60 FPS++'].get(address) != struct.pack('<i', sixty):
             raise SystemExit(f'{address:#x}: not the frame count')
@@ -130,6 +145,25 @@ def sites(eboot, found):
         raise SystemExit('the 3/60 pair moved')
     out += [(NEG_THREE, 'NegThree'), (THREE, 'Three')]
     out += [(EASE_DISTANCE, 'EaseDistance'), (EASE_CHASE, 'EaseChase')]
+    at, load, code, kept = MOMENTUM
+    if eboot.read(load, 8) != bytes.fromhex(code) or eboot.read(at, 16) != f32(*[kept] * 4):
+        raise SystemExit(f'{at:#x}: not the momentum kept a frame')
+    out += [(at + 4 * i, 'KeptShare') for i in range(4)]
+    load, code = TARGET_RING_OVERFLOW
+    if eboot.read(load, 8) != bytes.fromhex(code):
+        raise SystemExit(f'{load:#x}: not the targeting ring overflow')
+    for at, load, code, lanes in PER_SECOND:
+        if eboot.read(load, 8) != bytes.fromhex(code) or eboot.read(at, 4 * lanes) != f32(*[30.0] * lanes):
+            raise SystemExit(f'{at:#x}: not 30 a second')
+        out += [(at + 4 * i, 'PerSecond') for i in range(lanes)]
+    for at, load, code, value, kind in KEPT_SHARES + AMOUNTS:
+        if eboot.read(load, 8) != bytes.fromhex(code) or eboot.read(at, 4) != f32(value):
+            raise SystemExit(f'{at:#x}: not the {kind} constant its one load reads')
+        out.append((at, kind))
+    for at, load, code in REMOTE_RATES:
+        if eboot.read(load, 8) != bytes.fromhex(code) or eboot.read(at, 4) != f32(30.0):
+            raise SystemExit(f'{at:#x}: not 30 a second')
+        out.append((at, 'RemoteRate'))
     ninety = found['90 FPS++']
     for at in FRAME_MODE_TIMES:
         if patched(eboot, ninety, at, 9) != bytes.fromhex('41c7442418') + f32(1 / 90):
@@ -156,8 +190,6 @@ def patched(eboot, writes, address, length):
 
 
 def prefix(eboot, found, address, kind):
-    if kind == 'EffectStep':
-        return EFFECT_PREFIX[-4:]
     if kind in ('FrameModeTime', 'WaitSleep', 'LimiterCap'):
         return patched(eboot, found['90 FPS++'], address - 4, 4)
     return eboot.read(address - 4, 4) if in_code(eboot, address) else b''
@@ -166,7 +198,7 @@ def prefix(eboot, found, address, kind):
 def render(eboot, found, table):
     lines = ['// SPDX-License-Identifier: GPL-3.0-or-later']
     for address, kind in table:
-        code = in_code(eboot, address) or kind == 'EffectStep'
+        code = in_code(eboot, address)
         before = prefix(eboot, found, address, kind)
         bytes_ = ', '.join(f'0x{b:02x}' for b in before) if before else '0, 0, 0, 0'
         lines.append(f'{{0x{address - BASE:07x}, SiteKind::{kind}, {"true" if code else "false"}, '

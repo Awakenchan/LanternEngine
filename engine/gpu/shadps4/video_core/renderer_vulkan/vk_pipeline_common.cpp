@@ -8,17 +8,22 @@
 #include <cstdlib>
 #include <span>
 #include <string>
+#include <thread>
 
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 
 #include "bbport_settings.h"
+#include "bbport_threads.h"
+#include "common/thread.h"
+#include "lantern_switches.h"
 #include "shader_recompiler/native/tone_curve.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/pipeline_compile_queue.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
+#include "video_core/renderer_vulkan/pipeline_library.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
 namespace Vulkan {
@@ -32,6 +37,77 @@ Pipeline::Pipeline(const Instance& instance_, Scheduler& scheduler_, DescriptorH
 Pipeline::~Pipeline() {
     // bbport: a compile thread may still be writing `pipeline` (BB_ASYNC_PIPELINES).
     WaitReady();
+    if (relink_pending.load(std::memory_order_acquire)) {
+        relink_cancel.store(true, std::memory_order_release);
+        if (auto job = TakeBackgroundPipelineJob(&relink_pending)) {
+            job();
+        }
+        while (relink_pending.load(std::memory_order_acquire)) {
+            relink_pending.wait(true, std::memory_order_acquire);
+        }
+    }
+}
+
+namespace {
+
+class BackgroundCompiler {
+public:
+    static BackgroundCompiler& Get() {
+        static auto* compiler = new BackgroundCompiler();
+        return *compiler;
+    }
+
+    PipelineJobQueue queue;
+    u32 threads = 0;
+
+private:
+    BackgroundCompiler() {
+        threads = std::clamp<u32>(BbThreads::Available() / 4, 2, 16);
+        if (const long wanted = Lantern::Switches::Get().background_pipeline_threads; wanted > 0) {
+            threads = static_cast<u32>(wanted);
+        }
+        for (u32 i = 0; i < threads; ++i) {
+            std::thread([this, i] {
+                Common::SetCurrentThreadName(("bb:Background" + std::to_string(i)).c_str());
+                for (;;) {
+                    queue.Pop()();
+                }
+            }).detach();
+        }
+    }
+};
+
+}
+
+void SubmitBackgroundPipelineJob(const void* owner, std::function<void()> job) {
+    BackgroundCompiler::Get().queue.Push(owner, std::move(job));
+}
+
+std::function<void()> TakeBackgroundPipelineJob(const void* owner) {
+    return BackgroundCompiler::Get().queue.Take(owner);
+}
+
+std::uint64_t BackgroundPipelineJobsUnfinished() {
+    return BackgroundCompiler::Get().queue.Unfinished();
+}
+
+u32 BackgroundPipelineThreads() {
+    return BackgroundCompiler::Get().threads;
+}
+
+void Pipeline::QueueRelink(std::function<vk::UniquePipeline()> build) {
+    relink_pending.store(true, std::memory_order_release);
+    SubmitBackgroundPipelineJob(&relink_pending, [this, build = std::move(build)] {
+        if (!relink_cancel.load(std::memory_order_acquire)) {
+            if (auto created = build()) {
+                relinked_pipeline = std::move(created);
+                relinked.store(*relinked_pipeline, std::memory_order_release);
+                PipelineLibrary::NoteRelinkAdopted();
+            }
+        }
+        relink_pending.store(false, std::memory_order_release);
+        relink_pending.notify_all();
+    });
 }
 
 // bbport: time render threads waited for pipelines created on compile threads; reported with
@@ -47,6 +123,9 @@ void Pipeline::WaitReady() const noexcept {
     // here, instead of waiting for them first and then for this one.
     if (auto job = TakePipelineJob(this)) {
         job();
+        pipeline_compile_stats.taken.fetch_add(1, std::memory_order_relaxed);
+    } else if (auto queued = TakeBackgroundPipelineJob(this)) {
+        queued();
         pipeline_compile_stats.taken.fetch_add(1, std::memory_order_relaxed);
     }
     while (!ready.load(std::memory_order_acquire)) {
@@ -89,9 +168,7 @@ void LogPipelineCompileMode(const Instance& instance, bool late_binds_possible) 
         std::printf("Pipelines: new ones compiled where the draw needs them (BB_ASYNC_PIPELINES=0)\n");
         return;
     }
-    // VK_EXT_graphics_pipeline_library is reported, not used: shaders reach the port at the draw
-    // that needs them and a pipeline's shaders share one descriptor set layout, so the libraries
-    // would be compiled at that draw as well (docs/pipeline_compiles.md).
+    PipelineLibrary::Configure(instance.IsGraphicsPipelineLibraryFastLink());
     const auto extensions = instance.GetAvailableExtensions();
     const bool gpl = std::ranges::find(extensions, std::string{
                                                        VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME}) !=
@@ -107,14 +184,15 @@ void LogPipelineCompileMode(const Instance& instance, bool late_binds_possible) 
     const u64 budget_ms = SkipUncompiledBudgetNs() / 1'000'000;
     std::printf("Pipelines: new ones compiled on %u threads; draws of one still compiling: scene "
                 "geometry %s, other draws %s (BB_SKIP_UNCOMPILED, BB_LATE_PIPELINE_BIND); graphics "
-                "pipeline library %s, not used\n",
+                "pipeline library %s, %s\n",
                 PipelineCompileThreads(),
                 budget_ms ? fmt::format("left out for up to {} ms", budget_ms).c_str() : "waits",
                 late_binds_possible && LatePipelineBindEnabled()
                     ? "bind it on the recording threads (they wait for it)"
                     : "wait for it on the draw recording thread",
                 gpl ? (fast_linking ? "offered (fast linking)" : "offered (no fast linking)")
-                    : "not offered");
+                    : "not offered",
+                PipelineLibrary::Active() ? "fast links pipelines new in play (LANTERN_GPL_FAST_LINK=1)" : "not used");
     std::fflush(stdout);
 }
 

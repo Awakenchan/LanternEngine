@@ -38,6 +38,29 @@ u32 Lift_::FlatIndexOf(u32 parent, u32 offset) {
     return NoFlat;
 }
 
+u32 Lift_::FlatParent(u32 flat) const {
+    for (const FlatEntry& entry : in.flat_table) {
+        if (entry.flat == flat) {
+            return entry.parent;
+        }
+    }
+    if (found) {
+        for (const FlatEntry& entry : found->flat_table) {
+            if (entry.flat == flat) {
+                return entry.parent;
+            }
+        }
+    }
+    return NoFlat;
+}
+
+void Lift_::KeepLaneWrite(u32 vgpr, u32 value) {
+    const u32 old = s.r[vgpr] ? ToU(s.r[vgpr]) : Emit(O(spv::Op::OpUndef), t_u32, Ty::U32, {});
+    const u32 merged = Emit(O(spv::Op::OpCopyObject), t_u32, Ty::U32, {old});
+    lane_keeps.push_back({merged, value});
+    s.r[vgpr] = merged;
+}
+
 u32 Lift_::PtrType(u32 storage, u32 pointee) {
     return m.AddType(O(spv::Op::OpTypePointer), {storage, pointee});
 }
@@ -100,6 +123,7 @@ u32 Lift_::ReadUserData(u32 reg) {
         undefined_reads.push_back(id);
     }
     m.SetOrigin(id, reg + 1);
+    user_reads.push_back({reg, id});
     return id;
 }
 
@@ -271,6 +295,24 @@ void Lift_::NoteResource(ResourceKind kind, u32 slot, u32 base) {
     out.resources.push_back(used);
 }
 
+bool Lift_::DiscoverSharp(Sharp& sharp, u32 base, u32 dwords, bool constant_first) {
+    for (u32 i = 0; i < dwords; ++i) {
+        const u32 id = s.r[base + i];
+        const u32 origin = id ? m.Origin(id) : 0;
+        if (origin != 0) {
+            sharp.flat[i] = u16(origin - 1);
+        } else if (id && m.IsConst(id)) {
+            sharp.imm[i] = m.ConstBits(id);
+        } else {
+            sharp.unknown |= u8(1u << i);
+        }
+    }
+    if (sharp.flat[0] == NoFlat && (!constant_first || (sharp.unknown & 1))) {
+        return false;
+    }
+    return true;
+}
+
 static bool MatchSharp(const Module& m, const State& s, const Sharp& sharp, u32 base, u32 dwords) {
     for (u32 i = 0; i < dwords; ++i) {
         const u32 id = s.r[base + i];
@@ -296,7 +338,7 @@ s32 Lift_::FindBuffer(const std::array<u32, 4>& regs) {
             return s32(i);
         }
     }
-    for (u32 i = 0; i < in.buffers.size(); ++i) {
+    for (u32 i = 0; !in.opt.strict_sharps && i < in.buffers.size(); ++i) {
         if (in.buffers[i].kind == BufferKind::Guest &&
             MatchSharp(m, s, in.buffers[i].sharp, regs[0], 1)) {
             NoteResource(ResourceKind::Buffer, i, regs[0]);
@@ -305,12 +347,7 @@ s32 Lift_::FindBuffer(const std::array<u32, 4>& regs) {
     }
     if (found && found->buffers.size() < 40) {
         BufferSlot slot;
-        const u32 origin = s.r[regs[0]] ? m.Origin(s.r[regs[0]]) : 0;
-        if (origin != 0) {
-            slot.sharp.flat[0] = u16(origin - 1);
-        } else if (s.r[regs[0]] && m.IsConst(s.r[regs[0]])) {
-            slot.sharp.imm[0] = m.ConstBits(s.r[regs[0]]);
-        } else {
+        if (!DiscoverSharp(slot.sharp, regs[0], 4, true)) {
             return -1;
         }
         slot.stride = 4;
@@ -334,11 +371,10 @@ s32 Lift_::FindImage(u32 base, bool r128, bool array) {
     }
     if (found && found->images.size() < 64) {
         ImageSlot slot;
-        const u32 origin = s.r[base] ? m.Origin(s.r[base]) : 0;
-        if (origin == 0) {
+        if (!DiscoverSharp(slot.sharp, base, r128 ? 4 : 8, false)) {
             return -1;
         }
-        slot.sharp.flat[0] = u16(origin - 1);
+        slot.r128 = r128;
         slot.array = array;
         slot.view = array ? View::D2Array : View::D2;
         found->images.push_back(slot);
@@ -355,7 +391,7 @@ s32 Lift_::FindSampler(u32 base, bool depth) {
             return s32(i);
         }
     }
-    for (u32 i = 0; !in.discover && i < in.samplers.size(); ++i) {
+    for (u32 i = 0; !in.discover && !in.opt.strict_sharps && i < in.samplers.size(); ++i) {
         if (MatchSharp(m, s, in.samplers[i].sharp, base, 1)) {
             NoteResource(ResourceKind::Sampler, i, base);
             return s32(i);
@@ -363,14 +399,8 @@ s32 Lift_::FindSampler(u32 base, bool depth) {
     }
     if (found && found->samplers.size() < 16) {
         SamplerSlot slot;
-        const u32 origin = s.r[base] ? m.Origin(s.r[base]) : 0;
-        if (origin == 0) {
-            if (!s.r[base] || !m.IsConst(s.r[base])) {
-                return -1;
-            }
-            slot.sharp.imm[0] = m.ConstBits(s.r[base]);
-        } else {
-            slot.sharp.flat[0] = u16(origin - 1);
+        if (!DiscoverSharp(slot.sharp, base, 4, true)) {
+            return -1;
         }
         slot.depth = depth;
         found->samplers.push_back(slot);
@@ -430,6 +460,9 @@ void Lift_::LiftSmrd(const Inst& inst) {
             } else {
                 id = FlatLoad(flat);
                 m.SetOrigin(id, flat + 1);
+                if (in.discover) {
+                    table_reads.push_back({origin - 1, id});
+                }
             }
             s.r[inst.dst + i] = id;
         }
@@ -604,6 +637,9 @@ void Lift_::LiftBuffer(const Inst& inst) {
     const u32 f32_ptr = PtrType(u32(spv::StorageClass::StorageBuffer), t_f32);
     const u32 exec = Exec();
     if (atomic) {
+        if (found) {
+            found->buffers[slot_index].written = true;
+        }
         if (!IsTrue(exec)) {
             Fail("buffer atomic under an unknown exec");
         }
@@ -624,6 +660,9 @@ void Lift_::LiftBuffer(const Inst& inst) {
     }
     if (found && store) {
         found->buffers[slot_index].written = true;
+    }
+    if (found && typed) {
+        found->buffers[slot_index].formatted = true;
     }
     if (typed && inst.enc == Enc::Mubuf) {
         if (!store) {
@@ -1168,6 +1207,15 @@ u32 Lift_::SampledImage(u32 image_slot, u32 sampler_slot) {
     return Emit(O(spv::Op::OpSampledImage), sampled_type[image_slot], Ty::None, {image, sampler});
 }
 
+void Lift_::NoteImageUse(ImageSlot& slot, bool r128, bool depth, bool native) {
+    if (!slot.seen) {
+        slot.seen = true;
+        slot.r128 = r128;
+        slot.depth = depth;
+    }
+    slot.native |= native;
+}
+
 void Lift_::LiftImage(const Inst& inst) {
     const u32 tsharp = inst.src[2] * 4u;
     const u16 op = inst.op;
@@ -1179,6 +1227,10 @@ void Lift_::LiftImage(const Inst& inst) {
         if (image < 0 || sampler < 0) {
             Fail("sampled image not in the resource list");
         }
+        if (found) {
+            const u32 idx = op >= 64 ? op - 64 : op - 32;
+            NoteImageUse(found->images[image], inst.r128, depth_compare, idx >= 16 || inst.unorm);
+        }
         return ImageSample(inst, image, sampler);
     }
     const s32 image = FindImage(tsharp, inst.r128, inst.da);
@@ -1187,6 +1239,18 @@ void Lift_::LiftImage(const Inst& inst) {
     }
     if (found && (op == Op::MIMG_STORE || op == Op::MIMG_STORE_MIP)) {
         found->images[image].storage = true;
+    }
+    if (found) {
+        const bool get_lod = op == Op::MIMG_GET_LOD;
+        NoteImageUse(found->images[image], inst.r128, false, !get_lod || inst.unorm);
+        const bool written = op == Op::MIMG_STORE || op == Op::MIMG_STORE_MIP || (op >= 15 && op < 32);
+        if (op >= 15 && op < 32) {
+            found->images[image].atomic = true;
+            found->images[image].storage = true;
+        }
+        if (written && (op == Op::MIMG_STORE_MIP || op == Op::MIMG_LOAD_MIP) && !in.opt.image_lod_rw) {
+            found->images[image].mip_fallback = true;
+        }
     }
     ImageOther(inst, image);
 }

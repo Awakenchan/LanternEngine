@@ -115,8 +115,9 @@ void TestUsable() {
     Expect(L::Usable(1, 1, {1, 2, 3, 5}, {1, 1, 1, 2}, out) && out.radius == 5 && out.position[2] == 3 &&
                out.intensity == 2,
            "an enabled point light is used");
-    Expect(L::Usable(3, 1, {1, 2, 3, 5}, {1, 1, 1, 2}, out), "an enabled spot light is used");
-    Expect(!L::Usable(2, 1, {1, 2, 3, 5}, {1, 1, 1, 2}, out), "a directional light is not");
+    Expect(!L::Usable(L::KindLine, 1, {1, 2, 3, 5}, {1, 1, 1, 2}, out),
+           "a line light is not used: its +0x110 w is a constant, not a radius");
+    Expect(!L::Usable(L::KindDirectional, 1, {1, 2, 3, 5}, {1, 1, 1, 2}, out), "a directional light is not");
     Expect(!L::Usable(1, 0, {1, 2, 3, 5}, {1, 1, 1, 2}, out), "a disabled light is not");
     Expect(!L::Usable(1, 1, {1, 2, 3, 0}, {1, 1, 1, 2}, out), "a light without a radius is not");
     Expect(!L::Usable(1, 1, {NAN, 2, 3, 5}, {1, 1, 1, 2}, out), "a torn position is not");
@@ -522,10 +523,73 @@ void TestFeed() {
     Expect(bad == 0, "every list read while another thread writes is whole");
 }
 
+void TestShadowHintProof() {
+    Expect(L::ShadowTraced(0, false) && L::ShadowTraced(L::LightGameShadow, false),
+           "with the flag ignored every light casts");
+    Expect(L::ShadowTraced(L::LightGameShadow, true) && !L::ShadowTraced(0, true),
+           "with the flag respected only a light the game shadows casts");
+    const std::array<float, 12> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    std::array<float, 16> proj{};
+    proj[0] = 1;
+    proj[5] = 1;
+    proj[14] = 1;
+    proj[11] = 1;
+    const std::vector<L::WorldLight> two{{{0, 0, 5}, 3, {1, 1, 1}, 1, L::LightGameShadow},
+                                         {{1, 0, 5}, 3, {1, 1, 1}, 1, 0}};
+    const auto respected = L::FrameLights(two, identity, proj, 64, 64, true);
+    Expect(respected.size() == 2 && respected[0].record[L::NoShadowAt] != L::NoShadowMark &&
+               respected[1].record[L::NoShadowAt] == L::NoShadowMark,
+           "a light the game does not shadow is marked to light without a ray");
+    const auto all = L::FrameLights(two, identity, proj, 64, 64, false);
+    Expect(all.size() == 2 && all[1].record[L::NoShadowAt] != L::NoShadowMark,
+           "with every light casting nothing is marked");
+
+    std::array<float, 3> back{};
+    const std::uint64_t packed = L::PackPosition({12.34f, -567.89f, 1000.5f});
+    Expect(L::UnpackPosition(packed, back) && std::abs(back[0] - 12.34f) < 0.006f &&
+               std::abs(back[1] + 567.89f) < 0.006f && std::abs(back[2] - 1000.5f) < 0.006f,
+           "a camera position packs to one word and back to the centimetre");
+    Expect(!L::UnpackPosition(0, back), "an empty word is no camera");
+    Expect(L::PackPosition({20000.0f, 0, 0}) == 0 && L::PackPosition({std::nanf(""), 0, 0}) == 0,
+           "a position out of reach or not finite gives no hint");
+    L::CameraHint hint;
+    Expect(!L::UnpackPosition(hint.Load(), back), "a hint never stored is no camera");
+    hint.Store({1, 2, 3});
+    Expect(L::UnpackPosition(hint.Load(), back) && back[1] == 2.0f, "a stored hint reads back");
+
+    L::Record tile{};
+    const auto set = [](L::Record& r, float x, float y, float z, float inv) {
+        r[0] = std::bit_cast<std::uint32_t>(x);
+        r[1] = std::bit_cast<std::uint32_t>(y);
+        r[2] = std::bit_cast<std::uint32_t>(z);
+        r[3] = std::bit_cast<std::uint32_t>(inv);
+    };
+    set(tile, 0.1f, 0, 5, 0.1f);
+    for (std::size_t i = 4; i < 7; ++i) {
+        tile[i] = std::bit_cast<std::uint32_t>(2.0f);
+    }
+    L::Record stray{};
+    set(stray, 30, 0, 5, 0.1f);
+    L::Record empty{};
+    const std::vector<L::Record> tiles{tile, stray, empty};
+    auto proof = L::ProveList(tiles, respected);
+    Expect(proof.tile_lights == 2, "a record without a radius is not counted");
+    Expect(proof.found == 1, "only a tile light near a listed light is found");
+    Expect(std::abs(proof.MedianMetres() - 0.1f) < 1e-4f, "the offset is the distance to the nearest listed light");
+    Expect(proof.colour_ratios.size() == 1 && std::abs(proof.MedianColourRatio() - 2.0f) < 1e-4f,
+           "the colour ratio is the game's tile colour over the colour read from the list");
+    L::ListProof none = L::ProveList(tiles, {});
+    Expect(none.found == 0 && none.MedianMetres() == 0.0f && none.MedianColourRatio() == 0.0f,
+           "an empty list finds nothing");
+}
+
 void TestGameLightEntries() {
     Expect(L::GameLightEntry(0x53b7670, 1) && L::GameLightFeeds(0x53b7670, 1), "a point light with the point vtable feeds the lamps");
-    Expect(L::GameLightEntry(0x53b76d0, 2) && !L::GameLightFeeds(0x53b76d0, 2), "a spot is a valid entry but does not feed yet");
-    Expect(L::GameLightEntry(0x53b7610, 3) && !L::GameLightFeeds(0x53b7610, 3), "a line light is a valid entry but does not feed");
+    Expect(L::GameLightEntry(0x53b76d0, L::KindDirectional) && !L::GameLightFeeds(0x53b76d0, L::KindDirectional),
+           "a directional light is a valid entry but does not feed");
+    Expect(L::GameLightEntry(0x53b7610, L::KindLine) && !L::GameLightFeeds(0x53b7610, L::KindLine),
+           "a line light is a valid entry but does not feed");
+    Expect(!L::GameLightEntry(0x53b76d0, L::KindLine), "the directional vtable is not a line light");
     Expect(!L::GameLightEntry(0x53b7670, 2), "a vtable that disagrees with the kind is rejected");
     Expect(!L::GameLightEntry(0x1234, 1) && !L::GameLightFeeds(0x1234, 1), "garbage that is no light vtable is rejected");
     Expect(!L::GameLightEntry(0, 0), "an empty entry is rejected");
@@ -562,6 +626,7 @@ int RunSuite() {
     TestCone();
     TestPickBound();
     TestFeed();
+    TestShadowHintProof();
     return g_failed;
 }
 }

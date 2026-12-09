@@ -19,6 +19,8 @@
 #include "video_core/host_shaders/volumetric_light_filter_comp.h"
 #include "video_core/host_shaders/point_volumetric_comp.h"
 #include "video_core/host_shaders/point_volumetric_falloff_comp.h"
+#include "video_core/host_shaders/point_volumetric_traced_comp.h"
+#include "video_core/renderer_vulkan/pt_replace_rules.h"
 #include "video_core/renderer_vulkan/vk_effect_pass.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -366,12 +368,7 @@ void VolumetricLight::Tint(const vk::DescriptorBufferInfo& lighting, u32 offset_
         std::printf("Volumetric lighting: unexpected directional lighting table; off\n");
         return;
     }
-    // BB_VOLUMETRIC_STEADY=0 (More > Engine > Steady sunlight color): the color as it was before the
-    // fallback record was skipped and the fade added.
-    static const bool steady = [] {
-        const char* env = std::getenv("BB_VOLUMETRIC_STEADY");
-        return !(env && env[0] == '0');
-    }();
+    const bool steady = BbSettings::Get().volumetric_steady.load(std::memory_order_relaxed);
     const auto now = std::chrono::steady_clock::now();
     const float seconds = std::chrono::duration<float>(now - tint_time).count();
     tint_time = now;
@@ -439,7 +436,25 @@ void VolumetricLight::RecordLampFog(std::span<const std::array<u32, 16>> lights,
         u32(lights.size()), std::bit_cast<u32>(std::clamp(intensity, 0.0f, 3.0f)),
         std::bit_cast<u32>(BbSettings::PointFogGlowSize(glow))};
     const u32 params_size = falloff ? 3 * sizeof(u32) : 2 * sizeof(u32);
-    const Pass& pass = falloff ? point_falloff : point;
+    if (traced_replace && traced_scene && !falloff && !point_traced_ready && traced_tried != traced_generation) {
+        traced_tried = traced_generation;
+        point_traced_ready =
+            CreatePass(point_traced,
+                       {vk::DescriptorType::eStorageBuffer, vk::DescriptorType::eStorageBuffer,
+                        vk::DescriptorType::eCombinedImageSampler, vk::DescriptorType::eStorageImage,
+                        vk::DescriptorType::eAccelerationStructureKHR},
+                       POINT_VOLUMETRIC_TRACED_COMP, 2 * sizeof(u32), "Lamp fog traced");
+        if (!point_traced_ready) {
+            std::printf("Lamp fog: the traced pass could not be made; PT replace keeps the unshadowed lamp fog\n");
+        }
+    }
+    const bool traced = PtReplace::FogTraced(traced_replace, bool(traced_scene), point_traced_ready, !falloff);
+    if (traced != traced_logged) {
+        traced_logged = traced;
+        std::printf("Lamp fog: %s\n", traced ? "shadowed by the ray scene (PT replace)" : "unshadowed");
+    }
+    const Pass& pass = traced ? point_traced : falloff ? point_falloff : point;
+    const vk::AccelerationStructureKHR rays = traced ? traced_scene : vk::AccelerationStructureKHR{};
     const vk::Buffer buffer = fog_data->Handle();
     const vk::DescriptorBufferInfo constants{buffer, 0, 64};
     const vk::DescriptorBufferInfo records{buffer, FogLightsAt, lights.size() * 64};
@@ -448,7 +463,7 @@ void VolumetricLight::RecordLampFog(std::span<const std::array<u32, 16>> lights,
     EffectPass::Mark(9, "lamp fog");
     scheduler.RecordCrumb(
         {.name = "Lamp fog"},
-        [params, params_size, constants, records, depth, out, buffer, data = std::move(data), w, h,
+        [params, params_size, constants, records, depth, out, buffer, data = std::move(data), w, h, rays,
          pipeline = *pass.pipeline, layout = *pass.layout](vk::CommandBuffer cmd) {
             const vk::MemoryBarrier2 to_transfer{
                 .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
@@ -458,7 +473,9 @@ void VolumetricLight::RecordLampFog(std::span<const std::array<u32, 16>> lights,
             cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &to_transfer});
             cmd.updateBuffer(buffer, 0, data.size() * sizeof(u32), data.data());
             Before(cmd);
-            const std::array<vk::WriteDescriptorSet, 4> writes{{
+            const vk::WriteDescriptorSetAccelerationStructureKHR scene_info{
+                .accelerationStructureCount = 1, .pAccelerationStructures = &rays};
+            const std::array<vk::WriteDescriptorSet, 5> writes{{
                 {.dstBinding = 0, .descriptorCount = 1,
                  .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &constants},
                 {.dstBinding = 1, .descriptorCount = 1,
@@ -467,9 +484,12 @@ void VolumetricLight::RecordLampFog(std::span<const std::array<u32, 16>> lights,
                  .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &depth},
                 {.dstBinding = 3, .descriptorCount = 1,
                  .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &out},
+                {.pNext = &scene_info, .dstBinding = 4, .descriptorCount = 1,
+                 .descriptorType = vk::DescriptorType::eAccelerationStructureKHR},
             }};
             cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, writes);
+            cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0,
+                                     vk::ArrayProxy<const vk::WriteDescriptorSet>(rays ? 5u : 4u, writes.data()));
             cmd.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, params_size, params.data());
             cmd.dispatch((w + 7) / 8, (h + 7) / 8, 1);
             After(cmd);
@@ -551,17 +571,12 @@ void VolumetricLight::Composite(VideoCore::ImageId fallback, const char* where) 
         skip("scene and shadow viewport sizes differ");
         return;
     }
-    // bbport: BB_POINT_FOG_STEADY=0 draws the original fog (the first lights the game lists); on
-    // unless 0. Read once: the launcher passes it at game start, like the engine's other switches.
-    static const bool steady_fog = [] {
-        const char* env = std::getenv("BB_POINT_FOG_STEADY");
-        return !(env && env[0] == '0');
-    }();
+    const bool steady_fog = BbSettings::Get().point_fog_steady.load(std::memory_order_relaxed);
     if (!BbSettings::Get().effects[BbSettings::EffectPointFog].load(std::memory_order_relaxed)) {
         fog_memory.Clear();
     } else if (!steady_fog) {
         fog_memory.Clear();
-        if (!std::exchange(fog_mode_logged, true)) {
+        if (std::exchange(fog_mode_logged, 0) != 0) {
             std::printf("Lamp fog: steady fog off (draws the first %u lights the game lists)\n",
                         u32(LampFog::AsListedLimit));
         }
@@ -576,7 +591,7 @@ void VolumetricLight::Composite(VideoCore::ImageId fallback, const char* where) 
         // which the memory passes through without a camera.
         const auto drawn_lights = fog_memory.Update(seen_lights, fog_camera, seconds, FogMaxLights);
         const auto lamp_lights = LampFog::Select(drawn_lights, FogMaxLights);
-        if (!std::exchange(fog_mode_logged, true)) {
+        if (std::exchange(fog_mode_logged, 1) != 1) {
             std::printf("Lamp fog: steady fog on (draws up to %u lights)\n", FogMaxLights);
         }
         RecordLampFog(lamp_lights.lights, w, h);

@@ -6,29 +6,32 @@ gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp|PipelineCache::Memo
 gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_cache.cpp|PipelineCache::RefreshGraphicsKey|record|the key fields, blend per target
 gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|MakeUserData|record|viewport_control, viewports[0]
 gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::ApplyGxRecord|none|offset asserts only
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::BeginRenderingFull|carried|depth_control for clears
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::BeginScalarsSame|carried|depth_control
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::BindBuffers|carried|clipper_control.user_clip_plane_enable
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::BindResources|carried|blend_control[0]
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::DepthStencilCopy|carried|depth_control
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::BeginRenderingFull|block|depth_control for clears from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off; depth_render_control and the htile base are Kept
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::BeginScalarsSame|block|depth_control from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off; depth_buffer is Kept
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::BindBuffers|block|clipper_control.user_clip_plane_enable from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off; clip_user_data is Kept
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::BindResources|block|blend_control[0] from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::DepthStencilCopy|block|depth_control from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off; depth_buffer, depth_view and the htile base are Kept
 gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::DrawIndirectRecord|fallback|indirect draws are never covered
 gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::DrawRecord|record|index_base_address, index_buffer_type
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::DrawScissor|carried|screen_scissor, mode_control, viewport_scissors
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::FilterDraw|record|primitive_type == None
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::FilterDrawPasses|record|primitive_type == None
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::FindTargets|carried|color_target_mask, depth_control
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::MakeBeginSignature|carried|depth_control
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::NotifyUiDraw|carried|depth_control, viewports[0]
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::PostDraw|carried|index_buffer_type, index_base_address
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::PrepareRenderState|carried|viewports[0], blend_control[0], depth_control
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::ResolveIndexBuffer|carried|index_buffer_type, index_base_address
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::UpdateColorBlendingState|carried|blend_constants, blend_control
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::UpdateDepthStencilState|carried|depth_control, depth bounds, poly_offset, stencil
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::UpdateDynamicState|carried|primitive_type
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::UpdatePrimitiveState|carried|primitive_type, polygon_control
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::UpdateUiTransform|carried|viewports[0], IsClipDisabled, viewport_control
-gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::UpdateViewportScissorState|carried|entry 0 carried; entries 1-15 as today (written only with a geometry shader)
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::DrawScissor|block|screen_scissor, mode_control and viewport_scissors[0] from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off; entries 1-15 as today (written only with a geometry shader); window and generic scissor and window offset are Kept
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::FilterDraw|block|primitive_type from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::FilterDrawPasses|block|primitive_type from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::LookUpTargets|block|color_target_mask and depth_control from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off; color_control, color_buffers, depth_buffer, depth_view and the htile base are Kept
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::RunTargets|carried|color_target_mask, depth_control; compared in place for the target run
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|DepthTargetWanted|carried|depth_control
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::MakeBeginSignature|block|depth_control from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off; depth_buffer is Kept
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::NotifyUiDraw|block|depth_control and viewports[0] from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off; color_buffers[0] is Kept
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::PostDraw|block|index_buffer_type and index_base_address from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off, and only on stage A (no stage registers), since it reads liverpool's registers; num_indices is Kept
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::PrepareRenderState|block|viewports[0], blend_control[0] and depth_control from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off; color_control, color_buffers[0], num_indices and num_instances are Kept
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::ResolveIndexBuffer|block|index_buffer_type and index_base_address from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off; num_indices is Kept
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::UpdateColorBlendingState|block|blend_constants from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::UpdateDepthStencilState|block|depth_control, depth bounds, poly_offset, stencil control and references from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off; depth_buffer and depth_render_control are Kept
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::UpdateDynamicState|block|primitive_type for the dynamic state compare log from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::UpdatePrimitiveState|block|primitive_type, polygon_control, clipper_control from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off; restart is Kept
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::UpdateUiTransform|block|viewports[0], viewport_control and IsClipDisabled from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp|Rasterizer::UpdateViewportScissorState|block|entry 0 (viewport, depth range), viewport_control, polygon_control, clipper_control and IsClipDisabled from the draw state block (LANTERN_GX_DRAW_STATE), the register read stays only while it is off; entries 1-15 as today (written only with a geometry shader); scissors through DrawScissor
 gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer_effects.cpp|Rasterizer::EffectTile|off|an active effect turns the route off (M8)
 gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer_effects.cpp|Rasterizer::EffectsBeforeTargets|off|an active effect turns the route off (M8)
 gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer_effects.cpp|Rasterizer::EffectsCaptureDraw|off|an active effect turns the route off (M8)
+gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer_effects.cpp|Rasterizer::LogWaterDraw|off|log only (LANTERN_RT_REFLECTIONS_LOG), an active effect turns the route off (M8)
 gpu/shim/engine/gx_whole_census_stage.cpp|OnTokenDraw|record|census fields

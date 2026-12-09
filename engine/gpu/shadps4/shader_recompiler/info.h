@@ -26,6 +26,17 @@ struct Archive;
 
 namespace Shader {
 
+enum class DiscardKind : u8 {
+    None,
+    Screen,
+    Unknown,
+    Texture,
+};
+
+inline DiscardKind MergeDiscardKinds(DiscardKind a, DiscardKind b) {
+    return a < b ? b : a;
+}
+
 enum class Qualifier : u8 {
     None,
     Smooth,
@@ -138,6 +149,7 @@ struct Info : InfoPersistent {
     VAddr pgm_base;
     bool has_storage_images{};
     bool has_discard{};
+    DiscardKind discard_kind{};
     bool has_image_gather{};
     bool has_image_query{};
     bool has_readconst{};
@@ -147,6 +159,7 @@ struct Info : InfoPersistent {
     /// bbport: the composite's tone curve is extended (native/tone_curve.h): the module reads
     /// ToneCurvePush after the push data. Kept in the cache record's tail.
     bool uses_tone_curve{};
+    bool from_container{};
     bool uses_shader_clock{};
     bool uses_group_quad{};
     bool uses_group_shuffle{};
@@ -273,7 +286,7 @@ struct Info : InfoPersistent {
         // bbport: the table plan reads the tables with every read of guest memory checked (no
         // fault, no skipped draw); the walker only when BB_NATIVE_TABLES leaves it on.
         const auto mode = Native::TablePlan::GetMode();
-        if (mode != Native::TablePlan::Mode::Walker && table_plan.valid &&
+        if ((mode != Native::TablePlan::Mode::Walker || (from_container && !srt_info.walker_func)) && table_plan.valid &&
             Native::TablePlan::guest_readable) {
             table_plan.Run(user_data.data(), flattened_ud_buf.data(),
                            Native::TablePlan::guest_readable);

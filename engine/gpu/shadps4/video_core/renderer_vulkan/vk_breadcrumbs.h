@@ -56,6 +56,7 @@ u32 ArgsSlot();
 void CopyArgs(vk::CommandBuffer cmdbuf, vk::Buffer args, u64 offset, u32 slot);
 /// Device lost: prints, per stream, the command the GPU did not finish and what it was.
 void ReportDeviceLost(const char* where);
+void PrintVram(const char* when);
 bool DeviceLost() noexcept;
 void ReportDeviceFault();
 vk::UniqueDebugUtilsMessengerEXT CreateAddressReport(vk::Instance instance);

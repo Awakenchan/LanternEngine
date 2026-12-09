@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform texture2D src;
+layout(std430, binding = 1) buffer Stats { uint words[]; } stats;
+
+layout(push_constant) uniform Params {
+    uint base;
+    uint width;
+    uint height;
+    uint stride;
+    uint frame_tag;
+    uint big_bits;
+};
+
+shared uint group_words[15];
+
+void main() {
+    const uint local = gl_LocalInvocationIndex;
+    if (local < 15u) {
+        group_words[local] = 0u;
+    }
+    barrier();
+    const uvec2 pixel = gl_GlobalInvocationID.xy * stride;
+    if (pixel.x < width && pixel.y < height) {
+        const vec4 c = texelFetch(src, ivec2(pixel), 0);
+        const float big = uintBitsToFloat(big_bits);
+        for (int i = 0; i < 3; ++i) {
+            const float v = c[i];
+            if (isnan(v)) {
+                atomicAdd(group_words[i], 1u);
+            } else if (isinf(v)) {
+                atomicAdd(group_words[3 + i], 1u);
+            } else {
+                if (abs(v) >= big) {
+                    atomicAdd(group_words[6 + i], 1u);
+                }
+                if (v > 0.0) {
+                    atomicMax(group_words[9 + i], floatBitsToUint(v));
+                }
+                atomicAdd(group_words[12 + i], uint(clamp(v, 0.0, 1.0) * 255.0 + 0.5));
+            }
+        }
+    }
+    barrier();
+    if (local < 15u) {
+        const uint value = group_words[local];
+        if (value != 0u) {
+            if (local >= 9u && local < 12u) {
+                atomicMax(stats.words[base + local], value);
+            } else {
+                atomicAdd(stats.words[base + local], value);
+            }
+        }
+    } else if (local == 15u) {
+        atomicMax(stats.words[base + 15u], frame_tag);
+    }
+}

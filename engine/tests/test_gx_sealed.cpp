@@ -136,6 +136,15 @@ int main() {
         Expect(rule(UsageDefault, kBindVertex | kBindStreamOutput, false, true) == RefusedStreamOutput, "a stream output target is not");
         Expect(rule(UsageDynamic, kBindVertex, true, false) == RefusedDynamic, "a dynamic vertex buffer is not");
         Expect(rule(UsageStaging, kBindVertex, false, true) == RefusedUsage, "a staging buffer is not");
+        BufferTraits written;
+        written.kind = kKindBuffer;
+        written.usage = UsageDefault;
+        written.bind = kBindIndex;
+        written.has_data = true;
+        for (unsigned access = 1; access < 256; ++access) {
+            written.cpu_access = std::uint8_t(access);
+            Expect(SealRule(written) == RefusedCpuAccess, "a buffer the CPU may access is not sealed");
+        }
         BufferTraits texture;
         texture.kind = 2;
         texture.usage = UsageImmutable;

@@ -42,6 +42,7 @@
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/texture_cache.h"
+#include "video_core/renderer_vulkan/vk_vram_owners.h"
 
 namespace Vulkan {
 
@@ -178,6 +179,7 @@ void DumpImages(const Instance& instance, Scheduler& scheduler, vk::CommandBuffe
             std::printf("Dump: no host memory for %s\n", image.name);
             continue;
         }
+        Vulkan::VramOwners::Note(BbEngine::VramOwners::Owner::Upscaler, instance.GetAllocator(), allocation);
         const vk::BufferImageCopy region{
             .imageSubresource = {image.aspect, 0, 0, 1},
             .imageExtent = {image.width, image.height, 1},
@@ -194,7 +196,7 @@ void DumpImages(const Instance& instance, Scheduler& scheduler, vk::CommandBuffe
                     std::fwrite(info.pMappedData, 1, size, f);
                     std::fclose(f);
                 }
-                vmaDestroyBuffer(allocator, buffer, allocation);
+                Vulkan::VramOwners::DestroyBuffer(allocator, buffer, allocation);
             });
     }
     const vk::MemoryBarrier2 after{
@@ -237,7 +239,7 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
                                    HdrNative& hdr_native_)
     : instance{instance_}, scheduler{scheduler_}, texture_cache{texture_cache_},
       runtime{runtime_}, camera_motion{camera_motion_}, scene_targets{scene_targets_},
-      hdr_native{hdr_native_} {
+      hdr_native{hdr_native_}, frame_probe{instance_, scheduler_, texture_cache_, runtime_} {
     // Reject unsupported shaders before allocating resources or recording a frame.
     if (instance.IsDlssCapable()) {
         dlss = std::make_unique<DlssUpscaler>(instance, scheduler);
@@ -502,12 +504,9 @@ bool TemporalUpscaler::OnFrameStart() {
     // describe the blur, a smear over the whole picture (worst at low render sizes). The game's
     // blur is held off then (engine/graphics.cpp); at 1080p the upscale comes before the post and
     // its blur. Opt-in: BB_UPSCALER_NO_BLUR=1 holds it there; =2: held under any upscaler.
-    static const int no_blur = [] {
-        const char* env = std::getenv("BB_UPSCALER_NO_BLUR");
-        return env && env[0] ? std::atoi(env) : 0;
-    }();
-    BbSettings::Get().motion_blur_held.store(no_blur != 0 && active && (Scaled() || no_blur == 2),
-                                             std::memory_order_relaxed);
+    BbSettings::Get().motion_blur_held.store(
+        BbSettings::MotionBlurHeld(settings.upscaler_no_blur.load(std::memory_order_relaxed), active, Scaled()),
+        std::memory_order_relaxed);
     const u32 history_cuts = settings.history_cuts.load(std::memory_order_relaxed);
     if (BbDlss::ResetHistory(changed, dispatched_last_frame, history_cuts_seen, history_cuts)) reset = true;
     history_cuts_seen = history_cuts;
@@ -1470,6 +1469,9 @@ void TemporalUpscaler::Run() {
     }
     const auto cmdbuf = scheduler.CommandBuffer();
     const Breadcrumbs::Scope crumb{cmdbuf, scheduler.CrumbStream(), "TAA"};
+    if (frame_probe.On()) {
+        frame_probe.ProbeView(cmdbuf, input_color_view, w, h, true, "scene before the upscaler");
+    }
 
     const auto own_barrier = [&](vk::Image image, vk::ImageLayout old_layout,
                                  vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
@@ -1627,6 +1629,9 @@ void TemporalUpscaler::Run() {
         own_barrier(vk::Image(output_image), vk::ImageLayout::eGeneral, all, rw,
                     vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderRead);
+        if (frame_probe.On()) {
+            frame_probe.ProbeView(cmdbuf, *output_view, ow, oh, true, "upscaler output");
+        }
         runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
         runtime.FlushBarriers();
@@ -1679,7 +1684,11 @@ void TemporalUpscaler::Run() {
         cmdbuf.pushConstants(*merge_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                              sizeof(mode), &mode);
         cmdbuf.dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
+        if (frame_probe.On()) {
+            frame_probe.ProbeView(cmdbuf, color_view, ow, oh, true, "scene after the upscale");
+        }
     }
+    post_phase = true;
 }
 
 vk::ImageView TemporalUpscaler::CachedView(const VideoCore::Image& image, vk::Format format,
@@ -1915,7 +1924,15 @@ HdrNative::Source TemporalUpscaler::HdrUiImage() {
             ui_height};
 }
 
+void TemporalUpscaler::NoteProbeDraw(VideoCore::ImageId color, u64 vs_hash, u64 ps_hash) {
+    if (post_phase && color) {
+        frame_probe.NoteTarget(color, vs_hash, ps_hash);
+    }
+}
+
 void TemporalUpscaler::OnDisplayPass(VAddr address, VideoCore::ImageId frame) {
+    frame_probe.EndFrame(frame);
+    post_phase = false;
     // bbport: a frame with no UI draw at all (the HUD hidden in the game's options, #23) reaches
     // its display pass without the upscale its first UI draw would start: run it here, so the
     // display pass reads the upscaled frame instead of the render-size one.

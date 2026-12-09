@@ -130,6 +130,17 @@ inline const Switches& Switches::Get() {
     return g_switches;
 }
 
+constexpr bool DrawDiagRule(bool frame_stats, bool draw_diag) {
+    if (LANTERN_MUTANT(20)) return frame_stats;
+    if (LANTERN_MUTANT(21)) return draw_diag;
+    return frame_stats && draw_diag;
+}
+
+inline bool DrawDiag() {
+    const Switches& s = Switches::Get();
+    return DrawDiagRule(s.frame_stats, s.draw_diag);
+}
+
 bool ReloadSwitches(const SwitchInput& input);
 std::size_t FormatSwitchesLine(char* out, std::size_t size, const Switches& s);
 std::size_t FormatSwitchValue(char* out, std::size_t size, const Switches& s, SwitchId id);

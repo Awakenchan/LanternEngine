@@ -38,6 +38,10 @@ void SubmitPipelineJob(const void* owner, std::function<void()> job);
 /// bbport: `owner`'s job when no compile thread has started it yet (the caller runs it), else
 /// empty (BB_PIPELINE_TAKE=0: always empty).
 std::function<void()> TakePipelineJob(const void* owner);
+void SubmitBackgroundPipelineJob(const void* owner, std::function<void()> job);
+std::function<void()> TakeBackgroundPipelineJob(const void* owner);
+std::uint64_t BackgroundPipelineJobsUnfinished();
+u32 BackgroundPipelineThreads();
 /// The number of compile threads.
 u32 PipelineCompileThreads();
 std::uint64_t PipelineJobsUnfinished();
@@ -48,6 +52,7 @@ std::uint64_t PipelineJobsUnfinished();
 /// thread's); a job returns false when the driver refuses the pipeline (a damaged cache entry).
 struct WarmupJobs {
     std::vector<std::function<bool()>> jobs;
+    std::vector<const void*> owners;
 };
 inline thread_local WarmupJobs* warmup_jobs = nullptr;
 
@@ -75,6 +80,9 @@ public:
         if (!ready.load(std::memory_order_acquire)) [[unlikely]] {
             WaitReady();
         }
+        if (const VkPipeline better = relinked.load(std::memory_order_acquire)) [[unlikely]] {
+            return vk::Pipeline{better};
+        }
         return *pipeline;
     }
 
@@ -87,8 +95,16 @@ public:
     /// leaves the draw out or binds the pipeline on a recording thread). The same load and
     /// branch as Handle() for a created pipeline.
     [[nodiscard]] vk::Pipeline HandleIfReady() const noexcept {
-        return ready.load(std::memory_order_acquire) ? *pipeline : vk::Pipeline{};
+        if (!ready.load(std::memory_order_acquire)) {
+            return vk::Pipeline{};
+        }
+        if (const VkPipeline better = relinked.load(std::memory_order_acquire)) [[unlikely]] {
+            return vk::Pipeline{better};
+        }
+        return *pipeline;
     }
+
+    void QueueRelink(std::function<vk::UniquePipeline()> build);
 
     /// bbport: when a draw of this pipeline was first left out while it compiled (0: never).
     /// Only the thread recording draws uses it (Rasterizer::SkipUncompiledDraw).
@@ -132,6 +148,17 @@ protected:
 
     /// bbport: cleared by a graphics pipeline whose creation went to a compile thread.
     std::atomic<bool> ready{true};
+
+public:
+    mutable std::atomic<bool> manifest_taken{false};
+
+private:
+    std::atomic<VkPipeline> relinked{VK_NULL_HANDLE};
+    vk::UniquePipeline relinked_pipeline;
+    std::atomic<bool> relink_pending{false};
+    std::atomic<bool> relink_cancel{false};
+
+protected:
     const Instance& instance;
     Scheduler& scheduler;
     DescriptorHeap& desc_heap;

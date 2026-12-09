@@ -35,7 +35,7 @@ reason in the log. The game decides which position and state it records in its s
 
 ## Named copies and deletion
 
-Both launchers offer **Saves → Create named save…**. Names allow 1–80 letters, numbers,
+The launcher offers **Saves → Create named save…**. Names allow 1–80 letters, numbers,
 spaces, hyphens or underscores. Reusing a name never overwrites an earlier snapshot.
 Named copies are excluded from automatic retention cleanup and can be restored through
 the same list as automatic backups. Their labels are stored alongside the savedata.

@@ -274,7 +274,7 @@ void main() {
                         }
                     }
                 }
-                c = min(c, vec3(RADIANCE_CLAMP));
+                c = mix(min(c, vec3(RADIANCE_CLAMP)), vec3(0.0), isnan(c));
                 const float r = l / radius;
                 slice += c * (w * emit * (1.0 - r * r));
             }
@@ -347,8 +347,28 @@ layout(binding = 1) uniform texture2D gi_tex;
 layout(binding = 2, rgba16f) uniform image2D color_img;
 layout(binding = 3) uniform texture2D albedo_tex;
 layout(binding = 4) uniform texture2D ao_tex;
+layout(std430, binding = 5) buffer Guard { uint clamped; } guard;
 
 const float ALBEDO = 0.5;
+const float HALF_MAX = 65504.0;
+
+vec3 guardScene(vec3 c, inout bool clamped) {
+    const bvec3 nan = isnan(c);
+    const bvec3 big = greaterThan(abs(c), vec3(HALF_MAX));
+    if (any(nan) || any(big)) {
+        clamped = true;
+        c = mix(c, sign(c) * HALF_MAX, big);
+        c = mix(c, vec3(0.0), nan);
+    }
+    return c;
+}
+
+void keepGuarded(ivec2 pixel, vec4 color, bool clamped) {
+    if (clamped) {
+        atomicAdd(guard.clamped, 1u);
+        imageStore(color_img, pixel, color);
+    }
+}
 
 float sampleAo(ivec2 pixel) {
     const ivec2 ao_size = textureSize(ao_tex, 0);
@@ -368,8 +388,12 @@ void main() {
     if (pixel.x >= int(size.x) || pixel.y >= int(size.y)) {
         return;
     }
+    vec4 color = imageLoad(color_img, pixel);
+    bool clamped = false;
+    color.rgb = guardScene(color.rgb, clamped);
     const vec4 geo = texelFetch(geo_tex, pixel, 0);
     if (geo.w <= 0.0) {
+        keepGuarded(pixel, color, clamped);
         return;
     }
 
@@ -394,10 +418,10 @@ void main() {
         weight += w;
     }
     if (weight <= 1e-4) {
+        keepGuarded(pixel, color, clamped);
         return;
     }
     const vec3 light = sum / weight;
-    vec4 color = imageLoad(color_img, pixel);
     vec3 tint;
     if (albedo_on > 0.5) {
         tint = texelFetch(albedo_tex, pixel, 0).rgb;
@@ -409,7 +433,11 @@ void main() {
     if (ao_amount > 0.0) {
         add *= max(1.0 - ao_amount * (1.0 - clamp(sampleAo(pixel), 0.0, 1.0)), 0.0);
     }
-    color.rgb = (history & 2u) != 0u ? add : color.rgb + add;
+    add = guardScene(add, clamped);
+    color.rgb = guardScene((history & 2u) != 0u ? add : color.rgb + add, clamped);
+    if (clamped) {
+        atomicAdd(guard.clamped, 1u);
+    }
     imageStore(color_img, pixel, color);
 }
 

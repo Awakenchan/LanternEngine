@@ -19,7 +19,10 @@
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "bbport_toggles.h"
+#include "engine/vram_census.h"
+#include "video_core/renderer_vulkan/vk_vram_owners.h"
 #include "lantern_anti_lag.h"
+#include "lantern_switches.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -421,6 +424,21 @@ bool Instance::CreateDevice() {
         LOG_INFO(Render_Vulkan, "- extendedDynamicState3ColorWriteMask: {}",
                  dynamic_state_3_features.extendedDynamicState3ColorWriteMask);
     }
+    const auto has_extension = [&](std::string_view name) {
+        return std::ranges::find(available_extensions, name) != available_extensions.end();
+    };
+    if (Lantern::Switches::Get().gpl_fast_link && has_extension(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+        has_extension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+        const auto gpl_features = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                                               vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
+        const auto gpl_properties = physical_device.getProperties2<
+            vk::PhysicalDeviceProperties2, vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>();
+        gpl_fast_link =
+            gpl_features.get<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>().graphicsPipelineLibrary &&
+            gpl_properties.get<vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>().graphicsPipelineLibraryFastLinking &&
+            add_extension(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+            add_extension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+    }
     custom_border_color = add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     depth_clip_control = add_extension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
     depth_clip_enable = add_extension(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
@@ -681,13 +699,15 @@ bool Instance::CreateDevice() {
         return std::find(available_extensions.begin(), available_extensions.end(), extension) !=
                available_extensions.end();
     };
-    if (BbSettings::Get().startup_effects[BbSettings::EffectRayTracing] &&
+    ray_query_possible =
         vk12_features.bufferDeviceAddress && vk13_features.synchronization2 &&
         feature_chain.get<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>().accelerationStructure &&
         feature_chain.get<vk::PhysicalDeviceRayQueryFeaturesKHR>().rayQuery &&
         extension_available(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
         extension_available(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
-        extension_available(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
+        extension_available(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+    if (ray_query_possible && (Lantern::Switches::Get().rt_extensions ||
+                               BbSettings::RayScene(BbSettings::Get().startup_effects))) {
         ray_query = add_extension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
                     add_extension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
                     add_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME);
@@ -951,7 +971,14 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceRayQueryFeaturesKHR{
             .rayQuery = true,
         },
+        vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT{
+            .graphicsPipelineLibrary = true,
+        },
     };
+
+    if (!gpl_fast_link) {
+        device_chain.unlink<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
+    }
 
     if (!ray_query) {
         device_chain.unlink<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>();
@@ -1145,6 +1172,83 @@ void VmaDeviceUsage(u64& block_bytes, u64& allocation_bytes) {
     }
 }
 
+bool VideoMemoryGlance(u64& vram, u64& cache, u64& shared) {
+    vram = cache = shared = 0;
+    if (!stats_instance) {
+        return false;
+    }
+    const vk::PhysicalDevice physical = stats_instance->GetPhysicalDevice();
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT driver{};
+    vk::PhysicalDeviceMemoryProperties2 props{};
+    const bool counted = stats_instance->CanReportMemoryUsage();
+    if (counted) {
+        props.pNext = &driver;
+    }
+    physical.getMemoryProperties2(&props);
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> ours{};
+    if (!counted) {
+        vmaGetHeapBudgets(stats_instance->GetAllocator(), ours.data());
+    }
+    const auto& heaps = props.memoryProperties;
+    for (u32 heap = 0; heap < heaps.memoryHeapCount; ++heap) {
+        const u64 used = counted ? driver.heapUsage[heap] : ours[heap].usage;
+        if (heaps.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+            vram += used;
+        } else {
+            shared += used;
+        }
+    }
+    cache = std::min(BbStats::live_image_bytes.load(std::memory_order_relaxed), vram);
+    return true;
+}
+
+void LogVideoMemoryCensus() {
+    BbEngine::VramCensus::Parts parts;
+    u64 cache = 0, shared = 0;
+    if (!VideoMemoryGlance(parts.used, cache, shared)) {
+        return;
+    }
+    if (stats_instance->CanReportMemoryUsage()) {
+        parts.budget = stats_instance->GetDeviceMemoryBudgetNow();
+    }
+    parts.images = BbStats::vk_image_bytes.load(std::memory_order_relaxed);
+    parts.cache_images = BbStats::live_image_bytes.load(std::memory_order_relaxed);
+    parts.ui_images = BbStats::ui_image_bytes.load(std::memory_order_relaxed);
+    parts.game_data = BbStats::residency_alloc_bytes.load(std::memory_order_relaxed);
+    parts.game_data_unused = BbStats::residency_unused_bytes.load(std::memory_order_relaxed);
+    parts.staging = BbStats::staging_vram_bytes.load(std::memory_order_relaxed);
+    parts.engine_buffers = BbStats::engine_buffer_bytes.load(std::memory_order_relaxed);
+    parts.cache_vulkan = BbStats::cache_vk_bytes.load(std::memory_order_relaxed);
+    parts.cache_extra_copies = BbStats::cache_extra_copy_bytes.load(std::memory_order_relaxed);
+    parts.freeing = BbStats::freeing_image_bytes.load(std::memory_order_relaxed);
+    {
+        using BbEngine::VramOwners::Owner;
+        const auto owners = VramOwners::ledger.Snapshot();
+        const auto at = [&](Owner owner) { return owners[std::size_t(owner)]; };
+        parts.rt_scratch = at(Owner::RtScratch);
+        parts.rt_positions = at(Owner::RtPositions);
+        parts.rt_structures = at(Owner::RtStructures);
+        parts.rt_images = at(Owner::RtImages);
+        parts.rt = parts.rt_scratch + parts.rt_positions + parts.rt_structures + parts.rt_images;
+        parts.rt_pool_held = VramOwners::rt_pool_held_bytes.load(std::memory_order_relaxed);
+        parts.rt_pool_used = VramOwners::rt_pool_used_bytes.load(std::memory_order_relaxed);
+        parts.upscaler = at(Owner::Upscaler);
+        parts.presenter = at(Owner::Presenter);
+        parts.engine_owned = at(Owner::EngineBuffers) + at(Owner::StreamBuffers) + at(Owner::PageTable);
+        parts.unnamed = at(Owner::Unnamed);
+        for (std::size_t i = 0; i < owners.size(); ++i) {
+            if (Owner(i) != Owner::GameData) {
+                parts.vma_noted += owners[i];
+            }
+        }
+        stats_instance->GetVmaHeapBytes(parts.vma_blocks, parts.vma_allocations);
+        parts.swapchain = VramOwners::swapchain_bytes.load(std::memory_order_relaxed);
+    }
+    char line[1280];
+    BbEngine::VramCensus::Format(line, sizeof line, parts);
+    std::printf("%s\n", line);
+}
+
 void Instance::CreateAllocator() {
     const VmaVulkanFunctions functions = {
         .vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
@@ -1256,6 +1360,14 @@ void Instance::CollectPhysicalMemoryInfo() {
             largest_heap_size = memory_props.memoryHeaps[i].size;
         }
     }
+    constexpr u64 kSmallVramBytes = 3_GB;
+    if (!IsIntegrated() && largest_heap_size != 0 && largest_heap_size < kSmallVramBytes) {
+        std::printf("GPU: warning, %llu MiB of VRAM is under the 3 GB the game needs; it starts, but "
+                    "busy scenes can stop it with out of video memory (exit 23). Keep Display > "
+                    "Output resolution at 1280x720 with a lower upscaler preset, \"Use more "
+                    "VRAM for textures\" off, and resolution or heap patches and texture mods off\n",
+                    (unsigned long long)(largest_heap_size >> 20));
+    }
     const char* low_vram_env = std::getenv("BB_AMD_LOW_VRAM");
     low_vram_amd = low_vram_env && low_vram_env[0] == '1';
     if (!low_vram_env && properties.vendorID == 0x1002 && !IsIntegrated() &&
@@ -1362,6 +1474,17 @@ u64 Instance::GetDeviceMemoryUsage() const {
         total_usage += memory_budget_props.heapUsage[heap];
     }
     return total_usage;
+}
+
+void Instance::GetVmaHeapBytes(u64& blocks, u64& allocations) const {
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(allocator, budgets);
+    blocks = 0;
+    allocations = 0;
+    for (const size_t heap : valid_heaps) {
+        blocks += budgets[heap].statistics.blockBytes;
+        allocations += budgets[heap].statistics.allocationBytes;
+    }
 }
 
 u64 Instance::GetVmaFreeInBlocks() const {

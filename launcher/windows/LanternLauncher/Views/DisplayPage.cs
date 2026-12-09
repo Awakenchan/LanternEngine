@@ -95,6 +95,61 @@ namespace BloodborneLauncher.Views
             customRow.IsVisible = !Named(Ini.Get("output_res", "1920x1080"));
         }
 
+        private void FrameRateRows()
+        {
+            static string Number(int fps) => fps.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var box = new TextBox { Width = 72, Watermark = Number(GameEnvironment.CustomFpsDefault), Text = Number(GameEnvironment.CustomFps(S)) };
+            SettingRow customRow = null!;
+            TextBlock customNote = null!;
+
+            void Keep(int fps)
+            {
+                S.Set("fps_custom", fps);
+                box.Text = Number(fps);
+                SetHint(customNote, null);
+                Ws.SaveSoon();
+            }
+
+            void ApplyCustom()
+            {
+                if (GameEnvironment.ParseCustomFps(box.Text) is { } fps) Keep(fps);
+                else SetHint(customNote, L.F($"A whole number from {GameEnvironment.CustomFpsMin} to {GameEnvironment.CustomFpsMax}"));
+            }
+
+            AppButton Step(string text, int by)
+            {
+                var button = new AppButton { Text = text, Width = 40, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                button.SetTip(by < 0 ? L.T("1 FPS lower") : L.T("1 FPS higher"));
+                button.Click += (_, _) => Keep(Math.Clamp((GameEnvironment.ParseCustomFps(box.Text) ?? GameEnvironment.CustomFps(S)) + by,
+                    GameEnvironment.CustomFpsMin, GameEnvironment.CustomFpsMax));
+                return button;
+            }
+
+            ComboRow(SymbolRegular.Gauge24, L.T("Frame rate"),
+                L.T("Lantern Engine runs the game at the rate you pick and keeps its timing right there, also when a scene runs slower. 30 FPS is the game's own"),
+                Choices.FpsModes, () => S.Str("fps_mode"),
+                v =>
+                {
+                    S.Set("fps_mode", v);
+                    customRow.IsVisible = v == Choices.Custom;
+                    if (v == Choices.Custom) ApplyCustom();
+                });
+            box.TextChanged += (_, _) =>
+            {
+                if (GameEnvironment.ParseCustomFps(box.Text) is not { } fps || fps == S.Int("fps_custom")) return;
+                S.Set("fps_custom", fps);
+                SetHint(customNote, null);
+                Ws.SaveSoon();
+            };
+            box.LostFocus += (_, _) => ApplyCustom();
+            box.KeyDown += (_, e) => { if (e.Key == Key.Enter) ApplyCustom(); };
+            customRow = Add(Card(SymbolRegular.NumberSymbol24, L.T("Custom frame limit"),
+                L.F($"Frames per second, {GameEnvironment.CustomFpsMin} to {GameEnvironment.CustomFpsMax}. Type a number, or use - and + with a controller"),
+                Row(box, Step("-", -1), Step("+", 1)),
+                out customNote));
+            customRow.IsVisible = S.Str("fps_mode") == Choices.Custom;
+        }
+
         private void IniSlider(SymbolRegular icon, string title, double min, double max, string key, Panel? into = null,
             double step = 0.05, double fallback = 1.0) =>
             SliderRow(icon, title, null, min, max, step, () => ParseDouble(Ini.Get(key, Fmt(fallback)), fallback), v => Ini.Set(key, Fmt(v)), into: into);
@@ -128,22 +183,22 @@ namespace BloodborneLauncher.Views
             var screenMore = Advanced();
             IniCombo(SymbolRegular.ArrowSync24, L.T("Live resolution change"),
                 L.T("Change the resolution in the game menu without restarting. Off is faster; turn on only if you switch resolutions in game"), Choices.LiveResolution, "live_resolution", into: screenMore);
-            SettingCombo(SymbolRegular.Image24, L.T("Presentation mode"), null, Choices.PresentModes, "present_mode", into: screenMore);
+            IniCombo(SymbolRegular.Image24, L.T("Presentation mode"), MenuKey.Text(L.T("Also in the game menu (Insert), where a change applies at once"), Ini), Choices.PresentModes, "present_mode", into: screenMore);
 
             Group(L.T("Frame rate"));
-            SettingCombo(SymbolRegular.Gauge24, L.T("Frame rate"), L.T("Lantern Engine runs the game at the rate you pick and keeps its timing right there, also when a scene runs slower. 30 FPS is the game's own"), Choices.FpsModes, "fps_mode");
+            FrameRateRows();
 
             Group(L.T("FPS counter"));
-            IniToggle(SymbolRegular.DataUsage24, L.T("Show FPS"), L.T("Also in game: Insert or L3 + R3"), "show_fps");
+            IniToggle(SymbolRegular.DataUsage24, L.T("Show FPS"), MenuKey.Text(L.T("Also in game: Insert or L3 + R3"), Ini), "show_fps");
             IniToggle(SymbolRegular.Wrench24, L.T("Note while shaders build"),
-                L.T("\"Building shaders\" in a corner while the game builds shaders for a place it shows for the first time. Also in game: Insert or L3 + R3"),
+                MenuKey.Text(L.T("\"Building shaders\" in a corner while the game builds shaders for a place it shows for the first time. Also in game: Insert or L3 + R3"), Ini),
                 "compile_note");
             IniCombo(SymbolRegular.PositionToFront24, L.T("FPS counter position"), null, new Choice[]
             {
                 new(L.T("Top right"), "0"), new(L.T("Top left"), "1"), new(L.T("Bottom right"), "2"), new(L.T("Bottom left"), "3"), new(L.T("Top centre"), "4"),
             }, "fps_position");
             IniSlider(SymbolRegular.TextFontSize24, L.T("FPS counter size"), 0.75, 2.0, "fps_scale");
-            IniCombo(SymbolRegular.Color24, L.T("FPS counter text colour"), L.T("Any colour in game: Insert or L3 + R3 › Other"), new Choice[]
+            IniCombo(SymbolRegular.Color24, L.T("FPS counter text colour"), MenuKey.Text(L.T("Any colour in game: Insert or L3 + R3 › Other"), Ini), new Choice[]
             {
                 new(L.T("White"), "#FFFFFF"), new(L.T("Yellow"), "#FFD54A"), new(L.T("Green"), "#7CFC8A"), new(L.T("Cyan"), "#6FE3FF"),
                 new(L.T("Red"), "#FF5A5A"), new(L.T("Orange"), "#FFA040"), new(L.T("Pink"), "#FF8AD8"), new(L.T("Black"), "#000000"),
@@ -163,9 +218,11 @@ namespace BloodborneLauncher.Views
                          (SymbolRegular.ResizeLarge24, "show_fps_upscaler", L.T("Upscaler")),
                          (SymbolRegular.DeveloperBoard24, "show_fps_cpu", L.T("CPU usage")),
                          (SymbolRegular.Gauge24, "show_fps_gpu", L.T("GPU usage")),
+                         (SymbolRegular.DataUsage24, "show_fps_vram", L.T("Video memory")),
+                         (SymbolRegular.History24, "show_fps_clock", L.T("Clock")),
                      })
             {
-                var fallback = key is "show_fps_cpu" or "show_fps_gpu" ? "0" : "1";
+                var fallback = key is "show_fps_cpu" or "show_fps_gpu" or "show_fps_vram" or "show_fps_clock" ? "0" : "1";
                 ToggleRow(icon, title, L.T("Shown in the FPS counter"), () => Ini.Get(key, fallback) == "1", v => Ini.Set(key, v ? "1" : "0"), fpsParts);
                 fpsParts.Children[^1].Margin = new Thickness(24, 0, 0, 0);
             }
@@ -202,11 +259,11 @@ namespace BloodborneLauncher.Views
                 Choices.HdrUiColor, () => Ini.Get("hdr_ui_color", "1"), v => Ini.Set("hdr_ui_color", v), hdrMore);
 
             Group(L.T("Language"));
-            ComboRow(SymbolRegular.LocalLanguage24, L.T("In-game menu language"), L.T("The port's settings menu (Insert or L3 + R3)"),
+            ComboRow(SymbolRegular.LocalLanguage24, L.T("In-game menu language"), MenuKey.Text(L.T("The port's settings menu (Insert or L3 + R3)"), Ini),
                 Choices.MenuLanguages, () => Ini.Get("menu_language", "en"), v => Ini.Set("menu_language", v));
             SettingCombo(SymbolRegular.Translate24, L.T("Game language"), L.T("The game's own text and voices"), Choices.GameLanguages, "language");
             SettingCombo(SymbolRegular.Keyboard24, L.T("In-game menu shortcut"),
-                L.T("What opens the port's settings menu while playing. Applied on the next launch"), Choices.OverlayKeys, "overlay_keys");
+                L.T("What opens the port's settings menu while playing. Applied on the next launch"), MenuKey.Choices(Choices.OverlayKeys, Ini), "overlay_keys");
         }
     }
 }

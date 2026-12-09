@@ -12,6 +12,13 @@
 #include "engine/gx_objects.h"
 #include "bbport_sections.h"
 #include "bbport_toggles.h"
+#include "lantern_switches.h"
+#include "video_core/texture_cache/rt_region_rules.h"
+#include "engine/loading.h"
+#include "engine/vram_return.h"
+#include "engine/vram_release.h"
+#include "engine/vram_targets.h"
+#include "engine/game_status.h"
 #include "bbport_free_check.h"
 #include "engine/key_prompts.h"
 #include "engine/hud_clean.h"
@@ -41,6 +48,7 @@
 #include "video_core/texture_cache/overlap_diagnostics.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
+#include "video_core/renderer_vulkan/vk_vram_owners.h"
 
 namespace VideoCore {
 
@@ -551,6 +559,7 @@ bool TextureCache::StoreTiledImage(ImageId image_id, bool partial) {
         Image& other = slot_images[other_id];
         RefreshTrace::Mark(other, "CPU dirty (tiled image stored)", address, size);
         other.flags |= ImageFlagBits::CpuDirty;
+        BbEngine::GxTextureViews::Moved(other.view_entry);
         UntrackImage(other_id);
     }
     return stored;
@@ -676,6 +685,7 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
             // Untrack the image, so that the range is unprotected and the guest can write freely.
             RefreshTrace::Mark(image, "CPU dirty", addr, size);
             image.flags |= ImageFlagBits::CpuDirty;
+            BbEngine::GxTextureViews::Moved(image.view_entry);
             PageManager::NoteImageFault(image.info.guest_address, image.info.guest_size,
                                         image.info.size.width, image.info.size.height,
                                         u32(image.info.pixel_format), u32(image.info.tile_mode));
@@ -831,8 +841,29 @@ bool TextureCache::UiReplacementsLoaded() {
     return !Pack().keys.empty();
 }
 
+void TextureCache::SetUiKey(Image& image, u64 key) {
+    if (image.ui_key == key) {
+        return;
+    }
+    std::scoped_lock lk{ui_sources_mutex};
+    if (image.ui_key) {
+        if (const auto it = ui_sources.find(image.ui_key); it != ui_sources.end() && --it->second == 0) {
+            ui_sources.erase(it);
+        }
+    }
+    image.ui_key = key;
+    if (key) {
+        ++ui_sources[key];
+    }
+}
+
+bool TextureCache::UiSourceCached(u64 key) {
+    std::scoped_lock lk{ui_sources_mutex};
+    return ui_sources.contains(key);
+}
+
 void TextureCache::NoteUiTexture(Image& image) {
-    image.ui_key = 0;
+    SetUiKey(image, 0);
     const UiPack& pack = Pack();
     const ImageInfo& info = image.info;
     if (pack.keys.empty() || info.props.is_depth || info.resources.layers != 1 || info.size.depth != 1 ||
@@ -857,7 +888,7 @@ void TextureCache::NoteUiTexture(Image& image) {
         const auto it = pack.keys.find(hash);
         if (it != pack.keys.end() && it->second.width == info.size.width && it->second.height == info.size.height &&
             it->second.size == size) {
-            image.ui_key = hash;
+            SetUiKey(image, hash);
             return;
         }
     }
@@ -868,6 +899,9 @@ Image* TextureCache::UiReplacement(const Image& image) {
         return nullptr;
     }
     if (const auto it = ui_images.find(image.ui_key); it != ui_images.end()) {
+        if (const auto use = ui_use.find(image.ui_key); use != ui_use.end()) {
+            use->second.last_second = BbStats::coarse_second.load(std::memory_order_relaxed);
+        }
         return it->second.get();
     }
     if (ui_missing.count(image.ui_key) || ui_bytes >= kUiBudget) {
@@ -886,6 +920,14 @@ Image* TextureCache::UiReplacement(const Image& image) {
     if (!ReadUiFile(pack.dir / name, pixels, w, h)) {
         ui_missing.insert(image.ui_key);
         return nullptr;
+    }
+    if (ui_freed_keys.erase(image.ui_key) && !BbEngine::Loading::ScreenUp()) {
+        ++ui_play_reloads;
+        if (ui_reload_reports < kUiFreedReportCap) {
+            ++ui_reload_reports;
+            std::printf("UI textures: art freed on a loading screen read and uploaded again in play (%llu so far)\n",
+                        (unsigned long long)ui_play_reloads);
+        }
     }
     const vk::Format format = UiFormat(image.info.pixel_format);
     // A BC1 the game reads as RGB has no alpha: its three-colour blocks' fourth texel is opaque
@@ -913,6 +955,131 @@ Image* TextureCache::UiReplacement(const Image& image) {
                     image.info.size.height, w, h, static_cast<unsigned long long>(ui_bytes >> 20));
     }
     return out;
+}
+
+void TextureCache::ReportTextureLookups() {
+    const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+    const bool loading = BbEngine::Loading::ScreenUp();
+    const bool area_change = loading != lookups_loading;
+    lookups_loading = loading;
+    if (!area_change && frame / 300 == lookups_report_frame / 300) {
+        return;
+    }
+    lookups_report_frame = frame;
+    std::printf("Texture lookups: %llu returned an image of another size or format (%llu size, %llu format), %llu of "
+                "them after a newer target at that address; %llu served as a target's top-left region%s\n",
+                static_cast<unsigned long long>(lookups_other_size + lookups_other_format),
+                static_cast<unsigned long long>(lookups_other_size),
+                static_cast<unsigned long long>(lookups_other_format),
+                static_cast<unsigned long long>(lookups_after_newer),
+                static_cast<unsigned long long>(lookups_regions), area_change ? " (area change)" : "");
+    std::fflush(stdout);
+}
+
+Image* TextureCache::RegionReplacement(ImageId image_id, const ImageDesc& desc) {
+    ReportTextureLookups();
+    if (!image_id || desc.type != BindingType::Texture) {
+        return nullptr;
+    }
+    Image& served = slot_images[image_id];
+    const ImageInfo& want = desc.info;
+    if (served.info.guest_address != want.guest_address || desc.view_info.range.base.level != 0 ||
+        desc.view_info.range.base.layer != 0) {
+        return nullptr;
+    }
+    const bool other_size = served.info.size.width != want.size.width || served.info.size.height != want.size.height;
+    const bool other_format = served.info.pixel_format != want.pixel_format;
+    if (!other_size && !other_format) {
+        return nullptr;
+    }
+    const auto shape = [](const ImageInfo& info) {
+        return RtRegionRules::Shape{
+            .base = info.guest_address,
+            .width = info.size.width,
+            .height = info.size.height,
+            .depth = info.size.depth,
+            .levels = info.resources.levels,
+            .layers = info.resources.layers,
+            .samples = info.num_samples,
+            .format = static_cast<u32>(info.pixel_format),
+            .is_depth = info.props.is_depth,
+        };
+    };
+    const auto asked = shape(want);
+    ImageId source_id = image_id;
+    bool newer = false;
+    {
+        std::scoped_lock lock{mutex};
+        ForEachImageInRegion(want.guest_address, want.guest_size, [&](ImageId id, Image& other) {
+            if (id == image_id || other.info.guest_address != want.guest_address ||
+                other.image_uid <= served.image_uid || False(other.flags & ImageFlagBits::GpuModified) ||
+                other.info.pixel_format != want.pixel_format) {
+                return;
+            }
+            newer = true;
+            const RtRegionRules::Use use{};
+            if ((RtRegionRules::SamplesTopLeft(asked, shape(other.info), use) ||
+                 (other.info.size.width == want.size.width && other.info.size.height == want.size.height)) &&
+                other.image_uid > slot_images[source_id].image_uid) {
+                source_id = id;
+            }
+        });
+    }
+    Image& source = slot_images[source_id];
+    const RtRegionRules::Use use{
+        .texture = true,
+        .view_level = 0,
+        .view_layer = 0,
+        .gpu_written = True(source.flags & ImageFlagBits::GpuModified),
+    };
+    static const bool on = Lantern::Switches::Get().texture_regions;
+    const bool exact_newer = source_id != image_id && source.info.size.width == want.size.width &&
+                             source.info.size.height == want.size.height;
+    if (on && exact_newer) {
+        return &source;
+    }
+    if (!on || !RtRegionRules::SamplesTopLeft(asked, shape(source.info), use)) {
+        lookups_other_size += other_size;
+        lookups_other_format += !other_size && other_format;
+        lookups_after_newer += newer;
+        return nullptr;
+    }
+    const auto key = RtRegionRules::KeyOf(asked);
+    const auto map_key = std::make_tuple(key.base, key.width, key.height, key.format);
+    auto it = rt_regions.find(map_key);
+    if (it != rt_regions.end() && !RtRegionRules::KeepRegion(it->second.source_uid, source.image_uid)) {
+        ReclaimUiImage(std::move(it->second.image));
+        rt_regions.erase(it);
+        it = rt_regions.end();
+    }
+    if (it == rt_regions.end()) {
+        if (rt_regions.size() >= RtRegionRules::MaxRegions) {
+            for (auto& [k, region] : rt_regions) {
+                ReclaimUiImage(std::move(region.image));
+            }
+            rt_regions.clear();
+        }
+        ImageInfo info = source.info;
+        info.size.width = want.size.width;
+        info.size.height = want.size.height;
+        info.resources.levels = 1;
+        info.resources.layers = 1;
+        auto image = std::make_unique<Image>(instance, runtime, slot_image_views, info);
+        it = rt_regions.emplace(map_key, RtRegion{std::move(image), source.image_uid}).first;
+        if (rt_region_reports < 16) {
+            ++rt_region_reports;
+            std::printf("Texture regions: T# %ux%u over render target 0x%llx %ux%u format %s samples its top-left region "
+                        "(copied at every bind)\n",
+                        want.size.width, want.size.height, static_cast<unsigned long long>(source.info.guest_address),
+                        source.info.size.width, source.info.size.height,
+                        vk::to_string(source.info.pixel_format).c_str());
+            std::fflush(stdout);
+        }
+    }
+    Image* region = it->second.image.get();
+    runtime.CopyImage(&source, region);
+    ++lookups_regions;
+    return region;
 }
 
 // Scales the rectangle of `src` (`src_w` wide) up `s` times into the same rectangle of `dst`
@@ -968,7 +1135,10 @@ Image* TextureCache::UploadUi(u64 key, std::vector<u8>& pixels, int w, int h, vk
         lw = std::max(1u, lw / 2);
         lh = std::max(1u, lh / 2);
     }
-    auto replacement = std::make_unique<Image>(instance, runtime, slot_image_views, info);
+    auto replacement = [&] {
+        const BbEngine::VramOwners::Scope owner{BbEngine::VramOwners::Owner::UiArt};
+        return std::make_unique<Image>(instance, runtime, slot_image_views, info);
+    }();
     scheduler.EndRendering();
     // A level at a time: a 4096x4096 chain (85 MB) at once is most of the stream buffer.
     auto& stream = buffer_cache.GetStreamBuffer();
@@ -984,9 +1154,86 @@ Image* TextureCache::UploadUi(u64 key, std::vector<u8>& pixels, int w, int h, vk
         runtime.UploadImage(replacement.get(), &stream, {&copy, 1});
     }
     ui_bytes += bytes;
+    BbStats::ui_image_bytes.store(ui_bytes, std::memory_order_relaxed);
+    ui_use[key] = {bytes, BbStats::coarse_second.load(std::memory_order_relaxed)};
     Image* out = replacement.get();
     ui_images.emplace(key, std::move(replacement));
     return out;
+}
+
+void TextureCache::ReclaimUiImage(std::unique_ptr<Image> image) {
+    scheduler.DeferOperation([this, copy = std::move(image)]() mutable {
+        for (auto& backing : copy->backing_images) {
+            for (const ImageViewId view : backing.image_view_ids) {
+                slot_image_views.erase(view);
+            }
+        }
+        copy.reset();
+    });
+}
+
+void TextureCache::FreeUiImage(std::unordered_map<u64, std::unique_ptr<Image>>::iterator it) {
+    const u64 key = it->first;
+    u64 bytes = 0;
+    if (const auto use = ui_use.find(key); use != ui_use.end()) {
+        bytes = std::min(ui_bytes, use->second.bytes);
+        ui_bytes -= bytes;
+        ui_use.erase(use);
+    }
+    if (ImageFreeDelayFrames() != 0) {
+        std::scoped_lock lk{graveyard_mutex};
+        ui_graveyard.push_back({gc_tick, std::move(it->second), bytes});
+        ui_grave_bytes += bytes;
+    } else {
+        ReclaimUiImage(std::move(it->second));
+    }
+    ui_images.erase(it);
+    BbStats::ui_image_bytes.store(ui_bytes, std::memory_order_relaxed);
+}
+
+void TextureCache::TrimUiArt() {
+    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+    const bool loading = BbEngine::Loading::ScreenUp();
+    if (ui_was_loading && !loading) {
+        ui_area_start = now;
+    }
+    ui_was_loading = loading;
+    if (ui_images.empty() || !BbEngine::VramReturn::UiScanDue(loading, now, ui_scan_second)) {
+        return;
+    }
+    ui_scan_second = now;
+    if (!ui_rule_told) {
+        ui_rule_told = true;
+        std::printf("UI textures: on a loading screen, art unused for %u s goes once its game texture left the cache "
+                    "or it was not shown since the last area change; only binds through UiReplacement count as "
+                    "shown, a GX texture bind that skips it draws the game's own texture and leaves the art's last "
+                    "use as it was\n",
+                    BbEngine::VramReturn::kUiIdleSeconds);
+    }
+    const u64 before = ui_bytes;
+    for (auto it = ui_images.begin(); it != ui_images.end();) {
+        const auto next = std::next(it);
+        const bool hud = std::ranges::any_of(hud_copies, [&](const auto& copy) { return copy.first == it->first; });
+        const auto use = ui_use.find(it->first);
+        const u32 last = use == ui_use.end() ? now : use->second.last_second;
+        if (BbEngine::VramReturn::UiMayFree(now, last, hud, UiSourceCached(it->first), ui_area_start)) {
+            ui_freed_keys.insert(it->first);
+            FreeUiImage(it);
+        }
+        it = next;
+    }
+    if (ui_bytes == before) {
+        return;
+    }
+    ui_freed_bytes += before - ui_bytes;
+    if (ui_freed_reports < kUiFreedReportCap) {
+        ++ui_freed_reports;
+        std::printf("UI textures: %llu MiB of art unused for %u s freed during a loading screen (%llu MiB so far, "
+                    "%llu MiB kept, %llu freed ones reloaded in play)\n",
+                    (unsigned long long)((before - ui_bytes) >> 20), BbEngine::VramReturn::kUiIdleSeconds,
+                    (unsigned long long)(ui_freed_bytes >> 20), (unsigned long long)(ui_bytes >> 20),
+                    (unsigned long long)ui_play_reloads);
+    }
 }
 
 // The HUD's sheet is never replaced (key prompts are drawn into it), and the gaps between its
@@ -1004,7 +1251,7 @@ void TextureCache::CleanHud(Image& image, const std::vector<u8>& sheet) {
     }
     const u8* data = sheet.data();
     const u64 key = XXH3_64bits(data, sheet.size()) ^ 0x6875642d636c65ull; // "hud-cle"
-    image.ui_key = key;
+    SetUiKey(image, key);
     if (ui_images.count(key)) {
         return;
     }
@@ -1050,22 +1297,11 @@ void TextureCache::CleanHud(Image& image, const std::vector<u8>& sheet) {
     hud_copies.emplace_back(key, ui_bytes - before);
     constexpr std::size_t kHudCopies = 3;
     while (hud_copies.size() > kHudCopies) {
-        const auto [old, bytes] = hud_copies.front();
+        const u64 old = hud_copies.front().first;
         hud_copies.pop_front();
-        const auto it = ui_images.find(old);
-        if (it == ui_images.end()) {
-            continue;
+        if (const auto it = ui_images.find(old); it != ui_images.end()) {
+            FreeUiImage(it);
         }
-        scheduler.DeferOperation([this, copy = std::move(it->second)]() mutable {
-            for (auto& backing : copy->backing_images) {
-                for (const ImageViewId view : backing.image_view_ids) {
-                    slot_image_views.erase(view);
-                }
-            }
-            copy.reset();
-        });
-        ui_images.erase(it);
-        ui_bytes -= bytes;
     }
     if (art) {
         std::printf("UI textures: the HUD's sheet drawn from its 4K art (%d key prompts scaled up into it)\n", scaled);
@@ -1150,6 +1386,7 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
         // Ensure image is reuploaded when accessed again.
         RefreshTrace::Mark(image, "GPU dirty", address, max_size);
         image.flags |= ImageFlagBits::GpuDirty;
+        BbEngine::GxTextureViews::Moved(image.view_entry);
     });
 }
 
@@ -1252,6 +1489,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         // Keep bound attachments valid until the renderer notices the replacement.
         if (source_image.binding.is_bound || source_image.binding.is_target) {
             source_image.binding.needs_rebind = 1u;
+            BbEngine::GxTextureViews::Moved(source_image.view_entry);
         }
         new_image.binding.is_target = source_image.binding.is_target;
         FreeImage(cache_image_id);
@@ -1380,6 +1618,7 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
     runtime.CopyMip(&source, &merged, mip, slice);
     if (source.binding.is_bound || source.binding.is_target) {
         source.binding.needs_rebind = 1u;
+        BbEngine::GxTextureViews::Moved(source.view_entry);
     }
     merged.binding.is_target |= source.binding.is_target;
     TraceOverlap(image_info, binding, cache_image_id, &source, "merge",
@@ -1404,6 +1643,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;
+        BbEngine::GxTextureViews::Moved(src_image.view_entry);
     }
 
     FreeImage(image_id);
@@ -1522,6 +1762,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         std::string_view reason = ReuseRejection(info, candidate.info, desc.type, exact_fmt, mip, slice);
         if (reason.empty() && info.props.is_depth && !candidate.info.props.is_depth) {
             reason = "depth requested of a color image";
+        }
+        if (reason.empty() && desc.type == BindingType::Texture && candidate.info.guest_address == info.guest_address &&
+            (candidate.info.size.width != info.size.width || candidate.info.size.height != info.size.height)) {
+            reason = "held image of another size at the base";
         }
         if (!reason.empty()) {
             NoteObjectPath(PathHeldRefused, reason.data(), reason.size());
@@ -1927,27 +2171,44 @@ void TextureCache::RefreshImage(Image& image) {
     CleanHud(image, keycaps);
 }
 
+u64 TextureCache::SamplerKey(const AmdGpu::Sampler& sampler, bool is_depth,
+                             float extra_lod_bias) noexcept {
+    // Compare and plain uses of one S# need separate samplers; so do extra LOD biases.
+    return HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
+                       u64(std::bit_cast<u32>(extra_lod_bias)));
+}
+
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
                                      AmdGpu::BorderColorBuffer border_color_base,
                                      const bool is_depth, float extra_lod_bias,
-                                     size_t* lru_id) {
-    // Compare and plain uses of one S# need separate samplers; so do extra LOD biases.
-    const u64 hash = HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
-                                 u64(std::bit_cast<u32>(extra_lod_bias)));
+                                     size_t* lru_id, u64* serial) {
+    const u64 hash = SamplerKey(sampler, is_depth, extra_lod_bias);
 
     std::scoped_lock lock{samplers_mutex};
     const auto [it, new_sampler] = samplers.try_emplace(hash, instance, sampler, border_color_base,
                                                         is_depth, extra_lod_bias);
     if (new_sampler) {
-        samplers.at(hash).lru_id = sampler_lru_cache.Insert(hash, gc_tick);
+        auto& made = samplers.at(hash);
+        made.lru_id = sampler_lru_cache.Insert(hash, gc_tick);
+        made.serial = ++sampler_serial;
+        sampler_writes.fetch_add(1, std::memory_order_relaxed);
     } else {
         sampler_lru_cache.Touch(it->second.lru_id, gc_tick);
     }
     if (lru_id) {
         *lru_id = it->second.lru_id;
     }
+    if (serial) {
+        *serial = it->second.serial;
+    }
 
     return it->second.Handle();
+}
+
+TextureCache::SamplerPeek TextureCache::PeekSampler(u64 key) {
+    std::scoped_lock lock{samplers_mutex};
+    const auto it = samplers.find(key);
+    return {it != samplers.end() ? it->second.serial : 0, sampler_writes.load(std::memory_order_relaxed)};
 }
 
 void TextureCache::RegisterImage(ImageId image_id) {
@@ -1965,6 +2226,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
     image.lru_touched_tick = gc_tick;
     ForEachPage(image.info.guest_address, image.info.guest_size,
                 [this, image_id](u64 page) { page_table[page].push_back(image_id); });
+    NoteImageUpload(image);
 }
 
 void TextureCache::UnregisterImage(ImageId image_id) {
@@ -1972,6 +2234,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                "Trying to unregister an already unregistered image");
     image.flags &= ~ImageFlagBits::Registered;
+    BbEngine::GxTextureViews::Moved(image.view_entry);
     ++registry_generation;
     if (BbEngine::GxObjects::TexturesOwned()) {
         BbEngine::GxObjects::DropHeldImage(image.image_uid);
@@ -2067,6 +2330,7 @@ void TextureCache::TrackImageTail(ImageId image_id) {
 void TextureCache::UntrackImage(ImageId image_id) {
     auto& image = slot_images[image_id];
     image.mip_hashes_current = false; // writes go unseen until it is tracked again
+    BbEngine::GxTextureViews::Moved(image.view_entry);
     if (!image.IsTracked()) {
         return;
     }
@@ -2082,6 +2346,7 @@ void TextureCache::UntrackImage(ImageId image_id) {
 void TextureCache::UntrackImageHead(ImageId image_id) {
     auto& image = slot_images[image_id];
     image.mip_hashes_current = false;
+    BbEngine::GxTextureViews::Moved(image.view_entry);
     const auto image_begin = image.info.guest_address;
     if (!image.IsTracked() || image_begin < image.track_addr) {
         return;
@@ -2101,6 +2366,7 @@ void TextureCache::UntrackImageHead(ImageId image_id) {
 void TextureCache::UntrackImageTail(ImageId image_id) {
     auto& image = slot_images[image_id];
     image.mip_hashes_current = false;
+    BbEngine::GxTextureViews::Moved(image.view_entry);
     const auto image_end = image.info.guest_address + image.info.guest_size;
     if (!image.IsTracked() || image.track_addr_end < image_end) {
         return;
@@ -2118,10 +2384,133 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
     UnwatchPages(addr, size);
 }
 
+void TextureCache::PublishImageCensus(u64 second) {
+    if (second - image_census_second < kImageCensusSeconds) {
+        return;
+    }
+    image_census_second = second;
+    u64 cache = 0, extra = 0, freeing = 0;
+    const auto backings = [](const Image& image, u64& all, u64& copies) {
+        for (const auto& backing : image.backing_images) {
+            all += backing.image.size_bytes;
+            if (backing.num_samples != image.info.num_samples) {
+                copies += backing.image.size_bytes;
+            }
+        }
+    };
+    std::unordered_set<u32> graves;
+    {
+        std::scoped_lock lk{graveyard_mutex};
+        u64 unused = 0;
+        for (const GraveImage& grave : image_graveyard) {
+            graves.insert(grave.image_id.index);
+            backings(slot_images[grave.image_id], freeing, unused);
+        }
+        freeing += ui_grave_bytes;
+    }
+    {
+        std::scoped_lock lock{mutex};
+        lru_cache.ForEachItemBelow(~u64(0) >> 1, [&](ImageId id) {
+            if (!graves.contains(id.index)) {
+                backings(slot_images[id], cache, extra);
+            }
+        });
+    }
+    BbStats::cache_vk_bytes.store(cache, std::memory_order_relaxed);
+    BbStats::cache_extra_copy_bytes.store(extra, std::memory_order_relaxed);
+    BbStats::freeing_image_bytes.store(freeing, std::memory_order_relaxed);
+    const u64 idle_tick = IdleWindowTick(second);
+    u64 idle = 0;
+    if (idle_tick != 0) {
+        std::scoped_lock lock{mutex};
+        u64 unused = 0;
+        lru_cache.ForEachItemBelow(~u64(0) >> 1, [&](ImageId id) {
+            const Image& image = slot_images[id];
+            if (!graves.contains(id.index) && image.tick_accessed_last < idle_tick) {
+                backings(image, idle, unused);
+            }
+        });
+    }
+    BbStats::image_idle_bytes.store(idle, std::memory_order_relaxed);
+    ReportImagesByUse(second, graves);
+}
+
+void TextureCache::ReportImagesByUse(u64 second, const std::unordered_set<u32>& graves) {
+    static const bool on = [] {
+        const char* env = std::getenv("LANTERN_VRAM_AREA_LINES");
+        return !(env && env[0] == '0');
+    }();
+    if (!on) {
+        return;
+    }
+    const u32 area = BbEngine::GameStatus::CurrentMap();
+    if (area == images_by_use_area && images_by_use_second != 0 && second - images_by_use_second < 60) {
+        return;
+    }
+    const bool changed = area != images_by_use_area;
+    images_by_use_area = area;
+    images_by_use_second = second;
+    namespace Use = BbEngine::VramTargets;
+    const u64 idle_tick = second >= Use::kIdleSeconds
+                              ? sched_tick_at_second[(second - Use::kIdleSeconds) % sched_tick_at_second.size()]
+                              : 0;
+    std::vector<Use::Item> items;
+    {
+        std::scoped_lock lock{mutex};
+        lru_cache.ForEachItemBelow(~u64(0) >> 1, [&](ImageId id) {
+            if (graves.contains(id.index)) {
+                return;
+            }
+            const Image& image = slot_images[id];
+            Use::Item item;
+            item.address = image.info.guest_address;
+            item.width = image.info.size.width;
+            item.height = image.info.size.height;
+            item.format = u32(image.info.pixel_format);
+            for (const auto& backing : image.backing_images) {
+                item.bytes += backing.image.size_bytes;
+                if (backing.num_samples != image.info.num_samples) {
+                    item.extra_copies += backing.image.size_bytes;
+                }
+            }
+            item.bound_as_target = image.usage.render_target || image.usage.depth_target;
+            item.attachment_usage = bool(image.usage_flags & (vk::ImageUsageFlagBits::eColorAttachment |
+                                                              vk::ImageUsageFlagBits::eDepthStencilAttachment));
+            item.idle = idle_tick != 0 && image.tick_accessed_last < idle_tick;
+            items.push_back(item);
+        });
+    }
+    const Use::Census census = Use::Count(items);
+    const u64 owners_targets =
+        Vulkan::VramOwners::ledger.Snapshot()[std::size_t(BbEngine::VramOwners::Owner::Targets)];
+    const u64 game_attachments = census.bytes[0] + census.bytes[1];
+    const std::string line =
+        Use::Format(census, [](u32 format) { return vk::to_string(vk::Format(format)); });
+    char area_text[64];
+    if (changed) {
+        std::snprintf(area_text, sizeof area_text, "; at the change to area %08x", area);
+    } else {
+        std::snprintf(area_text, sizeof area_text, "; in area %08x", area);
+    }
+    std::printf("%s; owners line's render targets %llu MiB, of them not the game's cached images (engine images "
+                "with attachment usage, images outside the cache) %llu MiB%s\n",
+                line.c_str(), (unsigned long long)(owners_targets >> 20),
+                (unsigned long long)((owners_targets > game_attachments ? owners_targets - game_attachments : 0) >> 20),
+                area_text);
+}
+
+u64 TextureCache::IdleWindowTick(u64 second) const {
+    if (second < BbEngine::VramTarget::kWindowSeconds) {
+        return 0;
+    }
+    return sched_tick_at_second[(second - BbEngine::VramTarget::kWindowSeconds) % sched_tick_at_second.size()];
+}
+
 void TextureCache::GarbageCollectImages() {
     const u64 second = u64(std::chrono::duration_cast<std::chrono::seconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
                                .count());
+    PublishImageCensus(second);
     if (instance.CanReportMemoryUsage()) {
         total_used_memory = instance.GetDeviceMemoryUsage();
         static const bool low_vram_gc = [this] {
@@ -2174,15 +2563,19 @@ void TextureCache::GarbageCollectImages() {
         gc_second = second;
         BbStats::coarse_second.store(u32(second), std::memory_order_relaxed);
         gc_tick_at_second[second % gc_tick_at_second.size()] = gc_tick;
+        sched_tick_at_second[second % sched_tick_at_second.size()] = scheduler.CurrentTick();
     }
     if (BbToggle::Disabled(BbToggle::TextureCollector)) {
         return;
     }
 
-    if (total_used_memory < trigger_gc_memory) {
+    const u64 target = BbStats::vram_target_bytes.load(std::memory_order_relaxed);
+    const u64 trigger = target != 0 ? std::min(trigger_gc_memory, target) : trigger_gc_memory;
+    if (total_used_memory < trigger) {
         gc_pressure_latched = false;
         return;
     }
+    const u64 window_tick = IdleWindowTick(second);
     static const u64 idle_seconds = [] {
         const char* env = std::getenv("BB_GC_IDLE_SECONDS");
         return std::clamp<u64>(env ? std::strtoull(env, nullptr, 10) : 20, 1, 63);
@@ -2191,6 +2584,8 @@ void TextureCache::GarbageCollectImages() {
     const u64 idle_tick =
         gc_tick_at_second[(second - idle_seconds) % gc_tick_at_second.size()];
     std::scoped_lock lock{mutex};
+    const u64 used_before = total_used_memory;
+    u64 pressure_evictions = 0;
     bool pressured = false;
     bool aggresive = false;
     u64 below_tick = 0;
@@ -2253,7 +2648,18 @@ void TextureCache::GarbageCollectImages() {
             BbStats::gc_kept_images.fetch_add(1, std::memory_order_relaxed);
             return false;
         };
+        const bool target_release = BbEngine::VramTarget::Over(total_used_memory, target) && !pressured && !aggresive;
         if (download && !pressured) {
+            const u32 idle = window_tick != 0 && image.tick_accessed_last < window_tick
+                                 ? BbEngine::VramTarget::kWindowSeconds
+                                 : 0;
+            if (!target_release || !BbEngine::VramTarget::MayRelease(total_used_memory, target, idle)) {
+                return keep();
+            }
+        }
+        const u64 thrash_key = ThrashKey(image.info);
+        if (ThrashKept(thrash_key, u32(second), total_used_memory >= critical_gc_memory)) {
+            gc_thrash_kept += BbEngine::GcMarks::FirstInReport(image.gc_seen_thrash, gc_report_id);
             return keep();
         }
         // bbport (GPU hang guard): in use in the last frames (see GcRecentFrames), or by GPU
@@ -2261,6 +2667,9 @@ void TextureCache::GarbageCollectImages() {
         if (recent_tick != 0 && (image.tick_accessed_last >= recent_tick ||
                                  !scheduler.IsFree(image.tick_accessed_last))) {
             gc_recent_kept += BbEngine::GcMarks::FirstInReport(image.gc_seen_recent, gc_report_id);
+            return keep();
+        }
+        if (download && target_release && !target_writebacks.Take(u32(second))) {
             return keep();
         }
         bool written_back = false;
@@ -2311,6 +2720,23 @@ void TextureCache::GarbageCollectImages() {
         }
         ++gc_evictions;
         BbStats::gc_freed_images.fetch_add(1, std::memory_order_relaxed);
+        if (pressured || aggresive || target_release) {
+            if (pressured || aggresive) {
+                ++pressure_evictions;
+            } else {
+                u64 bytes = 0;
+                for (const auto& backing : image.backing_images) {
+                    bytes += backing.image.size_bytes;
+                }
+                BbStats::target_images_released.fetch_add(1, std::memory_order_relaxed);
+                BbStats::target_image_bytes_released.fetch_add(bytes, std::memory_order_relaxed);
+                if (download) {
+                    BbStats::target_image_writebacks.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            std::scoped_lock thrash_lock{thrash_mutex};
+            thrash_guard.Evicted(thrash_key, u32(second));
+        }
         FreeImage(image_id);
 
         if (total_used_memory < critical_gc_memory) {
@@ -2329,11 +2755,19 @@ void TextureCache::GarbageCollectImages() {
     };
 
     configure(false);
+    if (second - thrash_prune_second >= BbEngine::VramRelease::kThrashWindowSeconds) {
+        thrash_prune_second = second;
+        std::scoped_lock thrash_lock{thrash_mutex};
+        thrash_guard.Prune(u32(second));
+    }
     lru_cache.ForEachItemBelow(below_tick, clean_up);
 
     if (total_used_memory >= critical_gc_memory) {
         configure(true);
         lru_cache.ForEachItemBelow(below_tick, clean_up);
+    }
+    if (pressure_evictions != 0) {
+        BbStats::image_pressure_second.store(u32(second), std::memory_order_relaxed);
     }
     gc_pressure_latched = BbEngine::GcMarks::Latch(gc_hysteresis, gc_pressure_latched,
                                                    total_used_memory, pressure_gc_memory);
@@ -2342,23 +2776,67 @@ void TextureCache::GarbageCollectImages() {
         const auto now = std::chrono::steady_clock::now();
         if (now - gc_report_time >= std::chrono::seconds(5)) {
             std::printf("Texture cache: memory pressure, %llu of %llu MiB (critical %llu, "
-                        "non-image %llu MiB): "
+                        "non-image %llu MiB; this pass %llu -> %llu MiB): "
                         "%llu images evicted, %llu written back, %llu tiled written back, "
-                        "%llu tiled images kept (%llu partly unwatched), %llu images in use kept "
-                        "since the last report\n",
+                        "%llu tiled images kept (%llu partly unwatched), %llu images in use kept, "
+                        "%llu kept as evicted and uploaded again within %u s (%llu such uploads so far) "
+                        "since the last report; the game's data counts as tight meanwhile\n",
                         (unsigned long long)(total_used_memory >> 20),
                         (unsigned long long)(pressure_gc_memory >> 20),
                         (unsigned long long)(critical_gc_memory >> 20),
                         (unsigned long long)(gc_non_image_memory >> 20),
+                        (unsigned long long)(used_before >> 20), (unsigned long long)(total_used_memory >> 20),
                         (unsigned long long)gc_evictions, (unsigned long long)gc_downloads,
                         (unsigned long long)gc_tiled_written, (unsigned long long)gc_tiled_kept,
-                        (unsigned long long)gc_tiled_refused, (unsigned long long)gc_recent_kept);
+                        (unsigned long long)gc_tiled_refused, (unsigned long long)gc_recent_kept,
+                        (unsigned long long)gc_thrash_kept, BbEngine::VramRelease::kThrashWindowSeconds,
+                        (unsigned long long)thrash_uploads.load(std::memory_order_relaxed));
             gc_report_time = now;
             ++gc_report_id;
             gc_evictions = gc_downloads = gc_tiled_written = gc_tiled_kept = gc_tiled_refused =
-                gc_recent_kept = 0;
+                gc_recent_kept = gc_thrash_kept = 0;
         }
     }
+}
+
+u64 TextureCache::ThrashKey(const ImageInfo& info) {
+    return BbEngine::VramRelease::ImageKey({
+        .guest_address = info.guest_address,
+        .guest_size = info.guest_size,
+        .format = u32(info.pixel_format),
+        .width = info.size.width,
+        .height = info.size.height,
+        .depth = info.size.depth,
+        .tile_mode = u32(info.tile_mode),
+        .levels = info.resources.levels,
+        .layers = info.resources.layers,
+    });
+}
+
+void TextureCache::NoteImageUpload(const Image& image) {
+    const u64 key = ThrashKey(image.info);
+    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+    bool thrash = false;
+    {
+        std::scoped_lock thrash_lock{thrash_mutex};
+        thrash = thrash_guard.Uploaded(key, now);
+    }
+    if (!thrash) {
+        return;
+    }
+    BbStats::image_thrash_uploads.fetch_add(1, std::memory_order_relaxed);
+    const u64 count = thrash_uploads.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (thrash_reports.fetch_add(1, std::memory_order_relaxed) < kThrashReportCap) {
+        std::printf("Texture cache: a %llu KiB image evicted under %u s ago was uploaded again; it is kept "
+                    "for %u s unless VRAM is critical (%llu such uploads so far)\n",
+                    (unsigned long long)(image.info.guest_size >> 10), BbEngine::VramRelease::kThrashWindowSeconds,
+                    BbEngine::VramRelease::kThrashKeepSeconds, (unsigned long long)count);
+    }
+}
+
+bool TextureCache::ThrashKept(u64 key, u32 now, bool critical) {
+    std::scoped_lock thrash_lock{thrash_mutex};
+    return thrash_guard.Keep(key, now, critical);
 }
 
 void TextureCache::GarbageCollectSamplers() {
@@ -2388,6 +2866,7 @@ void TextureCache::GarbageCollectSamplers() {
         samplers.erase(hash);
         sampler_lru_cache.Free(lru_id);
         ++sampler_generation; // remembered handles may be gone (SamplerGeneration)
+        sampler_writes.fetch_add(1, std::memory_order_relaxed);
         return false;
     };
 
@@ -2412,6 +2891,7 @@ void TextureCache::RunGarbageCollector() {
     FlushImageGraveyard();
 
     GarbageCollectImages();
+    TrimUiArt();
     GarbageCollectSamplers();
 }
 
@@ -2450,6 +2930,7 @@ void TextureCache::DeleteImage(ImageId image_id) {
         runtime.scene_targets->Forget(image.image_uid);
     }
 
+    SetUiKey(image, 0);
     // bbport (GPU hang guard): kept for ImageFreeDelayFrames() frames first (FlushImageGraveyard).
     if (ImageFreeDelayFrames() != 0) {
         std::scoped_lock lk{graveyard_mutex};
@@ -2479,6 +2960,11 @@ void TextureCache::FlushImageGraveyard() {
         // Deferred again: freed once the GPU has finished everything recorded until now.
         ReclaimImage(image_graveyard.front().image_id);
         image_graveyard.pop_front();
+    }
+    while (!ui_graveyard.empty() && ui_graveyard.front().gc_tick + delay <= gc_tick) {
+        ui_grave_bytes -= std::min(ui_grave_bytes, ui_graveyard.front().bytes);
+        ReclaimUiImage(std::move(ui_graveyard.front().image));
+        ui_graveyard.pop_front();
     }
 }
 

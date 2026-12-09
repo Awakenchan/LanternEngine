@@ -222,13 +222,11 @@ bool WindowInBackground() {
 }
 
 u32 BackgroundFrameLimit() {
-    static const u32 limit = [] {
-        const char* online = std::getenv("BB_ONLINE");
-        if (online && online[0] == '1') return 0u;
-        const char* env = std::getenv("BB_BACKGROUND_FPS");
-        return env && env[0] ? u32(std::clamp(std::atoi(env), 0, 240)) : 30u;
+    static const bool online = [] {
+        const char* env = std::getenv("BB_ONLINE");
+        return env && env[0] == '1';
     }();
-    return limit;
+    return BbSettings::BackgroundFrameLimit(BbSettings::Get().background_fps.load(std::memory_order_relaxed), online);
 }
 
 void WindowSDL::BeginTextInput(const std::string& initial, const std::string& prompt) {

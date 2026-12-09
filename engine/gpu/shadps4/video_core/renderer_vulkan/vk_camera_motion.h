@@ -47,6 +47,9 @@ public:
         previous_jitter = jitter;
         jitter = value;
     }
+    [[nodiscard]] bool Jittered() const noexcept {
+        return jitter[0] != 0.0f || jitter[1] != 0.0f;
+    }
 
     [[nodiscard]] bool Enabled() const noexcept {
         return debug_overlay || for_upscaler;

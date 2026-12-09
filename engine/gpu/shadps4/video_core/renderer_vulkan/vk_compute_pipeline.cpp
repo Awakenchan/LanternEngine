@@ -126,6 +126,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         job->info.stage.pNext = shader_ci.pNext ? &job->subgroup_size : nullptr;
         ready.store(false, std::memory_order_relaxed);
         if (warmup) {
+            warmup->owners.push_back(this);
             warmup->jobs.push_back([this, job, device, cache = pipeline_cache, name = debug_str] {
                 auto [result, created] = device.createComputePipelineUnique(cache, job->info);
                 if (result == vk::Result::eSuccess) {

@@ -21,10 +21,12 @@ struct Step {
     std::string_view name;
     Mode mode = Off;
     std::atomic<std::uint64_t> checked{0}, differ{0};
+    std::atomic<bool> boxed{false};
+    std::atomic<const char*> unchecked_why{nullptr};
     std::uint64_t shown_checked = 0, shown_differ = 0;
 };
 
-inline constexpr int kMaxSteps = 8;
+inline constexpr int kMaxSteps = 16;
 inline Step g_steps[kMaxSteps];
 inline std::atomic<int> g_count{0};
 inline std::atomic<std::uint64_t> g_refused{0};
@@ -47,6 +49,14 @@ inline Step* Register(std::string_view name, Mode mode) {
     g_steps[count].mode = mode;
     g_count.store(count + 1, std::memory_order_release);
     return &g_steps[count];
+}
+
+inline void Box(Step* step) {
+    if (step) step->boxed.store(true, std::memory_order_release);
+}
+
+inline void Explain(Step* step, const char* why) {
+    if (step) step->unchecked_why.store(why, std::memory_order_relaxed);
 }
 
 inline void Note(Step* step, bool same) {

@@ -121,6 +121,8 @@ struct Buffer {
                     vk::ExternalMemoryHandleTypeFlagBits handle_type, vk::BufferUsageFlags usage,
                     std::string_view debug_name);
 
+    explicit Buffer(const Vulkan::Instance& instance, vk::DeviceMemory memory, u64 size_bytes_, u32 memory_type,
+                    std::string_view debug_name);
     Buffer& operator=(const Buffer&) = delete;
     Buffer(const Buffer&) = delete;
 

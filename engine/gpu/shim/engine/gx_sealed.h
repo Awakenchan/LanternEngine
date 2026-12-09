@@ -21,7 +21,7 @@ namespace BbEngine::GxSealed {
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 
-inline constexpr int kMutants = 3;
+inline constexpr int kMutants = 5;
 
 inline bool Holds(u64 base, u64 bytes, u64 address, u64 size) {
     return address >= base && LANTERN_SEALED_PICK(3, address - base <= bytes, address - base < bytes) &&
@@ -56,6 +56,9 @@ inline constexpr bool LayoutEvent(Retired why) {
 }
 inline constexpr bool OwnSite(Retired why) {
     return why == ByFault || why == ByAsset || why == ByImageStore || LayoutEvent(why);
+}
+inline bool Refreshes(Retired why) {
+    return LANTERN_SEALED_PICK(4, why == ByGpuWrite || LayoutEvent(why) || why == ByCpuWrite, why == ByGpuWrite || LayoutEvent(why));
 }
 
 inline constexpr std::size_t kBufferObjectBytes = 0x58;
@@ -92,13 +95,14 @@ enum Refusal : std::uint8_t {
     RefusedNotGeometry,
     RefusedUnorderedAccess,
     RefusedStreamOutput,
+    RefusedCpuAccess,
     RefusedDynamic,
     RefusedUsage,
     RefusedNoData,
     kRefusals
 };
 inline constexpr const char* kRefusalNames[kRefusals] = {"sealable", "not a buffer", "neither VB nor IB", "UAV",
-                                                         "stream output", "dynamic", "dynamic or staging usage",
+                                                         "stream output", "CPU access", "dynamic", "dynamic or staging usage",
                                                          "default without data"};
 
 inline constexpr Refusal SealRule(const BufferTraits& t) {
@@ -106,6 +110,7 @@ inline constexpr Refusal SealRule(const BufferTraits& t) {
     if (!(t.bind & (kBindVertex | kBindIndex))) return RefusedNotGeometry;
     if (t.bind & kBindUnorderedAccess) return RefusedUnorderedAccess;
     if (t.bind & kBindStreamOutput) return RefusedStreamOutput;
+    if (t.cpu_access) return RefusedCpuAccess;
     if (t.dynamic) return RefusedDynamic;
     if (t.usage != UsageImmutable && t.usage != UsageDefault) return RefusedUsage;
     if (t.usage == UsageDefault && !t.has_data) return RefusedNoData;
@@ -166,7 +171,7 @@ class Registry {
 public:
     explicit Registry(u32 capacity = 1u << 18) : capacity_(capacity), entries_(new Entry[capacity]) {}
 
-    u32 Seal(u64 base, u64 size) {
+    u32 Seal(u64 base, u64 size, u32* generation = nullptr) {
         if (!size) return 0;
         std::scoped_lock lock(mutex_);
         RetireOverlapsLocked(base, size, ByOverlap);
@@ -182,7 +187,8 @@ public:
         Entry& e = entries_[id];
         e.base = base;
         e.size = size;
-        e.generation.fetch_add(1, std::memory_order_release);
+        const u32 published = e.generation.fetch_add(1, std::memory_order_release) + 1;
+        if (generation) *generation = published;
         e.live.store(true, std::memory_order_release);
         by_base_[base] = id;
         sealed_.fetch_add(1, std::memory_order_release);
@@ -200,6 +206,16 @@ public:
     void TrackRetired() {
         std::scoped_lock lock(mutex_);
         track_ = true;
+    }
+
+    void RefreshOnGpuSideChanges() {
+        std::scoped_lock lock(mutex_);
+        refresh_ = true;
+    }
+
+    u64 RefreshedCount(Retired why) const {
+        std::scoped_lock lock(mutex_);
+        return refreshed_[why];
     }
 
     bool RetiredAt(u64 address, Retired* why) const {
@@ -228,6 +244,26 @@ public:
         const Entry& e = entries_[hit.id];
         return e.live.load(std::memory_order_acquire) && e.generation.load(std::memory_order_acquire) == hit.generation;
     }
+
+    bool LiveGeneration(u32 id, u32* generation) const {
+        if (!id || id >= capacity_) return false;
+        const Entry& e = entries_[id];
+        const bool live = e.live.load(std::memory_order_acquire);
+        *generation = e.generation.load(std::memory_order_acquire);
+        return live;
+    }
+
+    bool Describe(u32 id, u32 generation, u64* base, u64* size) const {
+        if (!id || id >= capacity_) return false;
+        std::scoped_lock lock(mutex_);
+        const Entry& e = entries_[id];
+        if (!e.live.load(std::memory_order_relaxed) || e.generation.load(std::memory_order_relaxed) != generation) return false;
+        *base = e.base;
+        *size = e.size;
+        return true;
+    }
+
+    u32 Capacity() const { return capacity_; }
 
     u64 Sealed() const { return sealed_.load(std::memory_order_acquire); }
     u64 RetiredCount(Retired why) const { return retired_[why]; }
@@ -262,7 +298,11 @@ private:
         if (at != by_base_.begin()) --at;
         while (at != by_base_.end() && at->first < address + size) {
             Entry& e = entries_[at->second];
-            if (e.base + e.size > address) {
+            if (e.base + e.size > address && refresh_ && Refreshes(why)) {
+                e.generation.fetch_add(LANTERN_SEALED_PICK(5, 0u, 1u), std::memory_order_release);
+                ++refreshed_[why];
+                ++at;
+            } else if (e.base + e.size > address) {
                 e.live.store(false, std::memory_order_release);
                 e.generation.fetch_add(1, std::memory_order_release);
                 free_.push_back(at->second);
@@ -290,5 +330,7 @@ private:
     };
     std::map<u64, RetiredRange> retired_at_;
     bool track_ = false;
+    bool refresh_ = false;
+    u64 refreshed_[kRetiredKinds]{};
 };
 }

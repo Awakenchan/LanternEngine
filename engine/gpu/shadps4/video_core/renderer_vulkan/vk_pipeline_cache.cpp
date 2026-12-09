@@ -14,6 +14,7 @@
 #include <unordered_set>
 
 #include "engine/gx_records.h"
+#include "engine/proof_box.h"
 #include "lantern_switches.h"
 #include "bbport_sections.h"
 #include "common/hash.h"
@@ -34,12 +35,18 @@
 #include "video_core/cache_file.h"
 #include "video_core/renderer_vulkan/driver_cache_save.h"
 #include "video_core/renderer_vulkan/pipeline_cache_blob.h"
+#include "video_core/renderer_vulkan/pipeline_compile_queue.h"
+#include "engine/gx_shader_store.h"
+#include "video_core/renderer_vulkan/rt_live_rules.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_effect_shaders.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
 #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_pipeline_creation.h"
+#include "video_core/renderer_vulkan/pipeline_library.h"
+#include "video_core/renderer_vulkan/pipeline_manifest.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -631,18 +638,7 @@ const Shader::RuntimeInfo& PipelineCache::BuildRuntimeInfo(PipelineSelection& se
         break;
     }
     case HwStage::Compute: {
-        const auto& cs_pgm = liverpool->GetCsRegs();
-        info.props.num_user_data = cs_pgm.settings.num_user_regs;
-        info.props.num_allocated_vgprs = cs_pgm.settings.num_vgprs * 4;
-        info.props.fp_denorm_mode32 = cs_pgm.settings.fp_denorm_mode32;
-        info.props.fp_denorm_mode16_64 = cs_pgm.settings.fp_denorm_mode64;
-        info.props.fp_round_mode32 = cs_pgm.settings.fp_round_mode32;
-        info.props.fp_round_mode16_64 = cs_pgm.settings.fp_round_mode64;
-        info.hw.cs.workgroup_size = {cs_pgm.num_thread_x.full, cs_pgm.num_thread_y.full,
-                                     cs_pgm.num_thread_z.full};
-        info.hw.cs.tgid_enable = {cs_pgm.IsTgidEnabled(0), cs_pgm.IsTgidEnabled(1),
-                                  cs_pgm.IsTgidEnabled(2)};
-        info.hw.cs.shared_memory_size = cs_pgm.SharedMemSize();
+        CreationLift::FillCompute(info, liverpool->GetCsRegs());
         break;
     }
     default:
@@ -801,6 +797,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     profile.fragment_exact_fp = !switch_on("BB_FS_CONTRACT");
     // bbport: manual interpolation only where it matters; BB_INTERP_HW=0 for every input.
     profile.manual_interpolation_all = profile.needs_manual_interpolation && !switch_on("BB_INTERP_HW");
+    profile.container_lean_flat = Lantern::Switches::Get().container_lean_flat && Lifter::ContainerEnabled() &&
+                                  Lifter::GetMode() != Lifter::Mode::Off;
+    if (profile.container_lean_flat) {
+        std::printf("Container lift: the flat table is bound only to shaders that read it (LANTERN_CONTAINER_LEAN_FLAT=1)\n");
+    }
     if (profile.uniform_constant_buffers) {
         std::printf("Native shaders: constant buffers as uniform buffers (BB_NATIVE_SHADERS=0: "
                     "legacy), %s, %s, stages: %s (BB_UBO_STAGES), user data in %s "
@@ -832,8 +833,26 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         std::printf("Pipeline memo: %s (LANTERN_PIPELINE_MEMO), the registers' pipeline is still used\n",
                     memo_mode == BbEngine::Batch::Compare ? "probed and compared" : "probed");
     }
+    ids_mode = BbEngine::PipelineIds::Mode(BbEngine::Batch::Switch("LANTERN_PIPELINE_IDS"));
+    if (ids_mode == BbEngine::PipelineIds::Compare) {
+        ids_step = BbEngine::Batch::Register("pipeline ids (id tuple's pipeline vs the key's)", BbEngine::Batch::Compare);
+        BbEngine::Batch::Box(ids_step);
+    }
+    if (ids_mode != BbEngine::PipelineIds::Off) {
+        std::printf("Pipeline ids: LANTERN_PIPELINE_IDS=%d, %s\n", int(ids_mode),
+                    ids_mode == BbEngine::PipelineIds::On
+                        ? "a draw's pipeline is found by its interned stage, vertex input, blend and raster ids"
+                        : "every draw is looked up by its key and the id tuple's pipeline is compared");
+    }
     CreateNativeCache();
     WarmUp();
+    creation_lift_on = Lantern::Switches::Get().gx_compute_lift && Lifter::ContainerEnabled() &&
+                       Lifter::GetMode() != Lifter::Mode::Off;
+    if (creation_lift_on) {
+        CreationLift::Start(profile);
+        BbEngine::GxShaderStore::SetComputeSink(&CreationLift::Queue);
+        std::printf("Compute lift at creation: on (LANTERN_GX_COMPUTE_LIFT=1), GX's compute shaders are lifted through the container path when made\n");
+    }
     StartDriverCacheSaver();
     std::scoped_lock lock{Registry().mutex};
     Registry().caches.push_back(this);
@@ -912,11 +931,17 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
             return nullptr;
         }
     }
+    if ((prepared.key.motion_vectors & Shader::MotionVectors::VertexCapture) &&
+        !position_capture.load(std::memory_order_relaxed)) {
+        reason = Memo::NoPipeline;
+        return nullptr;
+    }
     const auto it = graphics_pipelines.find(prepared.key, prepared.key_hash);
     if (it == graphics_pipelines.end()) {
         reason = Memo::NoPipeline;
         return nullptr;
     }
+    if (PipelineManifest::First(*it->second)) PipelineManifest::Taken('g', std::hash<GraphicsPipelineKey>{}(prepared.key), false);
     reason = Memo::Used;
     return it->second.get();
 }
@@ -1054,6 +1079,7 @@ void PipelineCache::NoteMemo() {
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params,
                                                            const PreparedDraw* prepared,
                                                            u64 gx_record) {
+    FollowPositionCapture();
     fresh_flats.Reset();
     if (memo_mode == BbEngine::Batch::Off) {
         return SelectGraphicsPipeline(params, prepared, gx_record);
@@ -1096,7 +1122,8 @@ const GraphicsPipeline* PipelineCache::SelectGraphicsPipeline(const DrawIndirect
         prepared_reason = Memo::Records;
     } else if (prepared) {
         BbSections::ScopeA prepared_scope{BbSections::APrepared};
-        if (const auto* pipeline = TryPreparedPipeline(*prepared, prepared_reason)) {
+        if (const auto* pipeline = TryPreparedPipeline(*prepared, prepared_reason);
+            pipeline && !CompilingCapture(pipeline)) {
             used_prepared = prepared;
             return pipeline;
         }
@@ -1110,7 +1137,7 @@ const GraphicsPipeline* PipelineCache::SelectGraphicsPipeline(const DrawIndirect
             NoteGxRecords();
             if (BbEngine::GxRecords::Checked()) {
                 gx_expected = memo->second.pipeline;
-            } else if (RestoreGxPipeline(memo->second, gx_use)) {
+            } else if (RestoreGxPipeline(memo->second, gx_use) && !CompilingCapture(memo->second.pipeline)) {
                 return memo->second.pipeline;
             }
         } else {
@@ -1141,10 +1168,37 @@ const GraphicsPipeline* PipelineCache::SelectGraphicsPipeline(const DrawIndirect
         }
         return pipeline;
     };
-    const auto [it, is_new] = graphics_pipelines.try_emplace(sel.graphics_key);
-    if (is_new) {
+    bool is_new = false;
+    const GraphicsPipeline* const pipeline = PipelineByIds(is_new);
+    if (PipelineManifest::First(*pipeline)) PipelineManifest::Taken('g', std::hash<GraphicsPipelineKey>{}(sel.graphics_key), is_new);
+    const GraphicsPipeline* chosen = PlainWhileCompiling(pipeline);
+    return chosen == pipeline ? remember(chosen) : chosen;
+}
+
+const GraphicsPipeline* PipelineCache::PipelineByIds(bool& is_new) {
+    namespace Ids = BbEngine::PipelineIds;
+    const Ids::Use use = Ids::Judge(BbEngine::ProofBox::Live(ids_mode), ids_off);
+    Ids::Tuple tuple;
+    bool known = false;
+    const GraphicsPipeline* by_tuple = nullptr;
+    if (use != Ids::Use::Key) {
+        ++ids_counts.n[Ids::Lookups];
+        const auto* bytes = reinterpret_cast<const u8*>(&sel.graphics_key);
+        known = pipeline_ids.Of(std::span<const u8>(bytes, sizeof(GraphicsPipelineKey)), tuple, ids_counts);
+        if (!known) ++ids_counts.n[Ids::Refused];
+        by_tuple = pipeline_id_table.Find(tuple, known);
+        ++ids_counts.n[by_tuple ? Ids::TupleHits : Ids::TupleMisses];
+        if (by_tuple && use == Ids::Use::Tuple) {
+            NotePipelineIds();
+            return by_tuple;
+        }
+    }
+    const auto [it, fresh] = graphics_pipelines.try_emplace(sel.graphics_key);
+    is_new = fresh;
+    if (fresh) {
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(sel.graphics_key);
         LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
+        if (pipeline_ready_counts) [[unlikely]] pipeline_compile_stats.new_pipeline_stages.fetch_add(u64(std::ranges::count_if(sel.infos, [](const auto* info) { return info != nullptr; })), std::memory_order_relaxed);
         CompileTimer timer;
 
         GraphicsPipeline::SerializationSupport sdata{};
@@ -1167,7 +1221,93 @@ const GraphicsPipeline* PipelineCache::SelectGraphicsPipeline(const DrawIndirect
         }
         sel.fetch_shader.reset();
     }
-    return remember(it->second.get());
+    const GraphicsPipeline* const by_key = it->second.get();
+    if (use == Ids::Use::Key) {
+        return by_key;
+    }
+    if (use == Ids::Use::TupleAndCheck && by_tuple) {
+        ++ids_counts.n[Ids::Checked];
+        const bool same = Ids::Same(by_tuple, by_key);
+        if (ids_step) {
+            BbEngine::Batch::Note(ids_step, same);
+        }
+        if (!same) {
+            ++ids_counts.n[Ids::Differ];
+            ids_off = true;
+            char line[512];
+            Ids::FormatDifference(line, sizeof line, tuple, std::hash<GraphicsPipelineKey>{}(sel.graphics_key),
+                                  std::hash<GraphicsPipelineKey>{}(by_tuple->GetGraphicsKey()));
+            std::printf("%s\n", line);
+            std::fflush(stdout);
+            pipeline_id_table.ForgetAll();
+            return by_key;
+        }
+    }
+    pipeline_id_table.Remember(tuple, known, by_key);
+    NotePipelineIds();
+    return by_key;
+}
+
+void PipelineCache::ForgetPipelineIds(const GraphicsPipelineKey& key) {
+    if (const auto it = graphics_pipelines.find(key); it != graphics_pipelines.end()) {
+        ids_counts.n[BbEngine::PipelineIds::Forgotten] += pipeline_id_table.Forget(it->second.get());
+    }
+}
+
+void PipelineCache::NotePipelineIds() {
+    namespace Ids = BbEngine::PipelineIds;
+    if (!Lantern::Switches::Get().frame_stats || (ids_counts.n[Ids::Lookups] % Ids::kPublishEvery) != 0) {
+        return;
+    }
+    std::array<std::size_t, Ids::kKinds> distinct{};
+    for (u32 k = 0; k < Ids::kKinds; ++k) {
+        distinct[k] = pipeline_ids.Distinct(Ids::Kind(k));
+    }
+    char line[768];
+    Ids::FormatCounts(line, sizeof line, ids_mode, ids_counts, pipeline_id_table.Size(), distinct);
+    std::printf("%s\n", line);
+    std::fflush(stdout);
+}
+
+void PipelineCache::SetPositionCapture(bool enabled) {
+    position_capture.store(enabled, std::memory_order_relaxed);
+}
+
+void PipelineCache::FollowPositionCapture() {
+    const bool capture = position_capture.load(std::memory_order_relaxed);
+    if (capture == capture_seen.load(std::memory_order_relaxed)) {
+        return;
+    }
+    gx_pipelines.clear();
+    plain_variants.clear();
+    capture_seen.store(capture, std::memory_order_release);
+}
+
+bool PipelineCache::CompilingCapture(const GraphicsPipeline* pipeline) const noexcept {
+    return (pipeline->GetGraphicsKey().motion_vectors & Shader::MotionVectors::VertexCapture) != 0 &&
+           !pipeline->HandleIfReady();
+}
+
+const GraphicsPipeline* PipelineCache::PlainWhileCompiling(const GraphicsPipeline* capture) {
+    if (!CompilingCapture(capture)) {
+        return capture;
+    }
+    const auto [found, fresh] = plain_variants.try_emplace(capture, nullptr);
+    if (fresh) {
+        sel.hold_capture = true;
+        const bool plain_key = RefreshGraphicsKey(sel);
+        sel.hold_capture = false;
+        if (const auto plain = plain_key ? graphics_pipelines.find(sel.graphics_key) : graphics_pipelines.end();
+            plain != graphics_pipelines.end()) {
+            found->second = plain->second.get();
+        }
+    }
+    const GraphicsPipeline* plain = found->second;
+    if (!RtLive::PlainWhileCompiling(false, plain && plain->HandleIfReady())) {
+        return !fresh || RefreshGraphicsKey(sel) ? capture : nullptr;
+    }
+    capture_waits.fetch_add(1, std::memory_order_relaxed);
+    return plain;
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
@@ -1195,6 +1335,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
             module_related_pipelines[m].emplace_back(compute_key);
         }
     }
+    if (PipelineManifest::First(*it->second)) PipelineManifest::Taken('c', compute_key.value, is_new);
     return it->second.get();
 }
 
@@ -1242,7 +1383,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     }
     sel.motion = false;
     sel.capture = false;
-    if (position_capture) {
+    if (position_capture.load(std::memory_order_relaxed) && !sel.hold_capture) {
         u32 bound = 0;
         for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
             bound += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
@@ -1527,26 +1668,67 @@ bool PipelineCache::RefreshComputeKey() {
 
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                               const std::span<const u32>& code, size_t perm_idx,
-                                              Shader::Backend::Bindings& binding) {
+                                              Shader::Backend::Bindings& binding,
+                                              const Shader::Info* layout) {
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
+    if (pipeline_ready_counts) [[unlikely]] pipeline_compile_stats.stages_translated.fetch_add(1, std::memory_order_relaxed);
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
     CompileTimer timer;
 
-    const auto runtime_before = runtime_info; // the compile changes it (clip distance emulation)
-    const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
-    Shader::Native::Capture(info, runtime_before, code, profile);
-    Shader::Native::StoreState(info, runtime_before, code, perm_idx);
+    const auto runtime_before = runtime_info;
     const auto binding_before = binding;
-    auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
-    if (Lifter::GetMode() != Lifter::Mode::Off && !EffectShaders::KeepRecompiled(info)) {
-        auto lifted = Lifter::Lift(Lifter::MakeInput(info, runtime_before, profile, binding_before, code));
-        if (lifted.ok() && lifted.uses_tone_curve == info.uses_tone_curve) {
-            spv = std::move(lifted.spirv);
-        } else {
-            LOG_INFO(Render_Vulkan, "Lifter declined {:#x}: {}", info.pgm_hash, lifted.decline);
+    std::vector<u32> spv;
+    bool from_container = false;
+    const bool effect = EffectShaders::KeepRecompiledHash(info.pgm_hash, true, true) ||
+                        info.pgm_hash == EffectShaders::SsaoHash || info.pgm_hash == EffectShaders::SsrHash ||
+                        info.pgm_hash == EffectShaders::MotionBlurHash;
+    if (layout ? layout->from_container
+               : Lifter::ContainerEnabled() && Lifter::GetMode() != Lifter::Mode::Off && !effect) {
+        Shader::Info candidate = info;
+        auto why = Lifter::ContainerInfo(candidate, runtime_before, profile, code, Lifter::GuestFacts(code));
+        if (why.empty()) {
+            candidate.RefreshFlatBuf();
+            auto lifted = Lifter::LiftContainerInto(candidate, runtime_before, profile, binding_before, code, layout);
+            if (lifted.ok()) {
+                candidate.uses_tone_curve = lifted.uses_tone_curve;
+                info = std::move(candidate);
+                spv = std::move(lifted.spirv);
+                from_container = true;
+            } else {
+                why = "lift: " + lifted.decline;
+            }
+        }
+        if (!from_container) {
+            if (layout) {
+                LOG_ERROR(Render_Vulkan, "Container path declined permutation {} of {:#x}: {}", perm_idx,
+                          info.pgm_hash, why);
+            } else {
+                LOG_INFO(Render_Vulkan, "Container path declined {:#x}: {}", info.pgm_hash, why);
+            }
         }
     }
+    if (from_container) {
+        info.AddBindings(binding);
+    } else {
+        const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
+        Shader::Native::Capture(info, runtime_before, code, profile);
+        Shader::Native::StoreState(info, runtime_before, code, perm_idx);
+        spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+        if (Lifter::GetMode() != Lifter::Mode::Off && !EffectShaders::KeepRecompiled(info)) {
+            auto lifted = Lifter::Lift(Lifter::MakeInput(info, runtime_before, profile, binding_before, code));
+            if (lifted.ok() && lifted.uses_tone_curve == info.uses_tone_curve) {
+                spv = std::move(lifted.spirv);
+            } else {
+                LOG_INFO(Render_Vulkan, "Lifter declined {:#x}: {}", info.pgm_hash, lifted.decline);
+            }
+        }
+    }
+    return FinishModule(info, binding_before, std::move(spv), code, perm_idx);
+}
+
+vk::ShaderModule PipelineCache::FinishModule(Shader::Info& info, const Shader::Backend::Bindings& binding_before,
+                                             std::vector<u32> spv, std::span<const u32> code, size_t perm_idx) {
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     vk::ShaderModule module;
@@ -1611,7 +1793,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         }
         runtime_fault_recover = &recover;
         info.RefreshFlatBuf();
-        if (Shader::Native::CaptureEnabled()) Shader::Native::Capture(info, runtime_info, params.code, profile);
+        if (!info.from_container && Shader::Native::CaptureEnabled()) Shader::Native::Capture(info, runtime_info, params.code, profile);
         auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
         runtime_fault_recover = outer_recover;
         const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
@@ -1621,7 +1803,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         }
         info.AddBindings(binding);
         const size_t perm_idx = std::distance(program->modules.begin(), it);
-        if (!std::atomic_ref<bool>(it->state_stored).load(std::memory_order_relaxed) && Shader::Native::StatesEnabled()) { runtime_fault_recover = &recover; Shader::Native::StoreState(info, runtime_info, params.code, perm_idx); runtime_fault_recover = outer_recover; std::atomic_ref<bool>(it->state_stored).store(true, std::memory_order_relaxed); }
+        if (!info.from_container && !std::atomic_ref<bool>(it->state_stored).load(std::memory_order_relaxed) && Shader::Native::StatesEnabled()) { runtime_fault_recover = &recover; Shader::Native::StoreState(info, runtime_info, params.code, perm_idx); runtime_fault_recover = outer_recover; std::atomic_ref<bool>(it->state_stored).store(true, std::memory_order_relaxed); }
         worker.stages.push_back(
             {program, params.hash, hw_stage, info.pgm_base, &info.flattened_ud_buf});
         return std::make_tuple(&info, it->module, it->spec.fetch_shader_data,
@@ -1629,7 +1811,13 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     }
 
     auto it_pgm = program_cache.find(params.hash); // this thread is the only writer
+    bool adopted = false;
+    if (it_pgm == program_cache.end() && creation_lift_on && hw_stage == HwStage::Compute && AdoptCreated(params)) {
+        it_pgm = program_cache.find(params.hash);
+        adopted = it_pgm != program_cache.end();
+    }
     if (it_pgm == program_cache.end()) {
+        BbEngine::GxShaderStore::NoteTranslated(static_cast<u32>(hw_stage), params.hash, params.Base());
         auto new_program = std::make_unique<Program>(hw_stage, sw_stage, params);
         auto start = binding;
         const auto module =
@@ -1664,7 +1852,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         info.RefreshFlatBuf();
         fresh_flats.Note(&info, info.pgm_base, info.user_data.data(), info.user_data.size());
     }
-    if (Shader::Native::CaptureEnabled()) Shader::Native::Capture(info, runtime_info, params.code, profile);
+    if (!info.from_container && Shader::Native::CaptureEnabled()) Shader::Native::Capture(info, runtime_info, params.code, profile);
     auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
 
     size_t perm_idx = program->modules.size();
@@ -1677,15 +1865,16 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                       program->modules[program->last_used].spec == spec
                   ? program->modules.begin() + program->last_used
                   : std::ranges::find(program->modules, spec, &Program::Module::spec);
+    if (adopted) CreationLift::NoteFirstDispatch(it != program->modules.end());
     if (it != program->modules.end()) {
         program->last_used = std::distance(program->modules.begin(), it);
-        if (!std::atomic_ref<bool>(it->state_stored).load(std::memory_order_relaxed) && Shader::Native::StatesEnabled()) { Shader::Native::StoreState(info, runtime_info, params.code, program->last_used); std::atomic_ref<bool>(it->state_stored).store(true, std::memory_order_relaxed); }
+        if (!info.from_container && !std::atomic_ref<bool>(it->state_stored).load(std::memory_order_relaxed) && Shader::Native::StatesEnabled()) { Shader::Native::StoreState(info, runtime_info, params.code, program->last_used); std::atomic_ref<bool>(it->state_stored).store(true, std::memory_order_relaxed); }
     }
     if (it == program->modules.end()) {
         perm_idx = SavedPermutationIndex(program->modules, params.hash, spec);
         perm_hash = HashCombine(params.hash, perm_idx);
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
-        module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+        module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding, &info);
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
         std::unique_lock lk{programs_mutex};
@@ -1700,9 +1889,39 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                            program->modules[perm_idx].spec.fetch_shader_data, perm_hash);
 }
 
+bool PipelineCache::AdoptCreated(const Shader::ShaderParams& params) {
+    std::unique_ptr<CreationLift::Lifted> lifted;
+    if (CreationLift::Take(params.hash, &lifted) != CreationLift::Took::Ready || !lifted) {
+        return false;
+    }
+    if (EffectShaders::KeepRecompiledHash(params.hash, true, true) || params.hash == EffectShaders::SsaoHash ||
+        params.hash == EffectShaders::SsrHash || params.hash == EffectShaders::MotionBlurHash) {
+        CreationLift::NoteAdopted(false);
+        return false;
+    }
+    auto program = std::make_unique<Program>(HwStage::Compute, SwStage::Compute, params);
+    program->info = std::move(lifted->info);
+    program->info.pgm_base = params.Base();
+    program->info.user_data = params.user_data;
+    auto spec = Shader::StageSpecialization(program->info, lifted->runtime, profile, Shader::Backend::Bindings{});
+    const vk::ShaderModule module =
+        FinishModule(program->info, Shader::Backend::Bindings{}, std::move(lifted->spv), params.code, 0);
+    const auto perm_hash = HashCombine(params.hash, 0);
+    RegisterShaderMeta(program->info, spec.fetch_shader_data, spec, perm_hash, 0);
+    program->AddPermut(module, std::move(spec));
+    program->info_template = std::make_unique<Shader::Info>(program->info);
+    {
+        std::unique_lock lk{programs_mutex};
+        program_cache.emplace(params.hash, std::move(program));
+    }
+    CreationLift::NoteAdopted(true);
+    return true;
+}
+
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,
                                                              std::span<const u32> spv_code) {
     std::optional<vk::ShaderModule> new_module{};
+    PipelineLibrary::Forget();
     for (const auto& [_, program] : program_cache) {
         for (auto& m : program->modules) {
             if (m.module == module) {
@@ -1718,6 +1937,7 @@ std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule mo
         for (auto& key : pipeline_keys) {
             if (std::holds_alternative<GraphicsPipelineKey>(key)) {
                 auto& graphics_key = std::get<GraphicsPipelineKey>(key);
+                ForgetPipelineIds(graphics_key);
                 graphics_pipelines.erase(graphics_key);
             } else if (std::holds_alternative<ComputePipelineKey>(key)) {
                 auto& compute_key = std::get<ComputePipelineKey>(key);

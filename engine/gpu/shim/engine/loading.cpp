@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "loading.h"
+#include "dcx_inflate.h"
 #include "engine_hooks.h"
+#include "loading_rules.h"
 #include "bbport_platform.h"
 #include "bbport_settings.h"
+#include "bbport_toggles.h"
+#include "lantern_switches.h"
 #include "dlss_rules.h"
 #include <array>
 #include <atomic>
@@ -22,7 +26,7 @@ constexpr std::size_t kPacerMode = 0xc, kPacerVblanks = 0x10, kPacerTarget = 0x1
 
 constexpr std::size_t kTargetStores[] = {0x2034840, 0x203485a, 0x203487e, 0x20348b3};
 constexpr std::uint8_t kTargetStore[] = {0x41, 0xc7, 0x44, 0x24, 0x18};
-float g_loading_target = 1.0f / 30.0f;
+float g_loading_target = LoadingRules::kGamePace;
 
 constexpr std::size_t kLampWarp = 0x13cdf30, kLampLookup = 0x1f26b40, kLampRowVtable = 0x5320b40;
 constexpr std::uint32_t kLampFirst = 2000000, kLampLast = 7000000;
@@ -34,7 +38,9 @@ std::size_t g_bench_next = 0;
 bool g_bench_on = false, g_bench_list = false, g_bench_said_settled = false;
 Clock::time_point g_bench_since;
 std::uint8_t* g_image = nullptr;
-std::atomic<bool> g_up{false};
+std::atomic<bool> g_up{false}, g_fast_now{false}, g_in_world{false};
+std::atomic<std::uint64_t> g_unshown{0};
+std::uint64_t g_unshown_began = 0, g_tick_wait_began = 0;
 bool g_asked = false;
 Clock::time_point g_started, g_load_began;
 std::uint64_t g_frames = 0;
@@ -74,6 +80,7 @@ void SetLoadingPace(bool on) {
     }
     g_fast_set = on;
     g_fast_this_load |= on;
+    g_fast_now.store(on, std::memory_order_relaxed);
 }
 
 struct Pace {
@@ -131,11 +138,15 @@ void BenchTick(bool loading, bool ended, Clock::time_point now) {
 void Install(std::uint8_t* image) {
     g_image = image;
     g_started = Clock::now();
-    if (const char* pace = std::getenv("LANTERN_LOADING_PACE_MS"); pace && std::atof(pace) > 0) {
-        g_loading_target = static_cast<float>(std::atof(pace) / 1000.0);
-        std::printf("Loading: loading screens paced at %.1f ms (LANTERN_LOADING_PACE_MS)\n", g_loading_target * 1000.0f);
-    }
-    if (const char* bench = std::getenv("LANTERN_LOAD_BENCH")) {
+    const Lantern::Switches& switches = Lantern::Switches::Get();
+    g_loading_target = LoadingRules::Target(switches.loading_unpaced, switches.lantern_loading_pace_ms);
+    if (switches.lantern_loading_pace_ms > 0)
+        std::printf("Loading: loading screens paced at %.1f ms (LANTERN_LOADING_PACE_MS)%s\n", g_loading_target * 1000.0f,
+                    switches.loading_unpaced ? ", over LANTERN_LOADING_UNPACED" : "");
+    else if (switches.loading_unpaced)
+        std::printf("Loading: loading screens unpaced (LANTERN_LOADING_UNPACED, on by default, =0 paces them as before): no frame pacing while one is up%s\n",
+                    switches.loading_present_limit ? "" : "; LANTERN_LOADING_PRESENT_LIMIT=0 presents every loading frame");
+    if (const char* bench = switches.lantern_load_bench; bench && *bench) {
         g_bench_on = true;
         g_bench_list = !std::strcmp(bench, "list");
         for (const char* at = bench; !g_bench_list && *at;) {
@@ -160,10 +171,23 @@ void Install(std::uint8_t* image) {
         }
     }
     g_fast_allowed = true;
-    std::printf("Loading: fast loading on (loading screens paced at 30 FPS)\n");
+    if (g_loading_target == LoadingRules::kGamePace)
+        std::printf("Loading: fast loading on (loading screens paced at 30 FPS)\n");
+    else if (g_loading_target > 0)
+        std::printf("Loading: fast loading on (loading screens paced at %.1f ms)\n", g_loading_target * 1000.0f);
+    else
+        std::printf("Loading: fast loading on (loading screens unpaced)\n");
 }
 
 bool ScreenUp() { return g_up.load(std::memory_order_relaxed); }
+
+bool FastNow() { return g_fast_now.load(std::memory_order_relaxed); }
+
+bool InWorld() { return g_in_world.load(std::memory_order_relaxed); }
+
+bool Unpaced() { return g_loading_target <= 0 && FastNow(); }
+
+void NoteUnshown() { g_unshown.fetch_add(1, std::memory_order_relaxed); }
 
 void Tick(std::uint64_t pacer) {
     if (!g_image) return;
@@ -178,11 +202,14 @@ void Tick(std::uint64_t pacer) {
     const auto now = Clock::now();
     ++g_frames;
     const bool was = g_up.exchange(loading, std::memory_order_relaxed);
+    g_in_world.store(world && !loading, std::memory_order_relaxed);
     if (g_fast_allowed) SetLoadingPace(loading && !CutscenePlaying());
 
     if (loading && !was) {
         g_load_began = now;
         g_frames = 0;
+        g_unshown_began = g_unshown.load(std::memory_order_relaxed);
+        g_tick_wait_began = BbStats::tick_wait_ns.load(std::memory_order_relaxed);
         const Pace p = PaceOf(pacer);
         if (p.target != g_loading_target) g_target_before = p.target;
         std::printf("Loading: begins; pacer mode %u, %u vblank(s) a frame, target %.1f ms\n", p.mode, p.vblanks,
@@ -199,10 +226,14 @@ void Tick(std::uint64_t pacer) {
         }
         g_fast_this_load = false;
         const Pace p = PaceOf(pacer);
-        std::printf("Loading: %.2f s, %llu frames (%.1f ms each)%s; pacer mode %u, %u vblank(s), target %.1f ms\n",
+        std::printf("Loading: %.2f s, %llu frames (%.1f ms each)%s; pacer mode %u, %u vblank(s), target %.1f ms; "
+                    "%llu flips not shown; waits for the GPU %.0f ms\n",
                     seconds, static_cast<unsigned long long>(g_frames),
                     g_frames ? seconds * 1000.0 / double(g_frames) : 0.0, cutscene ? ", a cutscene follows" : "",
-                    p.mode, p.vblanks, p.target * 1000.0f);
+                    p.mode, p.vblanks, p.target * 1000.0f,
+                    static_cast<unsigned long long>(g_unshown.load(std::memory_order_relaxed) - g_unshown_began),
+                    double(BbStats::tick_wait_ns.load(std::memory_order_relaxed) - g_tick_wait_began) / 1e6);
+        DcxInflate::Report();
     }
     if (world && !g_world_seen) {
         g_world_seen = true;

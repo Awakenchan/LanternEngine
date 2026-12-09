@@ -22,11 +22,13 @@ struct StartResult {
     bool from_fallback = false;
 };
 
-[[nodiscard]] std::filesystem::path NotePath(const char* log_file, const char* user_dir);
+[[nodiscard]] std::filesystem::path NotePath(const std::filesystem::path& log_file,
+                                             const std::filesystem::path& user_dir);
 [[nodiscard]] Note ReadNote(const std::filesystem::path& path);
 [[nodiscard]] bool WriteNote(const std::filesystem::path& path, std::uint32_t starts);
 [[nodiscard]] RemoveResult RemoveNote(const std::filesystem::path& path);
-[[nodiscard]] std::filesystem::path FallbackNotePath(const char* user_dir, const std::filesystem::path& primary);
+[[nodiscard]] std::filesystem::path FallbackNotePath(const std::filesystem::path& user_dir,
+                                                     const std::filesystem::path& primary);
 [[nodiscard]] ArmResult Arm(const std::filesystem::path& primary, const std::filesystem::path& fallback);
 [[nodiscard]] StartResult Start(Override override_value, const std::filesystem::path& primary,
                                 const std::filesystem::path& fallback);

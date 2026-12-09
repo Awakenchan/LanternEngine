@@ -10,6 +10,7 @@
 #include <bit>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <magic_enum/magic_enum.hpp>
 #include "engine/gx_objects.h"
 #include "engine/gx_sealed.h"
@@ -17,6 +18,11 @@
 #include "bbport_copy.h"
 #include "bbport_platform.h"
 #include "bbport_toggles.h"
+#include "engine/loading.h"
+#include "engine/vram_return.h"
+#include "engine/vram_area.h"
+#include "engine/game_status.h"
+#include "engine/vram_release.h"
 #include "bbport_sections.h"
 #include "bbport_free_check.h"
 #include "bbport_guest_memory.h"
@@ -28,6 +34,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_gpu_savings.h"
@@ -43,6 +50,7 @@
 #endif
 #include <x86intrin.h>
 #include <vk_mem_alloc.h>
+#include "video_core/renderer_vulkan/vk_vram_owners.h"
 
 extern "C" int runtime_memory_vma_info(uintptr_t address, int* prot, int* type, uintptr_t* end);
 extern "C" int runtime_memory_direct_phys(uintptr_t address, uint64_t* phys, uintptr_t* end);
@@ -180,7 +188,7 @@ public:
     }
     ~FastReadback() {
         if (buffer) {
-            vmaDestroyBuffer(allocator, buffer, allocation);
+            Vulkan::VramOwners::DestroyBuffer(allocator, buffer, allocation);
         }
     }
 
@@ -236,7 +244,7 @@ private:
             return true;
         }
         if (buffer) {
-            vmaDestroyBuffer(allocator, buffer, allocation);
+            Vulkan::VramOwners::DestroyBuffer(allocator, buffer, allocation);
             buffer = VK_NULL_HANDLE;
             capacity = 0;
         }
@@ -258,6 +266,7 @@ private:
             buffer = VK_NULL_HANDLE;
             return false;
         }
+        Vulkan::VramOwners::Note(BbEngine::VramOwners::Owner::Staging, allocator, allocation);
         mapped = static_cast<u8*>(info.pMappedData);
         capacity = new_capacity;
         return true;
@@ -495,6 +504,79 @@ static bool EvacuateInUse() {
     return on;
 }
 
+static bool PromoteUnderTarget() {
+    static const bool on = [] {
+        const char* env = std::getenv("LANTERN_PROMOTE_UNDER_TARGET");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
+static u64 SteadyMs() {
+    return u64(std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+                   .count());
+}
+
+static bool HeapPolicy() {
+    static const bool on = [] {
+        namespace Heap = BbEngine::VramHeap;
+        const bool enabled = Heap::Enabled(std::getenv("LANTERN_VRAM_HEAP"));
+        if (enabled) {
+            std::printf("Guest memory: LANTERN_VRAM_HEAP=1: VRAM copies of the game's data live in %llu MiB blocks, "
+                        "the fullest block's free slots first, an empty block freed after %u s and %u s after the "
+                        "last one (at once while VRAM is tight), no new block for %llu ms after the driver refused "
+                        "one (system memory then), no spare block on a card under %llu MiB or for %llu ms after a "
+                        "refusal\n",
+                        (unsigned long long)(Heap::kBlockBytes >> 20), Heap::kEmptySeconds, Heap::kFreeGapSeconds,
+                        (unsigned long long)Heap::kGrowBackoffMs, (unsigned long long)(Heap::kSmallVramBelow >> 20),
+                        (unsigned long long)Heap::kSpareBackoffMs);
+        }
+        return enabled;
+    }();
+    return on;
+}
+
+static u64 ResidencyBlockBytes() {
+    return BbEngine::VramHeap::BlockBytes(HeapPolicy());
+}
+
+static bool ArenaCompact() {
+    static const bool on = [] {
+        const bool enabled = BbEngine::VramCompact::Enabled(std::getenv("LANTERN_ARENA_COMPACT"));
+        if (enabled) {
+            std::printf("Guest memory: LANTERN_ARENA_COMPACT=1: a draining chunk's blocks in use, GPU-written or "
+                        "without an in-place home are copied on the GPU into fuller chunks (%llu MiB a second at "
+                        "most), so the chunk empties and goes back to the driver\n",
+                        (unsigned long long)(BbEngine::VramCompact::kBytesPerSecond >> 20));
+        }
+        return enabled;
+    }();
+    return on;
+}
+
+static bool DrainAvoid() {
+    static const bool on = [] {
+        const bool enabled = BbEngine::VramCompact::Enabled(std::getenv("LANTERN_VRAM_DRAIN"));
+        if (enabled) {
+            std::printf("Guest memory: LANTERN_VRAM_DRAIN=1: the chunk being emptied takes no new block for %u s, "
+                        "blocks go to the fullest other chunk's free slots or a new chunk; with LANTERN_ARENA_COMPACT "
+                        "its blocks in use move %u s after a loading screen (%u s otherwise)\n",
+                        BbEngine::VramCompact::kDrainHoldSeconds, BbEngine::VramCompact::kDrainSettleSeconds,
+                        BbEngine::VramCompact::kSettleSeconds);
+        }
+        return enabled;
+    }();
+    return on;
+}
+
+static void NoteArenaDropped() {
+    if (BbEngine::VramArena::Enabled(std::getenv("LANTERN_GUEST_ARENA"))) {
+        std::printf("Guest memory: LANTERN_GUEST_ARENA=1 is ignored: the sparse arena design was dropped; "
+                    "LANTERN_VRAM_HEAP=1 gives VRAM copies bbhost's heap rules\n");
+    }
+}
+
 void DisableGuestInPlace() {
     Detail::guest_in_place.store(2, std::memory_order_relaxed);
     Detail::write_tracking.store(0, std::memory_order_relaxed); // recomputed: now on
@@ -661,10 +743,13 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     blocks_per_arena_page_shift = ARENA_PAGE_BITS - block_shift;
     group_use.assign(u64{1} << (ADDRESS_SPACE_BITS - USE_GROUP_BITS), 0);
     group_demoted.assign(group_use.size(), 0);
+    group_seconds.assign(group_use.size(), 0);
+    group_writes.assign(group_use.size(), {});
     arena_memory_type_index =
         FindMemoryType(instance.GetMemoryProperties(), vk::MemoryPropertyFlagBits::eDeviceLocal,
                        reqs.memoryTypeBits)
             .value();
+    NoteArenaDropped();
     // bbport: without the PC memory model (it needs an AMD GPU) every block of the game's memory
     // the GPU uses gets VRAM and keeps it, so a 4 GB card ran out (exit 23). System memory the
     // arena takes, read by the GPU over PCIe, holds new blocks once VRAM is tight instead.
@@ -696,6 +781,8 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     bda_pagetable_buffer = std::make_unique<Buffer>(
         instance, 0, bda_pagetable_size, MemoryType::DeviceLocal, "BDA Page Table Buffer");
     runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
+    BbStats::engine_buffer_bytes.fetch_add(bda_pagetable_size + STREAM_BUFFER_SIZE,
+                                           std::memory_order_relaxed);
 }
 
 BufferCache::~BufferCache() = default;
@@ -1135,6 +1222,7 @@ BufferCache::TryRead BufferCache::TryObtainRead(VAddr device_addr, u32 size, Str
             }
             if (group_use[group] != now) {
                 group_use[group] = now;
+                group_seconds[group] += group_seconds[group] < 255;
             }
         }
         return true;
@@ -1245,6 +1333,16 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             return real;
         }
     }
+    return Obtain(device_addr, size, is_written, is_texel_buffer, true);
+}
+
+std::pair<const Buffer*, u64> BufferCache::ObtainPersistent(VAddr device_addr, u32 size) {
+    BB_SECTION(ObtainBuffer);
+    return Obtain(device_addr, size, false, false, false);
+}
+
+std::pair<const Buffer*, u64> BufferCache::Obtain(VAddr device_addr, u32 size, bool is_written,
+                                                  bool is_texel_buffer, bool may_stream) {
     const bool stats = BufferStatsEnabled();
     const auto note_hle = [&](u32 path) {
         if (hle_obtain) {
@@ -1267,8 +1365,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     if (is_written && !shadows.empty()) {
         DropShadows(device_addr, size);
     }
-    if (GuestInPlace() &&
-        (is_written || size > STREAM_THRESHOLD || IsRegionGpuModified(device_addr, size))) {
+    if (GuestInPlace() && (is_written || !may_stream || size > STREAM_THRESHOLD ||
+                           IsRegionGpuModified(device_addr, size))) {
         const u64 first_block = device_addr >> block_shift;
         const u64 last_block = (device_addr + size - 1) >> block_shift;
         const auto* arena = GetArena(first_block, last_block);
@@ -1320,7 +1418,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         }
     }
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
-    if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
+    if (may_stream && !is_written && size <= STREAM_THRESHOLD &&
+        !IsRegionGpuModified(device_addr, size)) {
         BB_SECTION(ObtainStream);
         note_hle(1);
         ++obtain_paths[2];
@@ -1665,16 +1764,49 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     // bbport BB_GUEST_IN_PLACE: blocks of the game's direct memory are bound to the memory it
     // lives in; the rest (and everything without it) gets VRAM as before.
     std::vector<ResidentBind> binds;
+    IntervalList garlic_rest;
     if (GuestInPlace()) {
         IntervalList rest;
         for (const auto& range : bind_ranges) {
-            BindInPlace(range.start, range.end, binds, rest, in_place);
+            BindInPlace(range.start, range.end, binds, rest, garlic_rest, in_place);
         }
         bind_ranges = std::move(rest);
     }
     u64 vram_blocks = 0;
     for (const auto& range : bind_ranges) {
         vram_blocks += range.end - range.start;
+    }
+    {
+        const u32 second = BbStats::coarse_second.load(std::memory_order_relaxed);
+        u64 restored_vram = 0, garlic_restored = 0, garlic_blocks = 0;
+        for (const auto& range : restored) {
+            bind_ranges.ForEachInRange(range.start, range.end, [&](const Interval& iv) {
+                const u64 from = std::max(range.start, iv.start), to = std::min(range.end, iv.end);
+                for (u64 block = from; block < to; ++block) {
+                    ++restored_vram;
+                    if (room_guard.Uploaded(block, second)) {
+                        room_came_back.fetch_add(1, std::memory_order_relaxed);
+                        BbStats::data_back_bytes.fetch_add(block_size, std::memory_order_relaxed);
+                    }
+                }
+            });
+            garlic_rest.ForEachInRange(range.start, range.end, [&](const Interval& iv) {
+                const u64 from = std::max(range.start, iv.start), to = std::min(range.end, iv.end);
+                garlic_restored += to > from ? to - from : 0;
+            });
+        }
+        for (const auto& range : garlic_rest) {
+            garlic_blocks += range.end - range.start;
+        }
+        const u64 fresh = vram_blocks - std::min(vram_blocks, restored_vram);
+        const u64 garlic_fresh = std::min(fresh, garlic_blocks - std::min(garlic_blocks, garlic_restored));
+        first_use_bytes[FirstRestored].fetch_add(restored_vram << block_shift, std::memory_order_relaxed);
+        if (GuestInPlace()) {
+            first_use_bytes[FirstGarlic].fetch_add(garlic_fresh << block_shift, std::memory_order_relaxed);
+            first_use_bytes[FirstNoHome].fetch_add((fresh - garlic_fresh) << block_shift, std::memory_order_relaxed);
+        } else {
+            first_use_bytes[FirstPlain].fetch_add(fresh << block_shift, std::memory_order_relaxed);
+        }
     }
 
     // bbport: blocks put into slots other blocks left, cleared below.
@@ -1789,12 +1921,25 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
 std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
     if (bytes == block_size && free_slot_count != 0) {
         // bbport: a slot of the fullest chunk: the emptier ones drain and go back to the driver.
+        const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
         auto best = residency_chunks.end();
+        bool avoided = false;
         for (auto it = residency_chunks.begin(); it != residency_chunks.end(); ++it) {
-            if (!it->second.free_offsets.empty() &&
-                (best == residency_chunks.end() || it->second.used > best->second.used)) {
+            if (it->second.free_offsets.empty()) {
+                continue;
+            }
+            if (BbEngine::VramCompact::Avoided(DrainAvoid(), reinterpret_cast<std::uintptr_t>(it->first),
+                                               reinterpret_cast<std::uintptr_t>(draining_chunk), now,
+                                               draining_second)) {
+                avoided = true;
+                continue;
+            }
+            if (best == residency_chunks.end() || it->second.used > best->second.used) {
                 best = it;
             }
+        }
+        if (best == residency_chunks.end() && avoided) {
+            drain_avoided_bytes += bytes;
         }
         if (best != residency_chunks.end()) {
             const u64 offset = best->second.free_offsets.back();
@@ -1810,7 +1955,7 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
     // one block is partly unused. The next block is allocated in the background once half of the
     // current one is used: the kernel clears new memory, on a Steam Deck with the CPU (16-22 ms a
     // burst). At most one spare block.
-    constexpr u64 ResidencyBlock = 64_MB;
+    const u64 ResidencyBlock = ResidencyBlockBytes();
     const auto try_allocate = [this](u64 size, u32 type) -> vk::DeviceMemory {
         const auto [result, memory] = instance.GetDevice().allocateMemory({
             .allocationSize = size,
@@ -1821,6 +1966,7 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
         }
         BbStats::device_alloc_bytes.fetch_add(size, std::memory_order_relaxed);
         BbStats::residency_alloc_bytes.fetch_add(size, std::memory_order_relaxed);
+        chunk_allocated_bytes.fetch_add(size, std::memory_order_relaxed);
         return memory;
     };
     // bbport: out of VRAM is no longer the end of the game. VRAM while there is room; while it is
@@ -1831,14 +1977,19 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
     const auto allocate = [this, &try_allocate](u64 size) {
         const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
         const bool tight = !GuestInPlace() && vram_level.load(std::memory_order_relaxed) >= 1;
-        if (!tight || !system_memory_type_index) {
+        const bool backed_off = HeapPolicy() && system_memory_type_index &&
+                                !BbEngine::VramHeap::MayGrow(SteadyMs(), heap_refused_ms.load(std::memory_order_relaxed));
+        if ((!tight || !system_memory_type_index) && !backed_off) {
             if (const auto memory = try_allocate(size, arena_memory_type_index)) {
                 return memory;
             }
+            heap_refused_ms.store(SteadyMs(), std::memory_order_relaxed);
             vram_full_until = now + kFullAfterFailureSeconds;
             vram_level.store(2, std::memory_order_relaxed);
             std::printf("Guest memory: out of VRAM for %llu MiB of the game's data\n",
                         (unsigned long long)(size >> 20));
+            Vulkan::LogVideoMemoryCensus();
+            Vulkan::Breadcrumbs::PrintVram("out of memory");
         }
         if (system_memory_type_index) {
             if (const auto memory = try_allocate(size, *system_memory_type_index)) {
@@ -1859,8 +2010,9 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
         if (spare_residency) {
             if (const auto spare = TakeSpareResidency()) {
                 instance.GetDevice().freeMemory(spare);
-                BbStats::residency_alloc_bytes.fetch_sub(64_MB, std::memory_order_relaxed);
-                BbStats::device_free_bytes.fetch_add(64_MB, std::memory_order_relaxed);
+                BbStats::residency_alloc_bytes.fetch_sub(ResidencyBlockBytes(), std::memory_order_relaxed);
+                chunk_freed_bytes.fetch_add(ResidencyBlockBytes(), std::memory_order_relaxed);
+                BbStats::device_free_bytes.fetch_add(ResidencyBlockBytes(), std::memory_order_relaxed);
             }
         }
         // Empty chunks the GPU is done with (as ProcessIdleBlocks, without its 5 s wait).
@@ -1871,8 +2023,13 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
                 continue;
             }
             free_slot_count -= it->second.free_offsets.size();
+            if (it->first == draining_chunk) {
+                draining_chunk = VK_NULL_HANDLE;
+            }
+            DropChunkView(it->first);
             instance.GetDevice().freeMemory(vk::DeviceMemory{it->first});
             BbStats::residency_alloc_bytes.fetch_sub(it->second.size, std::memory_order_relaxed);
+            chunk_freed_bytes.fetch_add(it->second.size, std::memory_order_relaxed);
             BbStats::device_free_bytes.fetch_add(it->second.size, std::memory_order_relaxed);
             it = residency_chunks.erase(it);
         }
@@ -1897,19 +2054,23 @@ std::pair<vk::DeviceMemory, u64> BufferCache::AllocateResidency(u64 bytes) {
     residency_used += bytes;
     residency_chunks[static_cast<VkDeviceMemory>(residency_memory)].used += bytes;
     if (!spare_residency && residency_used * 2 >= residency_size &&
-        vram_level.load(std::memory_order_relaxed) == 0) {
+        vram_level.load(std::memory_order_relaxed) == 0 &&
+        BbEngine::VramHeap::MaySpare(HeapPolicy(),
+                                     instance.CanReportMemoryUsage() ? instance.GetDeviceMemoryBudgetNow() : 0,
+                                     SteadyMs(), heap_refused_ms.load(std::memory_order_relaxed))) {
         auto spare = std::make_shared<SpareBlock>();
         spare_residency = spare;
-        std::thread([this, spare, try_allocate, type = arena_memory_type_index] {
-            const vk::DeviceMemory memory = try_allocate(ResidencyBlock, type);
+        std::thread([this, spare, try_allocate, type = arena_memory_type_index, block = ResidencyBlock] {
+            const vk::DeviceMemory memory = try_allocate(block, type);
             std::scoped_lock lk{spare->mutex};
             if (spare->abandoned) {
                 // Stage B stopped waiting and allocated on its own.
                 if (memory) {
                     instance.GetDevice().freeMemory(memory);
-                    BbStats::residency_alloc_bytes.fetch_sub(ResidencyBlock,
+                    BbStats::residency_alloc_bytes.fetch_sub(block,
                                                              std::memory_order_relaxed);
-                    BbStats::device_free_bytes.fetch_add(ResidencyBlock, std::memory_order_relaxed);
+                    chunk_freed_bytes.fetch_add(block, std::memory_order_relaxed);
+                    BbStats::device_free_bytes.fetch_add(block, std::memory_order_relaxed);
                 }
                 return;
             }
@@ -1951,6 +2112,13 @@ void BufferCache::UpdateVramLevel(u32 now) {
     if (now < vram_full_until) {
         level = 2;
     }
+    UpdateVramTarget(now);
+    ReportVramOwners(now);
+    ReportVramArea(now);
+    ReportArenaHeat(now);
+    const int own_level = level;
+    level = BbEngine::VramRelease::SharedLevel(
+        level, now, BbStats::image_pressure_second.load(std::memory_order_relaxed));
     const int was = vram_level.exchange(level, std::memory_order_relaxed);
     if (level != was && vram_level_reports < 40) {
         ++vram_level_reports;
@@ -1972,9 +2140,245 @@ void BufferCache::UpdateVramLevel(u32 now) {
         const char* what = GuestInPlace()               ? kInPlace[level]
                            : system_memory_type_index ? kCopies[level]
                                                       : kCopiesVram[level];
-        std::printf("Guest memory: VRAM %llu of %llu MiB, %s\n", (unsigned long long)(used >> 20),
-                    (unsigned long long)(budget >> 20), what);
+        std::printf("Guest memory: VRAM %llu of %llu MiB, %s%s; the game's data %llu MiB in VRAM\n",
+                    (unsigned long long)(used >> 20), (unsigned long long)(budget >> 20), what,
+                    level > own_level ? " (the texture cache is evicting under pressure)" : "",
+                    (unsigned long long)(BbStats::residency_alloc_bytes.load(std::memory_order_relaxed) >> 20));
     }
+}
+
+u64 BufferCache::VramIdleCopyBytes(u32 now, u64* copies) const {
+    u64 idle = 0;
+    for (const auto& range : resident_ranges) {
+        if (!residency_chunks.contains(static_cast<VkDeviceMemory>(range.memory))) {
+            continue;
+        }
+        if (copies) {
+            *copies += (range.end - range.start) << block_shift;
+        }
+        for (u64 block = range.start; block < range.end; ++block) {
+            if (BbEngine::VramReturn::IdleFor(now, group_use[(block << block_shift) >> USE_GROUP_BITS],
+                                              BbEngine::VramTarget::kWindowSeconds)) {
+                idle += block_size;
+            }
+        }
+    }
+    return idle;
+}
+
+void BufferCache::NoteRewrites(std::span<const vk::BufferCopy> copies) {
+    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+    u64 last_group = ~u64(0);
+    for (const auto& copy : copies) {
+        if (copy.size == 0) {
+            continue;
+        }
+        const u64 first = copy.dstOffset >> USE_GROUP_BITS;
+        const u64 last = std::min<u64>((copy.dstOffset + copy.size - 1) >> USE_GROUP_BITS, group_writes.size() - 1);
+        for (u64 group = first; group <= last; ++group) {
+            if (group != last_group) {
+                group_writes[group].Note(now);
+                last_group = group;
+            }
+        }
+    }
+}
+
+void BufferCache::ReportArenaHeat(u32 now) {
+    namespace Arena = BbEngine::VramArena;
+    if (heat_report_second == 0) {
+        heat_report_second = now;
+        return;
+    }
+    if (now - heat_report_second < 60) {
+        return;
+    }
+    const u32 period = now - heat_report_second;
+    heat_report_second = now;
+    Arena::Census census;
+    u64 gpu_written = 0;
+    for (const auto& range : resident_ranges) {
+        if (!residency_chunks.contains(static_cast<VkDeviceMemory>(range.memory))) {
+            continue;
+        }
+        for (u64 block = range.start; block < range.end; ++block) {
+            const VAddr address = block << block_shift;
+            const u64 group = address >> USE_GROUP_BITS;
+            const auto heat = Arena::Classify(group_seconds[group], period, group_writes[group].peak);
+            census.Add(HasInPlaceHome(block), heat, block_size);
+            if (IsRegionGpuModified(address, block_size) || gpu_modified_ranges.Intersects(address, block_size)) {
+                gpu_written += block_size;
+            }
+        }
+    }
+    std::fill(group_seconds.begin(), group_seconds.end(), u8{0});
+    for (auto& window : group_writes) {
+        window.NewPeriod();
+    }
+    const u64 budget = instance.GetDeviceMemoryBudgetNow();
+    const u64 arena_budget = Arena::Budget(budget);
+    const auto mib = [](u64 bytes) { return (unsigned long long)(bytes >> 20); };
+    const auto heat = [](Arena::Heat h) { return u64(h); };
+    std::printf("VRAM copies of the game's data by use, last %u s: %llu MiB; hot (bound in %u%% of the seconds or more) "
+                "%llu (with an in-place home %llu), warm %llu (%llu), cold %llu (%llu), rewritten more than %u times in "
+                "%u s %llu (%llu); GPU-written %llu; a budget of 1/%llu (%llu MiB) %s the hot ones; a reserve of 1/%llu "
+                "is %llu MiB\n",
+                period, mib(census.Total()), Arena::kHotPercent, mib(census.Of(Arena::Heat::Hot)),
+                mib(census.bytes[1][heat(Arena::Heat::Hot)]), mib(census.Of(Arena::Heat::Warm)),
+                mib(census.bytes[1][heat(Arena::Heat::Warm)]), mib(census.Of(Arena::Heat::Cold)),
+                mib(census.bytes[1][heat(Arena::Heat::Cold)]), Arena::kRingWrites, Arena::kRingWindowSeconds,
+                mib(census.Of(Arena::Heat::Ring)), mib(census.bytes[1][heat(Arena::Heat::Ring)]), mib(gpu_written),
+                (unsigned long long)Arena::kBudgetDivisor, mib(arena_budget),
+                census.Of(Arena::Heat::Hot) <= arena_budget ? "holds" : "does not hold",
+                (unsigned long long)Arena::kReserveDivisor, mib(Arena::Reserve(budget)));
+}
+
+void BufferCache::ReportVramOwners(u32 now) {
+    if ((owners_report_second != 0 && now - owners_report_second < 60) || !instance.CanReportMemoryUsage()) {
+        return;
+    }
+    owners_report_second = now;
+    Vulkan::VramOwners::ledger.Set(BbEngine::VramOwners::Owner::GameData,
+                                   BbStats::residency_alloc_bytes.load(std::memory_order_relaxed));
+    BbEngine::VramOwners::Outside outside;
+    instance.GetVmaHeapBytes(outside.vma_blocks, outside.vma_allocations);
+    outside.swapchain = Vulkan::VramOwners::swapchain_bytes.load(std::memory_order_relaxed);
+    std::printf("%s\n", BbEngine::VramOwners::Format(Vulkan::VramOwners::ledger.Snapshot(),
+                                                     instance.GetDeviceMemoryUsage(), outside)
+                            .c_str());
+}
+
+static bool AreaLines() {
+    static const bool on = [] {
+        const char* env = std::getenv("LANTERN_VRAM_AREA_LINES");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+static bool AreaRelease() {
+    static const bool on = [] {
+        const bool enabled = BbEngine::VramArea::Enabled(std::getenv("LANTERN_VRAM_AREA_RELEASE"));
+        if (enabled) {
+            std::printf("Guest memory: LANTERN_VRAM_AREA_RELEASE=1: %u s after entering another area, VRAM copies of "
+                        "the game's data no binding used since it was entered go back in place (the area left behind); "
+                        "what the area uses stays, the usual idle time for the rest\n",
+                        BbEngine::VramArea::kSettleSeconds);
+        }
+        return enabled;
+    }();
+    return on;
+}
+
+std::string BufferCache::ChunkCensus() const {
+    std::vector<u64> used;
+    u64 total = 0;
+    for (const auto& [memory, chunk] : residency_chunks) {
+        used.push_back(chunk.used);
+        total += chunk.size;
+    }
+    std::sort(used.begin(), used.end(), std::greater<u64>());
+    std::string list;
+    for (const u64 bytes : used) {
+        if (!list.empty()) list += "/";
+        list += std::to_string(bytes >> 20);
+    }
+    char head[192];
+    std::snprintf(head, sizeof head, "; the game's data in %llu chunks (%llu MiB), used ",
+                  (unsigned long long)used.size(), (unsigned long long)(total >> 20));
+    char tail[96];
+    std::snprintf(tail, sizeof tail, " MiB, free slots %llu MiB", (unsigned long long)((free_slot_count * block_size) >> 20));
+    return std::string(head) + (list.empty() ? std::string("none") : list) + tail;
+}
+
+void BufferCache::ReportVramArea(u32 now) {
+    if (!AreaLines() && !AreaRelease()) {
+        return;
+    }
+    const u32 area = BbEngine::GameStatus::CurrentMap();
+    Vulkan::VramOwners::ledger.Set(BbEngine::VramOwners::Owner::GameData,
+                                   BbStats::residency_alloc_bytes.load(std::memory_order_relaxed));
+    BbEngine::VramArea::Sample sample;
+    sample.driver = instance.CanReportMemoryUsage() ? instance.GetDeviceMemoryUsage() : 0;
+    sample.bytes = Vulkan::VramOwners::ledger.Snapshot();
+    char released[256];
+    std::snprintf(released, sizeof released,
+                  "; so far: left behind sent in place %llu MiB, chunks given back %llu MiB, blocks placed away from a "
+                  "draining chunk %llu MiB",
+                  (unsigned long long)(left_behind_bytes >> 20),
+                  (unsigned long long)(BbStats::vram_chunks_freed_bytes.load(std::memory_order_relaxed) >> 20),
+                  (unsigned long long)(drain_avoided_bytes >> 20));
+    const std::string extra = ChunkCensus() + released;
+    const auto lines = area_tracker.Note(now, area, sample, extra);
+    if (!AreaLines()) {
+        return;
+    }
+    for (const auto& line : lines) {
+        std::printf("%s\n", line.c_str());
+    }
+}
+
+void BufferCache::UpdateVramTarget(u32 now) {
+    static const BbEngine::VramTarget::Setting setting =
+        BbEngine::VramTarget::ParseSetting(std::getenv("LANTERN_VRAM_TARGET_MB"));
+    if (setting.mode == BbEngine::VramTarget::Mode::Off || !instance.CanReportMemoryUsage()) {
+        BbStats::vram_target_bytes.store(0, std::memory_order_relaxed);
+        return;
+    }
+    const u64 used = instance.GetDeviceMemoryUsage();
+    const u64 budget = instance.GetDeviceMemoryBudgetNow();
+    u64 copies = 0;
+    const u64 buffer_idle = VramIdleCopyBytes(now, &copies);
+    const u64 image_idle = BbStats::image_idle_bytes.load(std::memory_order_relaxed);
+    BbEngine::VramTarget::GameData data;
+    data.allocated = BbStats::residency_alloc_bytes.load(std::memory_order_relaxed);
+    data.active = copies > buffer_idle ? copies - buffer_idle : 0;
+    const u64 working_set = GuestInPlace() && system_residency_bytes == 0
+                                ? BbEngine::VramTarget::WorkingSetInPlace(used, image_idle, data)
+                                : BbEngine::VramTarget::WorkingSet(used, buffer_idle + image_idle);
+    target_window.Note(now, working_set);
+    const u64 window = target_window.Max(now);
+    const u64 target = BbEngine::VramTarget::Resolve(setting, window, budget);
+    BbStats::vram_target_bytes.store(target, std::memory_order_relaxed);
+    if (target_report_second == 0) {
+        target_report_second = now;
+        std::printf("VRAM target: %s, %llu MiB to start (LANTERN_VRAM_TARGET_MB=N for N MiB, 0 for the old "
+                    "behaviour); at the target, data unused for %u s leaves VRAM in small steps\n",
+                    setting.mode == BbEngine::VramTarget::Mode::Fixed ? "fixed" : "auto", (unsigned long long)(target >> 20),
+                    BbEngine::VramTarget::kWindowSeconds);
+        return;
+    }
+    if (now - target_report_second < BbEngine::VramTarget::kWindowSeconds) {
+        return;
+    }
+    const u32 seconds = now - target_report_second;
+    target_report_second = now;
+    const auto delta = [](std::atomic<u64>& counter, u64& seen) {
+        const u64 value = counter.load(std::memory_order_relaxed);
+        const u64 change = value - seen;
+        seen = value;
+        return change;
+    };
+    const u64 images = delta(BbStats::target_images_released, target_reported_images);
+    const u64 image_bytes = delta(BbStats::target_image_bytes_released, target_reported_image_bytes);
+    const u64 writebacks = delta(BbStats::target_image_writebacks, target_reported_writebacks);
+    const u64 image_back = delta(BbStats::image_thrash_uploads, target_reported_image_back);
+    const u64 data_back = delta(BbStats::data_back_bytes, target_reported_data_back);
+    const auto limits = BbEngine::VramTarget::AutoLimits(budget);
+    std::printf("VRAM target, last %u s: target %llu MiB (%s: working set %llu MiB + margin %llu, floor %llu, cap "
+                "%llu of a %llu MiB budget), now %llu MiB (%s); released to hold it: %llu images (%llu MiB, %llu "
+                "GPU-written ones written back), the game's data %llu MiB; back within %u s of leaving: %llu images, "
+                "the game's data %llu MiB\n",
+                seconds, (unsigned long long)(target >> 20),
+                setting.mode == BbEngine::VramTarget::Mode::Fixed ? "fixed" : "auto",
+                (unsigned long long)(window >> 20), (unsigned long long)(BbEngine::VramTarget::Margin(window) >> 20),
+                (unsigned long long)(limits.floor >> 20), (unsigned long long)(limits.cap >> 20),
+                (unsigned long long)(budget >> 20), (unsigned long long)(used >> 20),
+                BbEngine::VramTarget::Over(used, target) ? "over" : "under", (unsigned long long)images,
+                (unsigned long long)(image_bytes >> 20), (unsigned long long)writebacks,
+                (unsigned long long)(target_data_released >> 20), BbEngine::VramRelease::kThrashWindowSeconds,
+                (unsigned long long)image_back, (unsigned long long)(data_back >> 20));
+    target_data_released = 0;
 }
 
 vk::DeviceMemory BufferCache::TakeSpareResidency() {
@@ -1997,7 +2401,7 @@ vk::DeviceMemory BufferCache::TakeSpareResidency() {
 
 void BufferCache::NoteResidencyUnused() {
     const u64 unused = free_slot_count * block_size + (residency_size - residency_used) +
-                       (spare_residency ? 64_MB : 0);
+                       (spare_residency ? ResidencyBlockBytes() : 0);
     BbStats::residency_unused_bytes.store(unused, std::memory_order_relaxed);
     BbStats::residency_chunk_count.store(residency_chunks.size(), std::memory_order_relaxed);
 }
@@ -2008,6 +2412,14 @@ static bool IdleDemoteAlways() {
         return env && env[0] == '1';
     }();
     return always;
+}
+
+static u32 CleanupSeconds() {
+    static const u32 cleanup = [] {
+        const char* env = std::getenv("BB_VRAM_CLEANUP_SECONDS");
+        return env && env[0] ? u32(std::strtoul(env, nullptr, 10)) : BbEngine::VramReturn::kDefaultCleanupSeconds;
+    }();
+    return cleanup;
 }
 
 u32 BufferCache::VramIdleSeconds() {
@@ -2024,6 +2436,7 @@ void BufferCache::NoteUse(VAddr address, u64 size) {
     for (u64 group = address >> USE_GROUP_BITS; group <= last; ++group) {
         if (group_use[group] != now) {
             group_use[group] = now;
+            group_seconds[group] += group_seconds[group] < 255;
         }
         if (group_demoted[group]) [[unlikely]] {
             group_demoted[group] = 0;
@@ -2058,11 +2471,11 @@ void BufferCache::ReleaseResidencySlot(vk::DeviceMemory memory, u64 offset) {
     NoteResidencyUnused();
 }
 
-void BufferCache::EvictVramBlock(u64 block) {
+bool BufferCache::EvictVramBlock(u64 block) {
     const auto old = resident_ranges.Find(block);
     if (old == resident_ranges.end() || in_place_blocks.Contains(block) ||
         !residency_chunks.contains(static_cast<VkDeviceMemory>(old->memory))) {
-        return;
+        return false;
     }
     const vk::DeviceMemory memory = old->memory;
     const u64 offset = (old->offset + (block - old->start)) << block_shift;
@@ -2085,6 +2498,7 @@ void BufferCache::EvictVramBlock(u64 block) {
     // After the work submitted so far: it may still read the block.
     bind_wait_tick = std::max(bind_wait_tick, scheduler.CurrentTick() - 1);
     BbStats::vram_unmapped_bytes.fetch_add(block_size, std::memory_order_relaxed);
+    return true;
 }
 
 void BufferCache::ProcessIdleBlocks() {
@@ -2114,17 +2528,47 @@ void BufferCache::ProcessIdleBlocks() {
     // (ProcessDemotions: only blocks of the game's direct memory without GPU-written data).
     const u64 tick = scheduler.CurrentTick();
     const bool vram_room = level == 0 && instance.CanReportMemoryUsage() && !IdleDemoteAlways();
-    for (const auto& range : resident_ranges) {
-        if (vram_room) {
-            break;
+    u64 cap_blocks = 0;
+    u64 queued = 0;
+    if (vram_room) {
+        const auto room = BbEngine::VramReturn::PlanRoomScan(level, CleanupSeconds(), VramIdleSeconds(), now,
+                                                              last_room_scan, BbEngine::Loading::ScreenUp(),
+                                                              block_size);
+        if (room.due) {
+            last_room_scan = now;
+            room_dma_seconds = room.idle_seconds;
+            idle_seconds_now = room.idle_seconds;
+            cap_blocks = room.cap_blocks;
+            queued = ScanRoom(now, tick, room.cap_blocks, room.walk_blocks);
         }
-        if (!residency_chunks.contains(static_cast<VkDeviceMemory>(range.memory))) {
-            continue; // in place
-        }
-        for (u64 block = range.start; block < range.end; ++block) {
-            if (now - group_use[(block << block_shift) >> USE_GROUP_BITS] >= idle_seconds_now) {
-                demotions_waiting.push_back({block, tick, false, true});
+    } else {
+        for (const auto& range : resident_ranges) {
+            if (!residency_chunks.contains(static_cast<VkDeviceMemory>(range.memory))) {
+                continue; // in place
             }
+            for (u64 block = range.start; block < range.end; ++block) {
+                if (BbEngine::VramReturn::IdleFor(now, group_use[(block << block_shift) >> USE_GROUP_BITS],
+                                                  idle_seconds_now)) {
+                    demotions_waiting.push_back({block, tick, false, true});
+                }
+            }
+        }
+    }
+    if (vram_room && queued != 0 &&
+        BbEngine::VramTarget::Over(BbStats::gc_used_bytes.load(std::memory_order_relaxed),
+                                   BbStats::vram_target_bytes.load(std::memory_order_relaxed))) {
+        target_data_released += queued * block_size;
+    }
+    if (vram_room && queued != 0) {
+        const u64 bytes = queued * block_size;
+        room_queued_bytes += bytes;
+        if (room_reports < kRoomReportCap &&
+            (room_queued_bytes == bytes || (room_queued_bytes >> 28) != ((room_queued_bytes - bytes) >> 28))) {
+            ++room_reports;
+            std::printf("Guest memory: cleanup, %llu MiB of VRAM copies unused for %u s sent back to the game's "
+                        "memory so far, GPU-written ones stay (at most %llu MiB a scan; BB_VRAM_CLEANUP_SECONDS=0: kept)\n",
+                        (unsigned long long)(room_queued_bytes >> 20), idle_seconds_now,
+                        (unsigned long long)((cap_blocks * block_size) >> 20));
         }
     }
     // Over 128 MiB of free slots: the blocks of the emptiest chunk go back in place too, idle or
@@ -2153,21 +2597,71 @@ void BufferCache::ProcessIdleBlocks() {
         if (sparsest != residency_chunks.end() && sparsest->second.used <= free_elsewhere) {
             sparsest->second.evacuated_second = now;
             last_evacuation = now;
+            if (DrainAvoid()) {
+                draining_chunk = sparsest->first;
+                draining_second = now;
+            }
             BbStats::evacuations.fetch_add(1, std::memory_order_relaxed);
+            if (chunk_evacuation_reports < kChunkReportCap) {
+                ++chunk_evacuation_reports;
+                std::printf("Guest memory: the emptiest chunk (%llu of %llu MiB used) moves its blocks in place so it "
+                            "can go back to the driver; free slots %llu MiB, the game's data in VRAM %llu MiB\n",
+                            (unsigned long long)(sparsest->second.used >> 20),
+                            (unsigned long long)(sparsest->second.size >> 20),
+                            (unsigned long long)((free_slot_count * block_size) >> 20),
+                            (unsigned long long)(BbStats::residency_alloc_bytes.load(std::memory_order_relaxed) >> 20));
+            }
+            bool compact = false;
+            if (ArenaCompact() && compact_moves.empty()) {
+                namespace Compact = BbEngine::VramCompact;
+                bool empty_chunk = false;
+                for (const auto& [memory, chunk] : residency_chunks) {
+                    empty_chunk = empty_chunk || chunk.used == 0;
+                }
+                compact = Compact::MayBegin(compact_settled, empty_chunk, now, compact_quiet_until) &&
+                          Compact::Takes(sparsest->second.used, free_elsewhere, free_slot_count * block_size,
+                                         sparsest->second.size);
+            }
+            if (compact) {
+                compact_began_second = now;
+                compact_moves.clear();
+                compact_source = sparsest->first;
+            }
+            const u32 dma = dma_second.load(std::memory_order_relaxed);
+            std::vector<u64> evict;
             for (const auto& range : resident_ranges) {
                 if (static_cast<VkDeviceMemory>(range.memory) != sparsest->first) {
                     continue;
                 }
                 for (u64 block = range.start; block < range.end; ++block) {
-                    // Read by the GPU in the last 10 s while VRAM has room: it stays (moved, it came
-                    // back at its next binding: two binds, read over PCIe in between).
-                    if (level == 0 && !EvacuateInUse() &&
-                        now - group_use[(block << block_shift) >> USE_GROUP_BITS] < 10) {
-                        continue;
+                    const u32 idle_for = 10u;
+                    const VAddr address = block << block_shift;
+                    BbEngine::VramCompact::Block facts;
+                    facts.idle = now - group_use[address >> USE_GROUP_BITS] >= idle_for;
+                    facts.has_home = HasInPlaceHome(block);
+                    facts.gpu_written = IsRegionGpuModified(address, block_size) ||
+                                        gpu_modified_ranges.Intersects(address, block_size);
+                    facts.shaders_direct = dma != 0 && now - dma < idle_for;
+                    switch (BbEngine::VramCompact::Evacuate(compact, level >= 2, EvacuateInUse(), facts)) {
+                    case BbEngine::VramCompact::Fate::Stay:
+                        break;
+                    case BbEngine::VramCompact::Fate::Move:
+                        compact_moves.push_back(block);
+                        break;
+                    case BbEngine::VramCompact::Fate::CopyBack:
+                        copy_back_blocks.Add({block, block + 1});
+                        room_copy_backs.Add({block, block + 1});
+                        break;
+                    case BbEngine::VramCompact::Fate::Evict:
+                        evict.push_back(block);
+                        break;
+                    case BbEngine::VramCompact::Fate::InPlace:
+                        demotions_waiting.push_back({block, tick, false, true, true});
+                        break;
                     }
-                    demotions_waiting.push_back({block, tick, false, true, true});
                 }
             }
+            RoomEvict(evict);
         }
     }
     FreeEmptyChunks(now);
@@ -2202,10 +2696,7 @@ void BufferCache::EvictIdleCopies(u32 now) {
     // its copy, and long sessions on 8 GB cards (laptops, RTX 4060) went from 2.6 to 5 GB of VRAM
     // in 90 minutes until a crash or a lost device. A block is used again within seconds of its
     // area loading, so three minutes unused is an area left behind.
-    static const u32 cleanup = [] {
-        const char* env = std::getenv("BB_VRAM_CLEANUP_SECONDS");
-        return env && env[0] ? u32(std::strtoul(env, nullptr, 10)) : 180u;
-    }();
+    const u32 cleanup = CleanupSeconds();
     if (level == 0 && (cleanup == 0 || now - last_cleanup_scan < 10)) {
         return;
     }
@@ -2288,7 +2779,9 @@ void BufferCache::EvictIdleCopies(u32 now) {
         return;
     }
     for (const u64 block : blocks) {
-        EvictVramBlock(block);
+        if (EvictVramBlock(block)) {
+            evicted_idle_bytes.fetch_add(block_size, std::memory_order_relaxed);
+        }
         evicted_blocks.Add({block, block + 1});
     }
     // Their page table entries are cleared: a shader reading one through it reports a fault and
@@ -2304,6 +2797,7 @@ void BufferCache::EvictIdleCopies(u32 now) {
     }
     const u64 bytes = u64(blocks.size()) * block_size;
     evicted_bytes += bytes;
+    BbStats::vram_evicted_bytes.fetch_add(bytes, std::memory_order_relaxed);
     if (evict_reports < 20 &&
         (evicted_bytes == bytes || (evicted_bytes >> 28) != ((evicted_bytes - bytes) >> 28))) {
         ++evict_reports;
@@ -2322,18 +2816,156 @@ void BufferCache::FreeEmptyChunks(u32 now) {
         const ResidencyChunk& chunk = it->second;
         const VkDeviceMemory memory = it->first;
         if (chunk.used != 0 || memory == static_cast<VkDeviceMemory>(residency_memory) ||
-            now - chunk.empty_second < 5 || !pending_binds.empty() ||
-            !scheduler.GetWorkSemaphore()->IsFree(chunk.empty_tick + 1)) {
+            !BbEngine::VramHeap::MayFree(HeapPolicy(), now, chunk.empty_second, last_chunk_free_second,
+                                         vram_level.load(std::memory_order_relaxed) >= 1) ||
+            !pending_binds.empty() || !scheduler.GetWorkSemaphore()->IsFree(chunk.empty_tick + 1)) {
             ++it;
             continue;
         }
+        last_chunk_free_second = now;
         free_slot_count -= chunk.free_offsets.size();
+        const u64 before = BbStats::residency_alloc_bytes.load(std::memory_order_relaxed);
+        const u64 size = chunk.size;
+        if (memory == draining_chunk) {
+            draining_chunk = VK_NULL_HANDLE;
+        }
+        DropChunkView(memory);
         instance.GetDevice().freeMemory(vk::DeviceMemory{memory});
-        BbStats::residency_alloc_bytes.fetch_sub(chunk.size, std::memory_order_relaxed);
-        BbStats::device_free_bytes.fetch_add(chunk.size, std::memory_order_relaxed);
-        BbStats::vram_chunks_freed_bytes.fetch_add(chunk.size, std::memory_order_relaxed);
+        BbStats::residency_alloc_bytes.fetch_sub(size, std::memory_order_relaxed);
+        chunk_freed_bytes.fetch_add(size, std::memory_order_relaxed);
+        BbStats::device_free_bytes.fetch_add(size, std::memory_order_relaxed);
+        BbStats::vram_chunks_freed_bytes.fetch_add(size, std::memory_order_relaxed);
         it = residency_chunks.erase(it);
         NoteResidencyUnused();
+        if (chunk_free_reports < kChunkReportCap) {
+            ++chunk_free_reports;
+            std::printf("Guest memory: an empty %llu MiB chunk went back to the driver, the game's data in VRAM "
+                        "%llu -> %llu MiB\n",
+                        (unsigned long long)(size >> 20), (unsigned long long)(before >> 20),
+                        (unsigned long long)((before - std::min(before, size)) >> 20));
+        }
+        return;
+    }
+}
+
+Buffer* BufferCache::ChunkView(VkDeviceMemory memory) {
+    const auto chunk = residency_chunks.find(memory);
+    if (chunk == residency_chunks.end()) {
+        return nullptr;
+    }
+    auto& view = chunk_views[memory];
+    if (!view) {
+        view = std::make_unique<Buffer>(instance, vk::DeviceMemory{memory}, chunk->second.size,
+                                        arena_memory_type_index, "lantern arena chunk view");
+        if (!view->Handle() && compact_view_failures++ == 0) {
+            std::printf("Guest memory: LANTERN_ARENA_COMPACT: a chunk of the arena's memory type %u takes no "
+                        "transfer buffer; its blocks stay where they are\n",
+                        arena_memory_type_index);
+        }
+    }
+    return view->Handle() ? view.get() : nullptr;
+}
+
+void BufferCache::DropChunkView(VkDeviceMemory memory) {
+    chunk_views.erase(memory);
+}
+
+void BufferCache::QueueCompactMoves(u64 submitted) {
+    namespace Compact = BbEngine::VramCompact;
+    const u32 second = BbStats::coarse_second.load(std::memory_order_relaxed);
+    if (ArenaCompact()) {
+        const bool loading = BbEngine::Loading::ScreenUp();
+        if (loading) {
+            compact_loading_second = second;
+        }
+        compact_settled = Compact::Settled(second, compact_loading_second, loading, Compact::SettleSeconds(DrainAvoid()));
+    }
+    if (compact_moves.empty()) {
+        return;
+    }
+    if (system_residency_bytes != 0 || !residency_chunks.contains(compact_source) ||
+        Compact::MustStop(compact_settled, second, compact_began_second)) {
+        compact_moves.clear();
+        compact_quiet_until = second + Compact::kQuietSeconds;
+        return;
+    }
+    const u64 room = compact_rate.Room(BbStats::coarse_second.load(std::memory_order_relaxed));
+    std::vector<Compact::Chunk> chunks;
+    std::vector<VkDeviceMemory> ids;
+    u64 moved = 0;
+    std::size_t done = 0;
+    for (; done < compact_moves.size() && moved + block_size <= room; ++done) {
+        const u64 block = compact_moves[done];
+        const auto old = resident_ranges.Find(block);
+        if (old == resident_ranges.end() || in_place_blocks.Contains(block) ||
+            static_cast<VkDeviceMemory>(old->memory) != compact_source) {
+            continue;
+        }
+        const vk::DeviceMemory old_memory = old->memory;
+        const u64 old_offset = (old->offset + (block - old->start)) << block_shift;
+        chunks.clear();
+        ids.clear();
+        std::size_t source = Compact::kNone;
+        for (const auto& [memory, chunk] : residency_chunks) {
+            if (memory == compact_source) {
+                source = ids.size();
+            }
+            chunks.push_back({ids.size(), chunk.used, chunk.free_offsets.size()});
+            ids.push_back(memory);
+        }
+        const std::size_t pick = Compact::PickDestination(chunks, source);
+        Buffer* view = pick == Compact::kNone ? nullptr : ChunkView(ids[pick]);
+        if (!view) {
+            done = compact_moves.size();
+            break;
+        }
+        ResidencyChunk& dest = residency_chunks[ids[pick]];
+        const u64 offset = dest.free_offsets.back();
+        dest.free_offsets.pop_back();
+        dest.used += block_size;
+        --free_slot_count;
+        const VAddr address = block << block_shift;
+        const Buffer* arena = GetArena(block, block);
+        const vk::BufferCopy copy{arena->Offset(address), offset, block_size};
+        runtime.CopyBuffer(arena, view, std::span<const vk::BufferCopy>{&copy, 1});
+        ReleaseResidencySlot(old_memory, old_offset);
+        Backing backing;
+        backing.start = block;
+        backing.end = block + 1;
+        backing.memory = vk::DeviceMemory{ids[pick]};
+        backing.offset = offset >> block_shift;
+        resident_ranges.Subtract(block, block + 1);
+        resident_ranges.Add(backing);
+        for (const auto& covering : arenas) {
+            if (covering.cpu_addr <= address && address - covering.cpu_addr < covering.size_bytes) {
+                BindsForArena(&covering)->binds.emplace_back(vk::SparseMemoryBind{
+                    .resourceOffset = address - covering.cpu_addr,
+                    .size = block_size,
+                    .memory = backing.memory,
+                    .memoryOffset = offset,
+                });
+            }
+        }
+        moved += block_size;
+    }
+    compact_moves.erase(compact_moves.begin(), compact_moves.begin() + std::min(done, compact_moves.size()));
+    if (compact_moves.empty()) {
+        compact_quiet_until = second + Compact::kQuietSeconds;
+    }
+    if (moved == 0) {
+        return;
+    }
+    compact_rate.Spend(moved);
+    bind_wait_tick = std::max(bind_wait_tick, submitted);
+    const u64 before = compact_moved_bytes;
+    compact_moved_bytes += moved;
+    if (compact_reports < kChunkReportCap && (before == 0 || (before >> 26) != (compact_moved_bytes >> 26))) {
+        ++compact_reports;
+        std::printf("Guest memory: LANTERN_ARENA_COMPACT: %llu MiB of blocks moved on the GPU into fuller chunks so "
+                    "far; free slots %llu MiB, the game's data in VRAM %llu MiB\n",
+                    (unsigned long long)(compact_moved_bytes >> 20),
+                    (unsigned long long)((free_slot_count * block_size) >> 20),
+                    (unsigned long long)(BbStats::residency_alloc_bytes.load(std::memory_order_relaxed) >> 20));
     }
 }
 
@@ -2364,7 +2996,7 @@ bool BufferCache::VramEligible(u64 block, bool garlic_known) {
 }
 
 void BufferCache::BindInPlace(u64 start, u64 end, std::vector<ResidentBind>& out,
-                              IntervalList<>& rest, bool any_type) {
+                              IntervalList<>& rest, IntervalList<>& garlic_rest, bool any_type) {
     static std::atomic<u64> in_place_bytes{0}, vram_bytes{0}, reports{0};
     for (u64 block = start; block < end;) {
         const VAddr address = block << block_shift;
@@ -2402,6 +3034,9 @@ void BufferCache::BindInPlace(u64 start, u64 end, std::vector<ResidentBind>& out
         if (run == 0) {
             rest.Add({block, block + 1});
             vram_bytes.fetch_add(block_size, std::memory_order_relaxed);
+            if (garlic) {
+                garlic_rest.Add({block, block + 1});
+            }
             ++block;
             continue;
         }
@@ -2453,6 +3088,124 @@ void BufferCache::NoteCpuWrite(VAddr address, u64 guest_rip) {
     }
 }
 
+u64 BufferCache::ScanRoom(u32 now, u64 tick, u64 cap_blocks, u64 walk_blocks) {
+    BB_SECTION(VramReturnScan);
+    const std::size_t count = resident_ranges.Size();
+    if (count == 0) {
+        room_cursor = 0;
+        return 0;
+    }
+    if (room_ineligible.size() > kRoomIneligibleCap) {
+        room_ineligible.clear();
+    }
+    const auto first = std::upper_bound(resident_ranges.begin(), resident_ranges.end(), room_cursor,
+                                        [](u64 value, const Backing& range) { return value < range.end; });
+    const std::size_t start = first == resident_ranges.end() ? 0 : std::size_t(first - resident_ranges.begin());
+    if (first == resident_ranges.end()) {
+        room_cursor = 0;
+    }
+    if (now - room_guard_prune_second >= BbEngine::VramRelease::kThrashWindowSeconds) {
+        room_guard_prune_second = now;
+        room_guard.Prune(now);
+    }
+    const u32 dma = dma_second.load(std::memory_order_relaxed);
+    const bool shaders_read_directly = dma != 0 && now - dma < room_dma_seconds;
+    std::vector<u64> evict;
+    u64 queued = 0, walked = 0, cursor = room_cursor;
+    for (std::size_t k = 0; k <= count && queued < cap_blocks && walked < walk_blocks; ++k) {
+        const Backing& range = *(resident_ranges.begin() + (start + k) % count);
+        const u64 from = k == 0 ? std::max(range.start, room_cursor) : range.start;
+        const u64 to = k == count ? std::min(range.end, room_cursor) : range.end;
+        if (from >= to) {
+            continue;
+        }
+        if (!residency_chunks.contains(static_cast<VkDeviceMemory>(range.memory))) {
+            cursor = to;
+            continue;
+        }
+        u64 block = from;
+        for (; block < to && queued < cap_blocks && walked < walk_blocks; ++block) {
+            ++walked;
+            const u32 use = group_use[(block << block_shift) >> USE_GROUP_BITS];
+            const bool left_behind = !BbEngine::VramReturn::IdleFor(now, use, idle_seconds_now);
+            if (left_behind && !BbEngine::VramArea::LeftBehind(AreaRelease(), area_tracker.Current(),
+                                                               area_tracker.Entered(), now, use)) {
+                continue;
+            }
+            if (const auto it = room_ineligible.find(block); it != room_ineligible.end()) {
+                if (BbEngine::VramReturn::KnownIneligible(true, it->second, use)) {
+                    continue;
+                }
+                room_ineligible.erase(it);
+            }
+            if (room_guard.Keep(block, now, false)) {
+                continue;
+            }
+            const VAddr address = block << block_shift;
+            const bool gpu_written =
+                IsRegionGpuModified(address, block_size) || gpu_modified_ranges.Intersects(address, block_size);
+            switch (BbEngine::VramReturn::RoomFate(HasInPlaceHome(block), gpu_written, shaders_read_directly)) {
+            case BbEngine::VramReturn::Fate::InPlace:
+                demotions_waiting.push_back({block, tick, false, true});
+                break;
+            case BbEngine::VramReturn::Fate::CopyBack:
+                copy_back_blocks.Add({block, block + 1});
+                room_copy_backs.Add({block, block + 1});
+                break;
+            case BbEngine::VramReturn::Fate::Evict:
+                evict.push_back(block);
+                break;
+            case BbEngine::VramReturn::Fate::Stay:
+                room_ineligible[block] = use;
+                continue;
+            }
+            room_guard.Evicted(block, now);
+            left_behind_bytes += left_behind ? block_size : 0;
+            ++queued;
+        }
+        cursor = block;
+    }
+    room_cursor = cursor;
+    RoomEvict(evict);
+    return queued;
+}
+
+void BufferCache::RoomEvict(const std::vector<u64>& blocks) {
+    std::vector<u64> gone;
+    for (const u64 block : blocks) {
+        if (EvictVramBlock(block)) {
+            evicted_idle_bytes.fetch_add(block_size, std::memory_order_relaxed);
+            evicted_blocks.Add({block, block + 1});
+            gone.push_back(block);
+        }
+    }
+    for (size_t i = 0; i < gone.size();) {
+        size_t j = i + 1;
+        while (j < gone.size() && gone[j] == gone[j - 1] + 1) {
+            ++j;
+        }
+        runtime.FillBuffer(bda_pagetable_buffer.get(), gone[i] * sizeof(vk::DeviceAddress),
+                           (j - i) * sizeof(vk::DeviceAddress), 0u);
+        i = j;
+    }
+}
+
+bool BufferCache::MayReturnInPlace(u64 block) {
+    const VAddr address = block << block_shift;
+    if (IsRegionGpuModified(address, block_size) || gpu_modified_ranges.Intersects(address, block_size)) {
+        return false;
+    }
+    return HasInPlaceHome(block);
+}
+
+bool BufferCache::HasInPlaceHome(u64 block) {
+    const VAddr address = block << block_shift;
+    u64 phys = 0;
+    uintptr_t mapping_end = 0;
+    return runtime_memory_direct_phys(address, &phys, &mapping_end) && (phys & (block_size - 1)) == 0 &&
+           mapping_end - address >= block_size && BbGuestMemory::Find(phys) != nullptr;
+}
+
 void BufferCache::ProcessDemotions() {
     if (demotes_requested.load(std::memory_order_acquire)) {
         std::scoped_lock lk{dynamic_mutex};
@@ -2465,6 +3218,7 @@ void BufferCache::ProcessDemotions() {
     if (demotions_waiting.empty()) {
         return;
     }
+    BB_SECTION(VramRebind);
     static std::atomic<u64> moved_bytes{0}, kept{0};
     const u64 submitted_below = scheduler.CurrentTick(); // ticks under it are submitted
     std::erase_if(demotions_waiting, [&](const Demotion& request) {
@@ -2718,6 +3472,54 @@ void BufferCache::ReportResidency(u32 now) {
                         (unsigned long long)verify_changed, (unsigned long long)verify_unmapped);
         }
     }
+    {
+        std::array<u64, FirstUses> first{};
+        for (u32 why = 0; why < FirstUses; ++why) {
+            first[why] = first_use_bytes[why].exchange(0, std::memory_order_relaxed);
+        }
+        const u64 evicted_idle = evicted_idle_bytes.exchange(0, std::memory_order_relaxed);
+        const u64 evicted_unmapped = evicted_unmapped_bytes.exchange(0, std::memory_order_relaxed);
+        const u64 chunks_in = chunk_allocated_bytes.exchange(0, std::memory_order_relaxed);
+        const u64 chunks_out = chunk_freed_bytes.exchange(0, std::memory_order_relaxed);
+        const u64 bucket = BbStats::residency_alloc_bytes.load(std::memory_order_relaxed);
+        u64 first_total = 0;
+        for (const u64 bytes : first) {
+            first_total += bytes;
+        }
+        const u64 added = first_total + promoted;
+        const u64 removed = demoted + evicted_idle + evicted_unmapped;
+        if (ledger_started) {
+            const long long unexplained = static_cast<long long>(vram) - static_cast<long long>(ledger_copies) -
+                                          static_cast<long long>(added) + static_cast<long long>(removed);
+            const long long bucket_unexplained = static_cast<long long>(bucket) -
+                                                 static_cast<long long>(ledger_bucket) -
+                                                 static_cast<long long>(chunks_in) +
+                                                 static_cast<long long>(chunks_out);
+            u64 idle_stuck = 0;
+            for (const auto& [block, use] : room_ineligible) {
+                if (resident_ranges.Contains(block) && !in_place_blocks.Contains(block)) {
+                    idle_stuck += block_size;
+                }
+            }
+            std::printf("VRAM ledger, last %u s: the game's data %llu -> %llu MiB (chunks allocated %llu, given "
+                        "back %llu, other %lld; unused %llu MiB); VRAM copies %llu -> %llu MiB: added %llu "
+                        "(first use: Garlic %llu, no in-place home %llu, without the PC memory model %llu, back "
+                        "after an eviction %llu; moved to VRAM %llu), removed %llu (moved in place %llu, of them "
+                        "copied back %llu; unused and evicted %llu, unmapped %llu), other %lld; unused but kept "
+                        "(GPU-written without an in-place home, or shaders reading the game's memory directly) "
+                        "%llu MiB; back within %u s of leaving %llu MiB\n",
+                        seconds, mib(ledger_bucket), mib(bucket), mib(chunks_in), mib(chunks_out),
+                        bucket_unexplained / (1ll << 20), mib(bucket - std::min(bucket, vram)), mib(ledger_copies),
+                        mib(vram), mib(added), mib(first[FirstGarlic]), mib(first[FirstNoHome]),
+                        mib(first[FirstPlain]), mib(first[FirstRestored]), mib(promoted), mib(removed),
+                        mib(demoted), mib(demoted_by[DemoteCopiedBack]), mib(evicted_idle), mib(evicted_unmapped),
+                        unexplained / (1ll << 20), mib(idle_stuck), BbEngine::VramRelease::kThrashWindowSeconds,
+                        mib(room_came_back.exchange(0, std::memory_order_relaxed) * block_size));
+        }
+        ledger_started = true;
+        ledger_copies = vram;
+        ledger_bucket = bucket;
+    }
     std::fflush(stdout);
     promoted_by = {};
     demoted_by = {};
@@ -2926,6 +3728,7 @@ void BufferCache::ProcessPendingAssets() {
             asset_bytes.Subtract(addr, addr + size);
             gpu_written_bytes.Subtract(addr, addr + size);
             promote_candidates.Subtract(first, end);
+            room_copy_backs.Subtract(first, end);
             for (u64 block = first; block < end; ++block) {
                 const VAddr block_addr = block << block_shift;
                 const VAddr from = std::max<VAddr>(addr, block_addr);
@@ -3205,6 +4008,8 @@ void BufferCache::QueueCopyBacks(u64 submitted) {
     copy_back_blocks.Clear();
     bool moved = false;
     for (const u64 block : blocks) {
+        const bool from_room = room_copy_backs.Contains(block);
+        room_copy_backs.Subtract(block, block + 1);
         const VAddr address = block << block_shift;
         u64 phys = 0;
         uintptr_t mapping_end = 0;
@@ -3223,14 +4028,25 @@ void BufferCache::QueueCopyBacks(u64 submitted) {
         // What the GPU wrote there since the block was handed out (not the bytes handed out
         // again: the CPU may be writing them now), copied at the end of this submission.
         const auto* arena = GetArena(block, block);
-        boost::container::small_vector<vk::BufferCopy, 8> copies;
+        IntervalList<> written;
         gpu_written_bytes.ForEachInRange(address, address + block_size, [&](const Interval& iv) {
             const VAddr from = std::max<VAddr>(iv.start, address);
             const VAddr to = std::min<VAddr>(iv.end, address + block_size);
             if (from < to) {
-                copies.push_back({arena->Offset(from), source->second + (from - address), to - from});
+                written.Add({from, to});
             }
         });
+        if (from_room) {
+            gpu_modified_ranges.ForEachInRange(address, block_size, [&](VAddr from, VAddr to) {
+                if (from < to) {
+                    written.Add({from, to});
+                }
+            });
+        }
+        boost::container::small_vector<vk::BufferCopy, 8> copies;
+        for (const auto& iv : written) {
+            copies.push_back({arena->Offset(iv.start), source->second + (iv.start - address), iv.end - iv.start});
+        }
         if (!copies.empty()) {
             runtime.CopyBuffer(arena, source->first, copies);
         }
@@ -3261,6 +4077,10 @@ void BufferCache::QueueCopyBacks(u64 submitted) {
         MarkCpuModified(address, block_size, CpuModifiedBy::CopyBack);
         BbStats::copied_back_blocks.fetch_add(1, std::memory_order_relaxed);
         demoted_by[DemoteCopiedBack] += block_size;
+        if (!PromoteUnderTarget()) {
+            idle_demoted.Add({block, block + 1});
+            group_demoted[address >> USE_GROUP_BITS] = 1;
+        }
         moved = true;
     }
     if (moved) {
@@ -3268,29 +4088,127 @@ void BufferCache::QueueCopyBacks(u64 submitted) {
     }
 }
 
-void BufferCache::QueuePromotions(u64 submitted) {
-    if (promote_candidates.Empty()) {
-        promote_source.clear();
-        return;
-    }
-    std::vector<u64> blocks;
+void BufferCache::DropStalePromotions(u32 now) {
+    std::unordered_map<u64, u32> since;
+    std::vector<u64> stale;
     for (const auto& range : promote_candidates) {
         for (u64 block = range.start; block < range.end; ++block) {
-            blocks.push_back(block);
+            const auto it = promote_since.find(block);
+            const u32 first = it != promote_since.end() ? it->second : now;
+            if (BbEngine::VramRelease::PromoteStale(first, now)) {
+                stale.push_back(block);
+            } else {
+                since.emplace(block, first);
+            }
         }
     }
-    promote_candidates.Clear();
-    u64 moved = 0;
-    for (const u64 block : blocks) {
-        const VAddr address = block << block_shift;
-        // What the GPU wrote in place is in the game's memory: the copy is filled from there.
-        if (!in_place_blocks.Contains(block) || !resident_ranges.Contains(block) ||
-            !VramEligible(block)) {
-            continue;
-        }
+    promote_since.swap(since);
+    std::erase_if(promote_source, [&](const auto& entry) { return !promote_candidates.Contains(entry.first); });
+    for (const u64 block : stale) {
+        promote_candidates.Subtract(block, block + 1);
         const auto source = promote_source.find(block);
         const u8 why = source != promote_source.end() ? source->second : PromoteAsset;
+        if (source != promote_source.end()) {
+            promote_source.erase(source);
+        }
+        if (!in_place_blocks.Contains(block) || !resident_ranges.Contains(block)) {
+            continue;
+        }
+        if (why == PromoteRetry) {
+            dynamic_blocks.Add({block, block + 1});
+            continue;
+        }
+        idle_demoted.Add({block, block + 1});
+        if (why == PromoteEvacuated) {
+            evacuated_demoted.Add({block, block + 1});
+        }
+        group_demoted[(block << block_shift) >> USE_GROUP_BITS] = 1;
+    }
+    if (stale.empty()) {
+        return;
+    }
+    const u64 bytes = stale.size() * block_size;
+    promote_dropped_bytes += bytes;
+    if (promote_drop_reports < kPromoteWaitReportCap) {
+        ++promote_drop_reports;
+        std::printf("Guest memory: %llu MiB of loaded blocks waited %u s for VRAM copies and stay in place until "
+                    "the GPU uses them again (%llu MiB so far)\n",
+                    (unsigned long long)(bytes >> 20), BbEngine::VramRelease::kPromoteHoldSeconds,
+                    (unsigned long long)(promote_dropped_bytes >> 20));
+    }
+}
+
+void BufferCache::QueuePromotions(u64 submitted) {
+    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+    if (now != promote_age_second) {
+        promote_age_second = now;
+        DropStalePromotions(now);
+    }
+    if (promote_candidates.Empty()) {
+        promote_source.clear();
+        promote_since.clear();
+        return;
+    }
+    if (!BbEngine::VramRelease::PromoteNow(vram_level.load(std::memory_order_relaxed))) {
+        u64 waiting = 0;
+        for (const auto& range : promote_candidates) {
+            waiting += range.end - range.start;
+        }
+        if (promote_wait_reports < kPromoteWaitReportCap &&
+            BbStats::coarse_second.load(std::memory_order_relaxed) - promote_wait_second >= 10) {
+            ++promote_wait_reports;
+            promote_wait_second = BbStats::coarse_second.load(std::memory_order_relaxed);
+            std::printf("Guest memory: VRAM tight, %llu MiB of loaded blocks wait in place for VRAM copies\n",
+                        (unsigned long long)((waiting * block_size) >> 20));
+        }
+        return;
+    }
+    const u64 room = std::min(promote_rate.Room(now),
+                              BbEngine::VramTarget::PromoteLimit(PromoteUnderTarget(),
+                                                                 BbStats::gc_used_bytes.load(std::memory_order_relaxed),
+                                                                 BbStats::vram_target_bytes.load(std::memory_order_relaxed)));
+    if (room < block_size) {
+        return;
+    }
+    const u64 most = std::min<u64>(room / block_size, u64(1) << 20) + 256;
+    std::vector<u64> blocks;
+    for (const auto& range : promote_candidates) {
+        for (u64 block = range.start; block < range.end && blocks.size() < most; ++block) {
+            blocks.push_back(block);
+        }
+        if (blocks.size() >= most) {
+            break;
+        }
+    }
+    u64 moved = 0;
+    for (const u64 block : blocks) {
+        if (moved + block_size > room) {
+            break;
+        }
+        promote_candidates.Subtract(block, block + 1);
+        promote_since.erase(block);
+        const auto source = promote_source.find(block);
+        const u8 why = source != promote_source.end() ? source->second : PromoteAsset;
+        if (source != promote_source.end()) {
+            promote_source.erase(source);
+        }
+        const VAddr address = block << block_shift;
+        // What the GPU wrote in place is in the game's memory: the copy is filled from there.
+        if (!in_place_blocks.Contains(block) || !resident_ranges.Contains(block)) {
+            continue;
+        }
+        if (!VramEligible(block)) {
+            if (!PromoteUnderTarget() && why != PromoteRetry) {
+                idle_demoted.Add({block, block + 1});
+                group_demoted[address >> USE_GROUP_BITS] = 1;
+            }
+            continue;
+        }
         promoted_by[why] += block_size;
+        if (room_guard.Uploaded(block, BbStats::coarse_second.load(std::memory_order_relaxed))) {
+            room_came_back.fetch_add(1, std::memory_order_relaxed);
+            BbStats::data_back_bytes.fetch_add(block_size, std::memory_order_relaxed);
+        }
         // Uploaded whole at the next packet (ProcessPromoteFills): only the ranges later bindings
         // name were, and a reused slot kept another block's bytes for the rest, read by shaders
         // through the page table and by vertex fetch past a binding (as EnsureResident clears).
@@ -3325,7 +4243,11 @@ void BufferCache::QueuePromotions(u64 submitted) {
         }
         moved += block_size;
     }
-    promote_source.clear();
+    promote_rate.Spend(moved);
+    if (promote_candidates.Empty()) {
+        promote_source.clear();
+        promote_since.clear();
+    }
     if (moved == 0) {
         return;
     }
@@ -3393,6 +4315,7 @@ void BufferCache::ProcessPendingUnmaps() {
         asset_bytes.Subtract(first << block_shift, end << block_shift);
         gpu_written_bytes.Subtract(first << block_shift, end << block_shift);
         copy_back_blocks.Subtract(first, end);
+        room_copy_backs.Subtract(first, end);
         promote_candidates.Subtract(first, end);
         idle_demoted.Subtract(first, end);
         evacuated_demoted.Subtract(first, end);
@@ -3424,7 +4347,9 @@ void BufferCache::ProcessPendingUnmaps() {
         // to the next blocks moved there; uploaded again if mapped and used).
         for (u64 block = (addr + block_size - 1) >> block_shift; block < (addr + size) >> block_shift;
              ++block) {
-            EvictVramBlock(block);
+            if (EvictVramBlock(block)) {
+                evicted_unmapped_bytes.fetch_add(block_size, std::memory_order_relaxed);
+            }
         }
     }
 }
@@ -3519,6 +4444,7 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
                     total_size_bytes = offset;
                 }
             }
+            NoteRewrites({copies.data(), copies.size()});
             // bbport BB_GUEST_IN_PLACE: what lies in a guest memory chunk is copied by the GPU
             // straight from it (no CPU copy into staging); the rest goes through staging.
             if (GuestInPlace() && ChunkUploads() && !copies.empty()) {
@@ -3942,6 +4868,7 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     const u64 submitted = scheduler.CurrentTick() - 1;
     if (pending_binds.empty()) {
         QueueCopyBacks(submitted);
+        QueueCompactMoves(submitted);
         QueuePromotions(submitted);
         return;
     }
@@ -4009,6 +4936,7 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
         }
     });
     QueueCopyBacks(submitted); // bound with the next submission
+    QueueCompactMoves(submitted);
     QueuePromotions(submitted);
 }
 

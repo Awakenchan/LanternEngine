@@ -30,6 +30,7 @@ typedef void (ABI *GuestCallback)(void);
 void runtime_finalize(void *dso);
 void runtime_memory_report(void);
 uint64_t runtime_memory_regions(void);
+void runtime_memory_reset_counts(uint64_t *reset, uint64_t *zeroed_late, uint64_t *zeroed_at_once, int *on);
 int runtime_memory_is_mapped(uintptr_t address, uint64_t size);
 int runtime_memory_guest_writable(uintptr_t address, uint64_t size);
 int runtime_memory_restore_access(void *context, uintptr_t address, int repeated);

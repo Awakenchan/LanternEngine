@@ -11,6 +11,11 @@ SwitchTableChecks.Run(Require);
 GcMarksChecks.Run(Require);
 SafeModeChecks.Run(Require);
 ExtraEnvChecks.Run(Require);
+LiveSettingsChecks.Run(Require);
+RtReflectionsChecks.Run(Require);
+MenuKeyChecks.Run(Require);
+StampChecks.Run(Require);
+FrameRateChecks.Run(Require);
 
 Require(Looks.SnapToOne(0.996) == 1 && Looks.SnapToOne(1.004) == 1 && Looks.SnapToOne(1) == 1, "Fog within 0.005 of 1 is exactly 1");
 Require(Looks.SnapToOne(0.99) == 0.99 && Looks.SnapToOne(1.01) == 1.01 && Looks.SnapToOne(0.5) == 0.5, "Fog further from 1 keeps its value");
@@ -33,6 +38,15 @@ static bool Throws<T>(Action action) where T : Exception
     }
 }
 
+if (args.Length == 3 && args[0] == "--stock-files")
+{
+    StockFilesChecks.Report(args[1], args[2]);
+    return 0;
+}
+
+if (args.Length == 2 && args[0] == "--round-trip")
+    return MenuKeyChecks.RoundTrip(args[1], Require);
+
 if (args.Length == 3 && args[0] == "--ini-stress")
     return IniStress(args[1], int.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture));
 
@@ -41,6 +55,7 @@ Directory.CreateDirectory(root);
 try
 {
     IniChecks(Path.Combine(root, "ini"));
+    StockFilesChecks.Run(Require, root);
     PadSplitChecks();
     ProfileChecks(Path.Combine(root, "data"));
     SettingsJsonRefusals(Path.Combine(root, "refusals"));
@@ -235,7 +250,7 @@ try
     while (source != null && !File.Exists(Path.Combine(source.FullName, "LanternLauncher", "Views", "EnginePage.cs")))
         source = source.Parent;
     Require(source != null, "The launcher sources are found");
-    foreach (var page in new[] { Path.Combine("LanternLauncher", "Views", "EnginePage.cs"), Path.Combine("BloodborneLauncher", "Views", "EnginePage.cs") })
+    var page = Path.Combine("LanternLauncher", "Views", "EnginePage.cs");
     {
         var keys = System.Text.RegularExpressions.Regex.Matches(File.ReadAllText(Path.Combine(source!.FullName, page)), @"""(\w+)"", exp\)")
             .Select(m => m.Groups[1].Value).Order(StringComparer.Ordinal);

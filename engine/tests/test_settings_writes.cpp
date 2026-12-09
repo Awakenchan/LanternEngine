@@ -95,7 +95,7 @@ struct HeldFile {
 struct HeldFile {
     int handle = -1;
     explicit HeldFile(const fs::path& path) {
-        handle = open(path.c_str(), O_RDWR | O_CREAT, 0644);
+        handle = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
         Require(handle >= 0 && flock(handle, LOCK_EX) == 0, "the test locks the file");
     }
     ~HeldFile() { close(handle); }
@@ -394,11 +394,28 @@ int Writer(const char* path, int cycles) {
     return flushed && counts.dropped == 0 ? 0 : 1;
 }
 
+int RoundTrip(const char* path) {
+    UseConfig(path);
+    BbSettings::Load();
+    auto& s = BbSettings::Get();
+    std::printf("engine-read menu_key=%s rt_reflections=%d\n", BbSettings::MenuKeyName().c_str(),
+                s.rt_reflections ? 1 : 0);
+    BbSettings::SetMenuKeyName("Home");
+    s.rt_reflections = !s.rt_reflections;
+    const BbSettings::SaveResult saved = BbSettings::SaveNow();
+    std::printf("engine-wrote menu_key=Home rt_reflections=%d saved=%d\n", s.rt_reflections ? 1 : 0,
+                saved == BbSettings::SaveResult::Written ? 1 : 0);
+    return saved == BbSettings::SaveResult::Written ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc == 4 && std::string(argv[1]) == "--writer") {
         return Writer(argv[2], std::atoi(argv[3]));
+    }
+    if (argc == 3 && std::string(argv[1]) == "--round-trip") {
+        return RoundTrip(argv[2]);
     }
     if (argc == 3 && std::string(argv[1]) == "--exit-save") {
         ExitSaveChild(argv[2]);

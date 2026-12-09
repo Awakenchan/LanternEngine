@@ -10,6 +10,7 @@
 
 #include "lantern_steps.h"
 #include "lantern_switches.h"
+#include "engine/stage_a_split.h"
 
 namespace BbNativeCalls {
 namespace {
@@ -222,7 +223,12 @@ void MaybeReport() {
                     "all packets %.3f us/draw\n",
                     ModeName(mode), timed_draws / secs, draw_ticks / ticks_per_us / timed_draws,
                     packet_ticks / ticks_per_us / timed_draws);
+        char split[768];
+        if (BbEngine::StageASplit::Format(split, sizeof split, BbEngine::StageASplit::g_tally, PacketSampling, ticks_per_us)) {
+            std::printf("%s\n", split);
+        }
     }
+    BbEngine::StageASplit::g_tally = {};
     std::fflush(stdout);
     verified = mismatches = unrecorded = trace_trailers = decoded = 0;
     packet_ticks = draw_ticks = timed_draws = 0;

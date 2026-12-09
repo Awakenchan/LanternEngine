@@ -79,7 +79,7 @@ constexpr std::uint8_t kWorldJump[] = {0xe9, 0x33, 0x01, 0x00, 0x00, 0x66, 0x90}
 constexpr std::size_t kLoadAsked = 0x556286b;
 constexpr std::size_t kLoadClearedSlots[] = {0x553e8b8, 0x5540058};
 constexpr std::size_t kPacerTargets[] = {0x2034845, 0x203485f, 0x2034883, 0x20348b8};
-constexpr float kLoadingTarget = 1.0f / 30.0f;
+constexpr float kLoadingTarget = 0.0f;
 constexpr std::size_t kPacerBytes = 0x40;
 
 constexpr std::size_t kCameraUpdate = 0x143ac60;
@@ -110,24 +110,28 @@ struct Rate {
 constexpr Rate k120{"120", "120",
                     "Engine: Frame rate: the engine wrote the frame-rate code for 120 FPS (181 writes, 1 already in place, 0 left to "
                     "another patch)",
-                    "Engine: Frame rate: native at 120 FPS: 61 code, 25 data, 7 target and 5 fixed sites (0 left as they were)"};
+                    "Engine: Frame rate: native at 120 FPS: 60 code, 44 data, 7 target and 8 fixed sites (0 left as they were); steps "
+                    "follow the frame rate the game holds"};
 constexpr Rate k60{"60", "60",
                    "Engine: Frame rate: the engine wrote the frame-rate code for 60 FPS (158 writes, 1 already in place, 0 left to "
                    "another patch)",
-                   "Engine: Frame rate: native at 60 FPS: 60 code, 25 data, 7 target and 5 fixed sites (1 left as they were)"};
+                   "Engine: Frame rate: native at 60 FPS: 60 code, 44 data, 7 target and 8 fixed sites (0 left as they were); steps "
+                   "follow the frame rate the game holds"};
 constexpr Rate k90{"90", "90",
                    "Engine: Frame rate: the engine wrote the frame-rate code for 90 FPS (181 writes, 1 already in place, 0 left to "
                    "another patch)",
-                   "Engine: Frame rate: native at 90 FPS: 61 code, 25 data, 7 target and 5 fixed sites (0 left as they were)"};
+                   "Engine: Frame rate: native at 90 FPS: 60 code, 44 data, 7 target and 8 fixed sites (0 left as they were); steps "
+                   "follow the frame rate the game holds"};
 constexpr Rate k144{"144", "144",
                     "Engine: Frame rate: the engine wrote the frame-rate code for 144 FPS (181 writes, 1 already in place, 0 left to "
                     "another patch)",
-                    "Engine: Frame rate: native at 144 FPS: 61 code, 25 data, 7 target and 5 fixed sites (0 left as they were)"};
+                    "Engine: Frame rate: native at 144 FPS: 60 code, 44 data, 7 target and 8 fixed sites (0 left as they were); steps "
+                    "follow the frame rate the game holds"};
 constexpr Rate kUncapped{"uncap", nullptr,
-                         "Engine: Frame rate: the engine wrote the frame-rate code for 240 FPS uncapped (198 writes, 1 already in "
+                         "Engine: Frame rate: the engine wrote the frame-rate code for 60 FPS uncapped (198 writes, 1 already in "
                          "place, 0 left to another patch)",
-                         "Engine: Frame rate: native at 240 FPS (uncapped limit): 60 code, 25 data, 0 target and 4 fixed sites (6 "
-                         "left as they were)"};
+                         "Engine: Frame rate: native at 60 FPS (uncapped limit): 60 code, 44 data, 4 target and 7 fixed sites (1 "
+                         "left as they were); steps follow the frame rate the game holds"};
 
 enum class Net { Offline, Thd, Room };
 enum class GxStack : std::uint8_t { None, Whole, WholeNoRecords, WholeBindsOff };
@@ -184,7 +188,7 @@ const std::vector<const char*> kEngine = {
     "Engine: picture tuning ready",
     "Engine: Job slots: a Havok job that retries or ends returns its thread-memory slot (cutscene freezes)",
     "Engine: Game status: area, boss, level, Blood Echoes and Insight for the launcher's Discord status",
-    "Loading: fast loading on (loading screens paced at 30 FPS)",
+    "Loading: fast loading on (loading screens unpaced)",
     "Engine: Frame rate: the steep-ground slide follows the frame time (2 of 2 values)",
 };
 

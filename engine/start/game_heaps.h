@@ -46,6 +46,10 @@ constexpr std::uint64_t kSunAtlasSmallestGameSide = 1024;
 constexpr std::uint64_t kSunAtlasTexelBytes = 4;
 constexpr std::uint64_t kSunAtlases = 1;
 
+constexpr std::uint64_t kScenePixels1080p = 1920ull * 1080;
+constexpr std::uint64_t kReflectionPassBytesPerPixel = 64;
+constexpr std::uint64_t kReflectionPassMargin = 128 * kMiB;
+
 enum class Base { Ps4, Enlarged };
 
 struct Sizes {
@@ -76,10 +80,36 @@ GAME_HEAPS_CONSTEXPR std::uint64_t SunShadowExtraBytes(int quality) {
     return RoundUpToMiB((side * side - smallest * smallest) * kSunAtlasTexelBytes * kSunAtlases);
 }
 
-GAME_HEAPS_CONSTEXPR Sizes Plan(Base base, std::uint64_t gx_region_extra, std::uint64_t shadow_extra) {
+GAME_HEAPS_CONSTEXPR std::uint64_t ReflectionPassBytes(std::uint64_t scene_pixels) {
+    const std::uint64_t pixels = GAME_HEAPS_PICK(12, std::max(scene_pixels, kScenePixels1080p), scene_pixels);
+    return RoundUpToMiB(pixels * kReflectionPassBytesPerPixel) + GAME_HEAPS_PICK(13, kReflectionPassMargin, 0);
+}
+
+struct Features {
+    bool large_scene = false;
+    bool mod_models = false;
+    bool highest_lod = false;
+    bool reflection_pass = false;
+    std::uint64_t scene_pixels = kScenePixels1080p;
+};
+
+enum class Need { Ps4, ReflectionPass, Enlarged };
+
+GAME_HEAPS_CONSTEXPR Need NeedFor(const Features& f) {
+    if (f.large_scene || f.mod_models || GAME_HEAPS_PICK(14, f.highest_lod, false)) return Need::Enlarged;
+    return GAME_HEAPS_PICK(15, f.reflection_pass, false) ? Need::ReflectionPass : Need::Ps4;
+}
+
+GAME_HEAPS_CONSTEXPR std::uint64_t FeatureExtraBytes(const Features& f) {
+    return NeedFor(f) == GAME_HEAPS_PICK(16, Need::ReflectionPass, Need::Enlarged) ? ReflectionPassBytes(f.scene_pixels)
+                                                                                    : 0;
+}
+
+GAME_HEAPS_CONSTEXPR Sizes Plan(Base base, std::uint64_t gx_region_extra, std::uint64_t shadow_extra,
+                                std::uint64_t feature_extra = 0) {
     if (base == Base::Enlarged)
         return {kGraphicsPrivateEnlarged + GAME_HEAPS_PICK(5, shadow_extra, 0), kGraphicsPrivateBEnlarged};
-    return {kGraphicsPrivatePs4 + gx_region_extra + shadow_extra,
+    return {kGraphicsPrivatePs4 + gx_region_extra + shadow_extra + GAME_HEAPS_PICK(17, feature_extra, 0),
             kGraphicsPrivateBPs4 + GAME_HEAPS_PICK(6, 0, shadow_extra)};
 }
 
@@ -90,6 +120,16 @@ GAME_HEAPS_CONSTEXPR std::uint64_t DirectMemoryNeed(Sizes sizes) {
 
 GAME_HEAPS_CONSTEXPR bool Fits(Sizes sizes, std::uint64_t pool_mib) {
     return GAME_HEAPS_PICK(8, DirectMemoryNeed(sizes) <= pool_mib * kMiB, DirectMemoryNeed(sizes) < pool_mib);
+}
+
+constexpr std::uint64_t kLazyStartMarginMib = 2048;
+
+GAME_HEAPS_CONSTEXPR std::uint64_t LazyStartMib(std::uint64_t pool_mib) {
+    return DirectMemoryNeed(pool_mib >= kPoolEnlargedMib ? kEnlarged : kPs4) / kMiB + kLazyStartMarginMib;
+}
+
+GAME_HEAPS_CONSTEXPR bool LazyCommitShort(std::uint64_t pool_mib, std::uint64_t commit_left_mib) {
+    return commit_left_mib < LazyStartMib(pool_mib);
 }
 
 constexpr std::uint64_t PoolMib(bool set, std::uint64_t parsed, Base base) {
@@ -106,6 +146,7 @@ struct Inputs {
     int sun_quality = 0;
     std::uint64_t pool_ps4_mib = kPoolPs4Mib;
     std::uint64_t pool_enlarged_mib = kPoolEnlargedMib;
+    std::uint64_t feature_extra = 0;
 };
 
 enum class Outcome { Sized, PatchOwnsTable, TableDiffers };
@@ -136,7 +177,9 @@ GAME_HEAPS_CONSTEXPR Decision Decide(const Inputs& in) {
         return d;
     }
     d.base = in.enlarge_wanted ? Base::Enlarged : Base::Ps4;
-    const auto size_for = [&](int quality) { return Plan(d.base, in.gx_region_extra, SunShadowExtraBytes(quality)); };
+    const auto size_for = [&](int quality) {
+        return Plan(d.base, in.gx_region_extra, SunShadowExtraBytes(quality), in.feature_extra);
+    };
     d.sizes = size_for(d.sun_quality);
     if (d.base == Base::Ps4 && !Fits(d.sizes, in.pool_ps4_mib) && GAME_HEAPS_PICK(10, in.enlarge_allowed, true)) {
         d.base = Base::Enlarged;
@@ -156,6 +199,6 @@ GAME_HEAPS_CONSTEXPR Decision Decide(const Inputs& in) {
     return d;
 }
 
-constexpr int kTrials = 11;
+constexpr int kTrials = 17;
 
 }

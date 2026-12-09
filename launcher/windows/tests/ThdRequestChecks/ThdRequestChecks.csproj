@@ -8,9 +8,9 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../BloodborneLauncher/Core/HuntersDream.cs" Link="HuntersDream.cs" />
-    <Compile Include="../../BloodborneLauncher/Core/Online.cs" Link="Online.cs" />
-    <Compile Include="../../BloodborneLauncher/Core/OnlineStatus.cs" Link="OnlineStatus.cs" />
-    <Compile Include="../../BloodborneLauncher/Core/ThdStart.cs" Link="ThdStart.cs" />
+    <Compile Include="../../LanternLauncher/Core/HuntersDream.cs" Link="HuntersDream.cs" />
+    <Compile Include="../../LanternLauncher/Core/Online.cs" Link="Online.cs" />
+    <Compile Include="../../LanternLauncher/Core/OnlineStatus.cs" Link="OnlineStatus.cs" />
+    <Compile Include="../../LanternLauncher/Core/ThdStart.cs" Link="ThdStart.cs" />
   </ItemGroup>
 </Project>

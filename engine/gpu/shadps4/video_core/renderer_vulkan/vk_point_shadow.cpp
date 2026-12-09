@@ -17,6 +17,8 @@
 #include "video_core/host_shaders/point_shadow_ray_comp.h"
 #include "video_core/host_shaders/point_shadow_f16_comp.h"
 #include "video_core/host_shaders/point_shadow_ray_f16_comp.h"
+#include "video_core/renderer_vulkan/path_light_rules.h"
+#include "video_core/renderer_vulkan/path_trace_rules.h"
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_effect_pass.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -55,9 +57,10 @@ constexpr u32 UpdateWords = 16 * 1024;
 constexpr u32 WholeImageBatches = 4;
 constexpr u32 TileWords = 8;
 constexpr auto HistoryFormat = vk::Format::eR16G16B16A16Sfloat;
-constexpr u32 HistoryRead = 1, HistoryWrite = 2;
+constexpr u32 HistoryRead = 1, HistoryWrite = 2, HistoryEveryFrame = 4;
 constexpr std::size_t GameLightsPerBatch = 64;
 constexpr u32 GameLightsPick = 2;
+constexpr u32 ProofEvery = 300;
 
 std::array<float, 16> Invert(const u32* words, bool& ok) {
     std::array<double, 32> t{};
@@ -131,23 +134,42 @@ PointShadow::PointShadow(const Instance& instance_, Scheduler& scheduler_,
       runtime{runtime_}, scene_targets{scene_targets_}, rt_shadow{rt_shadow_},
       camera_motion{camera_motion_} {
     fade_start_m = fade_end_m * 0.6f;
-    game_lights = Lantern::Switches::Get().rt_game_lights;
-    if (game_lights) {
-        lamp_pick = GameLightsPick;
-    }
     if (const char* env = std::getenv("LANTERN_RT_LAMPS_EXACT"); env && env[0] == '1') {
         lamp_pick = 0;
+        lamps_exact = true;
     }
     if (const char* env = std::getenv("LANTERN_RT_LAMP_REUSE"); env && env[0] == '0') {
         lamp_reuse = false;
     }
+    respect_game_shadow = Lantern::Switches::Get().rt_light_shadows != 0;
+    list_every_tile = Lantern::Switches::Get().rt_list_every_tile != 0;
+    path_direct = Lantern::Switches::Get().rt_path_direct != 0;
+    path_soft = Lantern::Switches::Get().rt_path_soft_lamps != 0;
+    std::printf("Ray traced lamps with the game's light list: %s\n",
+                list_every_tile ? "the list fills every lamp tile and lights are weighted by the game's falloff "
+                                  "(LANTERN_RT_LIST_EVERY_TILE=1)"
+                                : "the list fills only tiles of unrecognised lamp shaders (LANTERN_RT_LIST_EVERY_TILE=0)");
+    std::printf("Ray traced light shadows: %s\n",
+                respect_game_shadow
+                    ? "the game's flag (LANTERN_RT_LIGHT_SHADOWS=1): a light from the game's list casts a traced shadow "
+                      "only when the game marks it as shadowed (+0xb1 with +0x94 > 0); =0 makes every listed light cast"
+                    : "every light (LANTERN_RT_LIGHT_SHADOWS=0): every light from the game's list casts a traced "
+                      "shadow, whatever the game's flag says");
 }
 
 bool PointShadow::Ready() {
-    if (tried) {
-        return !failed;
+    if (!tried) {
+        tried = true;
+        failed = !ReadyBase();
     }
-    tried = true;
+    if (failed) {
+        return false;
+    }
+    ReadyRays();
+    return true;
+}
+
+bool PointShadow::ReadyBase() {
     using enum vk::DescriptorType;
     const bool made =
         instance.GetPhysicalDevice().getFeatures().shaderStorageImageExtendedFormats &&
@@ -162,6 +184,8 @@ bool PointShadow::Ready() {
         std::printf("Point shadows: off - this GPU cannot run the pass\n");
         return false;
     }
+    light_data = std::make_unique<VideoCore::Buffer>(
+        instance, 0, DataWords * sizeof(u32), VideoCore::MemoryType::DeviceLocal, "Point shadow lights");
     if (!EffectPass::StorageFormat(instance, WideTargetFormat) ||
         !EffectPass::Create(instance, set_layout16, layout16, pipeline16,
                             {eStorageBuffer, eCombinedImageSampler, eStorageImage, eStorageImage,
@@ -169,11 +193,19 @@ bool PointShadow::Ready() {
                             sizeof(Push), POINT_SHADOW_F16_COMP, "Point shadows (FP16 light)", true)) {
         std::printf("Point shadows: FP16 light targets unsupported on this GPU; those light draws are skipped\n");
     }
+    return true;
+}
+
+void PointShadow::ReadyRays() {
+    if (ray_pipeline || !rt_shadow.Capturing() || rays_tried == rt_shadow.Generation()) {
+        return;
+    }
+    rays_tried = rt_shadow.Generation();
+    using enum vk::DescriptorType;
     const u32 ray_mask = rt_shadow.LampRayMask();
     const vk::SpecializationMapEntry mask_entry{0, 0, sizeof(ray_mask)};
     const vk::SpecializationInfo mask_info{1, &mask_entry, sizeof(ray_mask), &ray_mask};
-    if (rt_shadow.Capturing() &&
-        !EffectPass::Create(instance, ray_set_layout, ray_layout, ray_pipeline,
+    if (!EffectPass::Create(instance, ray_set_layout, ray_layout, ray_pipeline,
                             {eStorageBuffer, eCombinedImageSampler, eStorageImage, eStorageImage,
                              eStorageImage, eStorageImage, eAccelerationStructureKHR, eStorageImage,
                              eStorageImage},
@@ -190,9 +222,6 @@ bool PointShadow::Ready() {
                             ray_mask != 0xffu ? &mask_info : nullptr)) {
         std::printf("Ray traced lamps: FP16 light targets use the screen-space pass\n");
     }
-    light_data = std::make_unique<VideoCore::Buffer>(
-        instance, 0, DataWords * sizeof(u32), VideoCore::MemoryType::DeviceLocal, "Point shadow lights");
-    return true;
 }
 
 PointShadow::~PointShadow() = default;
@@ -235,18 +264,35 @@ bool PointShadow::EnsureImage(OwnImage& own, u32 width, u32 height, vk::Format f
     return true;
 }
 
+bool PointShadow::EnsureHistory(u32 slot, u32 width, u32 height) {
+    auto& pair = history[slot];
+    if (pair[0].image && pair[0].width == width && pair[0].height == height) {
+        return true;
+    }
+    if (!EffectPass::HasRoom(instance, 2ull * 8 * width * height)) {
+        return false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        EnsureImage(pair[i], width, height, HistoryFormat,
+                    slot == 0 ? "Ray traced lamp history" : "Ray traced lamp history, later batch");
+        history_laid_out[slot][i] = false;
+    }
+    history_fresh[slot] = false;
+    return true;
+}
+
 void PointShadow::OnFrameEnd() {
     ++frame_index;
-    if (history_written) {
+    if (history_slots_written != 0) {
         history_index ^= 1u;
         last_view = pending_view;
         last_proj = pending_proj;
         last_valid = pending_valid;
-        history_fresh = true;
-    } else {
-        history_fresh = false;
     }
-    history_written = false;
+    for (u32 slot = 0; slot < HistorySlots; ++slot) {
+        history_fresh[slot] = slot < history_slots_written;
+    }
+    history_slots_written = 0;
     if (batches != 0 && (!reported || frame_index % 1800 == 0)) {
         reported = true;
         std::printf("Point shadows: %u light tiles in %u batches this frame; %u draws between tiles "
@@ -269,6 +315,16 @@ void PointShadow::OnFrameEnd() {
                         RtLamps::MaxCellsPerLight, game_room_cut, drawn.Truncated(), RtLamps::DrawnLights::Most,
                         double(game_ns_frame) / 1e6, double(std::max(game_ns_max, game_ns_frame)) / 1e6);
             game_ns_max = 0;
+            if (proof_frames != 0) {
+                std::printf("Game light list proof (%u sampled frames): %u of %u lamp-tile lights found in the game's "
+                            "list at the same view position, median offset %.1f cm, median colour of the tile over "
+                            "the list's %.3f (%zu compared); %u lamp-tile lights the game does not shadow lit without a ray\n",
+                            proof_frames, proof.found, proof.tile_lights, double(proof.MedianMetres()) * 100.0,
+                            double(proof.MedianColourRatio()), proof.colour_ratios.size(), game_unshadowed);
+                game_unshadowed = 0;
+                proof = {};
+                proof_frames = 0;
+            }
         }
     }
     if (frame_index % 1800 == 0 && (skipped_draws != skips_reported || mixed_flushes != mixed_reported)) {
@@ -281,6 +337,18 @@ void PointShadow::OnFrameEnd() {
     if (game_lights) {
         drawn.Roll();
     }
+    if (direct_on && listed_count.added + listed_count.drawn_here + listed_count.drawn_before != 0 &&
+        frame_index % 1800 == 0) {
+        std::printf("Path traced direct light: this frame %u listed lights added once each over their whole reach, "
+                    "%u drawn by a tile of the same batch, %u drawn by a tile this frame or the last, %u already "
+                    "added by an earlier batch, %u over the limit; %u added lights held to the brightest lamp of "
+                    "their batch (%llu so far)\n",
+                    listed_count.added, listed_count.drawn_here, listed_count.drawn_before, listed_count.already,
+                    listed_count.dropped, listed_count.bounded, static_cast<unsigned long long>(listed_bounded_total));
+    }
+    listed_count = {};
+    listed_this_frame.clear();
+    FollowGameLights();
     game_ns_max = std::max(game_ns_max, game_ns_frame);
     game_ns_frame = 0;
     game_rows = 0;
@@ -297,11 +365,37 @@ void PointShadow::OnFrameEnd() {
         tiles_logged = frame_tiles;
         tiles_logged_frame = frame_index;
     }
+    tally.tiles += frame_tiles;
+    tally.batches += batches;
+    ++tally.frames;
+    ReportTally();
     batches = 0;
     frame_tiles = 0;
     kept_draws = 0;
     ended_by_draws = 0;
     ending_hashes = {};
+}
+
+void PointShadow::ReportTally() {
+    constexpr auto Every = std::chrono::seconds(5);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - tally_start < Every || tally.frames == 0) {
+        return;
+    }
+    const double f = double(tally.frames);
+    const bool rays = rt_shadow.Capturing();
+    std::printf("Ray traced lamps (5 s): %s; a frame %.1f lamp tiles, %.1f lights from the game's tiles, %.1f added "
+                "from the game's light list (list %s, %s), %.1f unrecognised lamp draws (%s), %.1f batches, %.1f "
+                "traced; shadows %s\n",
+                rays ? "on, traced shadows" : "off, screen-space only", double(tally.tiles) / f,
+                double(tally.lights) / f, double(tally.listed) / f, game_lights ? "on" : "off",
+                list_every_tile ? "every tile" : "unrecognised tiles only", double(tally.unrecognised) / f,
+                game_lights ? "lit from the list" : "no shadow without the list", double(tally.batches) / f,
+                double(tally.ray_batches) / f,
+                respect_game_shadow ? "only for lights the game shadows (LANTERN_RT_LIGHT_SHADOWS=1)"
+                                    : "for every light (LANTERN_RT_LIGHT_SHADOWS=0)");
+    tally = {};
+    tally_start = now;
 }
 
 std::array<VAddr, 2> PointShadow::PendingAddresses() const {
@@ -314,6 +408,24 @@ std::array<VAddr, 2> PointShadow::PendingAddresses() const {
         }
     }
     return out;
+}
+
+void PointShadow::FollowGameLights() {
+    const auto& settings = BbSettings::Get();
+    const bool wanted =
+        rt_shadow.Capturing() &&
+        PathTrace::GameLights(settings.rt_game_lights.load(std::memory_order_relaxed),
+                              settings.effects[BbSettings::EffectPathTracing].load(std::memory_order_relaxed),
+                              settings.path_tracing_blocked);
+    if (wanted == game_lights) {
+        return;
+    }
+    game_lights = wanted;
+    frame_constants_valid = false;
+    if (!lamps_exact) {
+        lamp_pick = game_lights ? GameLightsPick : 1;
+    }
+    std::printf("Ray traced lamps from the game's light list: %s\n", game_lights ? "on" : "off");
 }
 
 void PointShadow::Ended(u64 hash) {
@@ -337,12 +449,13 @@ void PointShadow::Drop() {
     cone_records.clear();
     pending[0] = pending[1] = {};
     merged = false;
-    history_fresh = false;
+    history_fresh.fill(false);
 }
 
 void PointShadow::OnLightDraw(VideoCore::ImageId color0, VideoCore::ImageId color1,
                               const Inputs& inputs) {
     const bool unknown = inputs.count == 0;
+    tally.unrecognised += unknown ? 1 : 0;
     if (unknown && game_lights && !frame_constants_valid) {
         if (tiles.empty() || data.size() < ConstantWords) {
             ++unknown_dropped;
@@ -438,6 +551,7 @@ void PointShadow::OnLightDraw(VideoCore::ImageId color0, VideoCore::ImageId colo
                                &cone_records, at);
         }
         ++frame_tiles;
+        tally.lights += inputs.count;
     };
     if (!tiles.empty()) {
         const bool same_targets = pending[0] == color0 && pending[1] == color1 &&
@@ -602,10 +716,13 @@ void PointShadow::RefreshGameLights(u32 width, u32 height) {
     const auto camera = camera_motion.PassMatrices();
     bool ok = false;
     const auto proj = Invert(data.data(), ok);
+    if (camera.valid) {
+        RtLamps::SharedCameraHint().Store({camera.inv_view[3], camera.inv_view[7], camera.inv_view[11]});
+    }
     if (!ok || !camera.valid || !RtLamps::Fresh(game_stamp, now)) {
         return;
     }
-    game_placed = RtLamps::FrameLights(game_world, camera.view, proj, width, height);
+    game_placed = RtLamps::FrameLights(game_world, camera.view, proj, width, height, respect_game_shadow);
     float nearest = 0.0f;
     for (const auto& light : game_placed) {
         const float x = RtLamps::Word(light.record, 0), y = RtLamps::Word(light.record, 1),
@@ -616,7 +733,7 @@ void PointShadow::RefreshGameLights(u32 width, u32 height) {
     game_nearest_m = nearest;
 }
 
-void PointShadow::AddGameLights(std::vector<Tile>& batch, u32 width, u32 height) {
+void PointShadow::AddGameLights(std::vector<Tile>& batch, u32 width, u32 height, bool direct) {
     const auto start = std::chrono::steady_clock::now();
     const auto spent = [&] {
         game_ns_frame += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -635,7 +752,7 @@ void PointShadow::AddGameLights(std::vector<Tile>& batch, u32 width, u32 height)
     std::vector<RtLamps::Drawn> tile_lights;
     for (const Tile& tile : batch) {
         const RtLamps::Rect rect{tile.rect[0], tile.rect[1], tile.rect[2], tile.rect[3]};
-        if (tile.unknown) {
+        if (tile.unknown || list_every_tile) {
             unknown.push_back(rect);
         }
         for (u32 k = 0; k < tile.count; ++k) {
@@ -647,10 +764,70 @@ void PointShadow::AddGameLights(std::vector<Tile>& batch, u32 width, u32 height)
             }
         }
     }
+    if (frame_index % ProofEvery == 0 && !game_placed.empty()) {
+        std::vector<RtLamps::Record> known;
+        for (const Tile& tile : batch) {
+            for (u32 k = 0; !tile.unknown && k < tile.count; ++k) {
+                const std::size_t at = std::size_t(tile.first_light) + std::size_t(k) * LightWords;
+                if (at + LightWords <= data.size()) {
+                    RtLamps::Record record{};
+                    std::copy_n(data.begin() + std::ptrdiff_t(at), LightWords, record.begin());
+                    known.push_back(record);
+                }
+            }
+        }
+        proof.Add(RtLamps::ProveList(known, game_placed));
+        if (proof_frame != frame_index) {
+            proof_frame = frame_index;
+            ++proof_frames;
+        }
+    }
     std::vector<RtLamps::Lamp> added;
-    if (!game_placed.empty() && !unknown.empty()) {
+    if (PathLight::ListedWholeReach(direct, list_every_tile) && !game_placed.empty()) {
+        PathLight::ListedCount step{};
+        added = PathLight::ListedOnce(game_placed, tile_lights, drawn,
+                                      direct ? std::span<const std::array<float, 3>>(listed_this_frame)
+                                             : std::span<const std::array<float, 3>>{},
+                                      camera.inv_view, GameLightsPerBatch, step);
+        listed_count.moving += step.moving;
+        listed_count.drawn_here += step.drawn_here;
+        listed_count.drawn_before += step.drawn_before;
+        listed_count.already += step.already;
+        listed_count.dark += step.dark;
+        listed_count.added += step.added;
+        listed_count.dropped += step.dropped;
+        listed_count.bounded += step.bounded;
+        listed_bounded_total += step.bounded;
+        game_count.added += step.added;
+        game_count.matched += step.drawn_here;
+        game_count.elsewhere += step.drawn_before;
+        game_count.outside += step.moving + step.dark;
+        game_count.dropped += step.dropped;
+        game_count.cells += step.added;
+    } else if (!game_placed.empty() && !unknown.empty()) {
         added = RtLamps::ForBatch(game_placed, tile_lights, drawn, camera.inv_view, unknown,
                                   GameLightsPerBatch, game_count);
+    }
+    if (respect_game_shadow) {
+        for (const RtLamps::Placed& light : game_placed) {
+            if (light.record[RtLamps::NoShadowAt] != RtLamps::NoShadowMark) {
+                continue;
+            }
+            for (const Tile& tile : batch) {
+                for (u32 k = 0; !tile.unknown && k < tile.count; ++k) {
+                    const std::size_t at = std::size_t(tile.first_light) + std::size_t(k) * LightWords;
+                    if (at + LightWords > data.size()) {
+                        continue;
+                    }
+                    RtLamps::Record record{};
+                    std::copy_n(data.begin() + std::ptrdiff_t(at), LightWords, record.begin());
+                    if (RtLamps::SameLight(light.record, record, light.tolerance)) {
+                        data[at + RtLamps::NoShadowAt] = RtLamps::NoShadowMark;
+                        ++game_unshadowed;
+                    }
+                }
+            }
+        }
     }
     for (const auto& tile_light : tile_lights) {
         drawn.Add(RtLamps::ViewToWorld(camera.inv_view, tile_light.record), tile_light.rect);
@@ -663,9 +840,13 @@ void PointShadow::AddGameLights(std::vector<Tile>& batch, u32 width, u32 height)
             break;
         }
         const u32 first = u32(data.size());
+        ++tally.listed;
         data.insert(data.end(), light.record.begin(), light.record.end());
+        if (direct) {
+            listed_this_frame.push_back(RtLamps::ViewToWorld(camera.inv_view, light.record).position);
+        }
         for (const auto& cell : light.cells) {
-            batch.push_back({{cell.x0, cell.y0, cell.x1, cell.y1}, first, 1, false});
+            batch.push_back({{cell.x0, cell.y0, cell.x1, cell.y1}, first, 1, false, true});
             ++game_rows;
         }
     }
@@ -743,6 +924,14 @@ void PointShadow::Flush(bool animate_noise) {
     const bool batch_merged = merged;
     merged = false;
     const bool use_rays = (wide ? bool(ray_pipeline16) : bool(ray_pipeline)) && rt_shadow.PrepareScene();
+    const auto& settings = BbSettings::Get();
+    const bool direct = PathLight::DirectWanted(
+        path_direct,
+        PathTrace::On(settings.effects[BbSettings::EffectPathTracing].load(std::memory_order_relaxed),
+                      settings.path_tracing_blocked),
+        use_rays, game_lights);
+    const int quality = BbSettings::PathQuality(settings.rt_path_quality.load(std::memory_order_relaxed));
+    const auto lamp_trace = PathLight::LampTraceFor(direct, lamp_pick, path_soft, quality);
     if (!use_rays &&
         (batch_merged ||
          !BbSettings::Get().effects[BbSettings::EffectPointShadows].load(std::memory_order_relaxed))) {
@@ -759,44 +948,42 @@ void PointShadow::Flush(bool animate_noise) {
             }
         }
         if (game_lights) {
-            AddGameLights(batch, width, height);
+            AddGameLights(batch, width, height, direct);
         }
         table = u32(data.size());
         for (const Tile& tile : batch) {
             covered = {std::min(covered[0], tile.rect[0]), std::min(covered[1], tile.rect[1]),
                        std::max(covered[2], tile.rect[2]), std::max(covered[3], tile.rect[3])};
             data.insert(data.end(), {u32(tile.rect[0]), u32(tile.rect[1]), u32(tile.rect[2]),
-                                     u32(tile.rect[3]), tile.first_light, tile.count, 0u, 0u});
+                                     u32(tile.rect[3]), tile.first_light, tile.count, tile.from_list ? 1u : 0u, 0u});
+            static_assert(RtLamps::TileFromListAt == 6);
         }
         if (data.size() > DataWords || covered[0] >= covered[2] || covered[1] >= covered[3]) {
             data.clear();
             return;
         }
-        bool made = false;
-        if (!history[0].image || history[0].width != width || history[0].height != height) {
-            if (!EffectPass::HasRoom(instance, 2ull * 8 * width * height)) {
-                data.clear();
-                return;
-            }
-            for (int i = 0; i < 2; ++i) {
-                EnsureImage(history[i], width, height, HistoryFormat, "Ray traced lamp history");
-                history_laid_out[i] = false;
-            }
-            made = true;
+        if (!EnsureHistory(0, width, height)) {
+            data.clear();
+            return;
         }
-        if (made) {
-            history_fresh = false;
-        }
+    }
+    u32 slot = HistorySlots;
+    if (use_rays && lamp_reuse && history_slots_written < HistorySlots &&
+        EnsureHistory(history_slots_written, width, height)) {
+        slot = history_slots_written;
     }
     u32 history_at = 0;
     bool clear_history = false;
     std::array<bool, 2> lay_out{};
-    if (use_rays && !history_written) {
+    if (slot < HistorySlots) {
         const auto camera = camera_motion.PassMatrices();
         bool ok = false;
         const auto proj = Invert(data.data(), ok);
         u32 flags = lamp_reuse ? HistoryWrite : 0u;
-        if (lamp_reuse && history_fresh && last_valid && camera.valid && ok) {
+        if (lamp_reuse && lamp_trace.every_frame) {
+            flags |= HistoryEveryFrame;
+        }
+        if (lamp_reuse && history_fresh[slot] && last_valid && camera.valid && ok) {
             flags |= HistoryRead;
         }
         history_at = u32(data.size());
@@ -814,22 +1001,26 @@ void PointShadow::Flush(bool animate_noise) {
             data.clear();
             return;
         }
-        pending_view = camera.view;
-        pending_proj = proj;
-        pending_valid = camera.valid && ok;
-        history_written = lamp_reuse;
-        clear_history = lamp_reuse;
+        if (slot == 0) {
+            pending_view = camera.view;
+            pending_proj = proj;
+            pending_valid = camera.valid && ok;
+        }
+        ++history_slots_written;
+        clear_history = true;
     }
+    const u32 bound = slot < HistorySlots ? slot : 0;
     if (use_rays) {
-        lay_out = {!history_laid_out[0], !history_laid_out[1]};
-        history_laid_out = {true, true};
+        lay_out = {!history_laid_out[bound][0], !history_laid_out[bound][1]};
+        history_laid_out[bound] = {true, true};
     }
-    const vk::ImageView history_prev = use_rays ? *history[history_index ^ 1u].view : vk::ImageView{};
-    const vk::ImageView history_cur = use_rays ? *history[history_index].view : vk::ImageView{};
-    const vk::Image history_cur_image = use_rays ? vk::Image(history[history_index].image) : vk::Image{};
+    auto& pair = history[bound];
+    const vk::ImageView history_prev = use_rays ? *pair[history_index ^ 1u].view : vk::ImageView{};
+    const vk::ImageView history_cur = use_rays ? *pair[history_index].view : vk::ImageView{};
+    const vk::Image history_cur_image = use_rays ? vk::Image(pair[history_index].image) : vk::Image{};
     const std::array<vk::Image, 2> history_images{
-        use_rays ? vk::Image(history[0].image) : vk::Image{},
-        use_rays ? vk::Image(history[1].image) : vk::Image{}};
+        use_rays ? vk::Image(pair[0].image) : vk::Image{},
+        use_rays ? vk::Image(pair[1].image) : vk::Image{}};
     const auto device = instance.GetDevice();
     std::array<vk::ImageView, 2> target_views;
     vk::ImageView depth_view{};
@@ -886,6 +1077,41 @@ void PointShadow::Flush(bool animate_noise) {
         runtime.FlushBarriers();
     }
 
+    if (use_rays && lamp_trace.soft != soft_on) {
+        soft_on = lamp_trace.soft;
+        if (soft_on) {
+            std::printf("Path traced lamp shadows: soft, every lamp a %.0f cm sphere sampled once a pixel a frame and "
+                        "blended over frames (LANTERN_RT_PATH_SOFT_LAMPS=1)\n",
+                        double(PathLight::SoftLampRadiusMetres) * 100.0);
+        } else {
+            const char* why = PathLight::SoftLampsOff(path_soft, direct, quality);
+            std::printf("Path traced lamp shadows: hard, %s\n", why ? why : "unknown");
+        }
+    }
+    if (use_rays && direct && quality != quality_on) {
+        quality_on = quality;
+        std::printf("Path tracing quality: %s (LANTERN_RT_PATH_QUALITY=%d), lamp shadows %s\n",
+                    PathLight::QualityName(quality), quality,
+                    lamp_trace.pick == 0     ? "trace every lamp every frame"
+                    : lamp_trace.every_frame ? "trace the strongest lamps and one picked from the rest every frame"
+                                             : "trace as ray tracing does, still blocks refreshed one frame in four");
+    }
+    if (use_rays && direct != direct_on) {
+        direct_on = direct;
+        BbSettings::MarkPathPart(BbSettings::Get().path_parts, BbSettings::PathPartDirect, direct);
+        if (direct) {
+            std::printf("Path traced direct light: on, lamps the game's tiles draw keep their colour with traced "
+                        "shadows and lights from the game's list that no tile draws add their own light "
+                        "(LANTERN_RT_PATH_DIRECT=1)\n");
+        } else {
+            const char* why = PathLight::DirectOff(
+                path_direct,
+                PathTrace::On(settings.effects[BbSettings::EffectPathTracing].load(std::memory_order_relaxed),
+                              settings.path_tracing_blocked),
+                use_rays, game_lights);
+            std::printf("Path traced direct light: off, %s; traced lamp shadows only\n", why ? why : "unknown");
+        }
+    }
     Push push{
         .first_light = 0,
         .frame_index = animate_noise ? frame_index : 0u,
@@ -896,11 +1122,15 @@ void PointShadow::Flush(bool animate_noise) {
         .fade_start_m = use_rays ? 60.0f : fade_start_m,
         .fade_end_m = use_rays ? 100.0f : fade_end_m,
         .light_count = 0,
-        .steps = use_rays ? lamp_pick : steps,
+        .steps = use_rays ? PathLight::LampSteps(lamp_trace) | (game_lights && list_every_tile ? RtLamps::GameWeightBit : 0u) |
+                                (direct ? RtLamps::DirectBit : 0u)
+                          : steps,
         .bias_m = bias_m,
         .rect = {},
     };
-    EffectPass::Mark(use_rays ? 15 : 6, use_rays ? "ray traced lamps" : "point shadows");
+    EffectPass::Mark(direct ? 21 : use_rays ? 15 : 6,
+                     direct ? "path traced direct light" : use_rays ? "ray traced lamps" : "point shadows");
+    tally.ray_batches += use_rays ? 1 : 0;
     scheduler.RecordCrumb(
         {.name = "Point shadows"},
         [push, target_views, depth_view, sampler = *sampler, snap0 = *snapshot[0].view,

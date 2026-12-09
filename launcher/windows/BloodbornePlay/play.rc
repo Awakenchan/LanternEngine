@@ -1,5 +1,5 @@
 // Bloodborne.exe: the launcher's icon and a description for Windows and Steam.
-1 ICON "../BloodborneLauncher/app.ico"
+1 ICON "../LanternLauncher/app.ico"
 
 1 VERSIONINFO
 FILEVERSION 1,0,0,0

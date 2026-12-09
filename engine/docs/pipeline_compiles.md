@@ -59,7 +59,189 @@ draws. Here (measured on the user's shader database, 855 graphics pipelines):
   about twice the compile work (libraries and the optimized pipeline after them).
 
 The start line reports whether the device offers it (`graphics pipeline library offered (fast
-linking)`) for later work, e.g. if shader translation could run ahead of the draws.
+linking)`) and whether `LANTERN_GPL_FAST_LINK=1` uses it (see below).
+
+## Shaders from GX's creation (step 6, `LANTERN_GX_SHADER_STORE`)
+
+### What bbhost does (E:\re-ref\bbhost-daea6d0)
+
+- It hooks GX's four shader creators and hands the container and its size to the renderer
+  (src/hle/gx_trace.cpp:164-167, 6100-6111, 6134-6137; container in rdx, size in ecx).
+- `record_shader_created` (src/host/render.cpp:4666-4750) names a program by its footer hash, reads
+  the stage from the `Shdr` type byte (1 vertex, 2 pixel, 4 compute; 5 and 6 also come through) and
+  counts per creator. `note_first_translation` (render.cpp:4755 on) counts, at a program's first
+  translation at a draw, whether its creation was seen and how many flips earlier.
+- Compute shaders compile at creation, always, at the front of the workers' queue
+  (render.cpp:4693-4698, 8957-8966; src/host/gpu.cpp:6820).
+- Vertex and pixel shaders compile at creation only with pipeline libraries
+  (render.cpp:4737-4749). Without them it keeps none: half the created shaders were never drawn,
+  0.7 GiB at every start against 0.45 s of translations in a first session.
+- What creation specializes on: the stage key a draw computes, filled from the container instead of
+  the draw (render.cpp:5067-5086 `PsStageInputs`/`ps_stage_key`, 5246-5280 `vs_stage_key`; the
+  precompile job `precompile_ps` at render.cpp:9513-9600). Registers from the `Shdr` block (rsrc1, rsrc2, input
+  enables), flat inputs and the input map from the binary's semantics, image dimensions predicted
+  from the program, sampler modes left at their default. A draw whose state matches the prediction
+  hits the same cached stage; one that does not translates at the draw as before.
+
+### The eboot (ours, Ghidra dump, addresses = bbhost's - 0x400000)
+
+- All six shader creators (0x2166d00, 0x2166e10, 0x2166f20, 0x2167030, 0x21672d0, 0x21673e0) take
+  (context, out, container, container bytes, two allocators) and copy a 0x120-0x150 byte object out.
+- The builders (0x2177a40 for types 1, 5, 6; 0x2175280 pixel; 0x2172db0 compute) check `Shdr` at
+  container + 0x24 and the type at + 0x2c. 0x26bb570 copies the code: from container + 0x34 + the
+  word at + 0x3c, of (word at + 0x34) & 0x7fffff bytes plus 16 bytes per constant chunk, into memory
+  aligned to 0x100, and keeps that address at object + 0x108. The register block is at object + 0x100,
+  with the program address at + 8 (>> 8) and + 0xc (>> 40).
+- So the draw's `params.hash` (the footer hash, regs_shader.h:249) and `params.Base()` are known at
+  creation: the hash from the container's footer, the address from object + 0x108.
+
+### What creation knows against our module key
+
+Our stage module is `program_cache[hash]` plus a `StageSpecialization`: runtime info (draw state),
+the bound sharps' formats, types and strides, the fetch shader and the first binding (the vertex
+stage's bindings follow the fragment stage's). Creation knows the hash, the code, the container's
+usage slots (which give the container path's resource layout, `ContainerInfo`) and the `Shdr`
+registers. It does not know the sharps, the fetch shader, the other stage or the targets.
+
+Decision, following bbhost: specialize only on what creation knows, predict the rest as bbhost
+does, and let a draw that differs translate as today. No module is swapped live.
+
+1. **6a, the store (this step).** Creations are read and kept by hash; the first translation of each
+   program says whether GX made it earlier, at the same code address, and how far ahead. Counters
+   only, off by default. With `BB_FRAME_STATS=1` the frame report prints a `GX shader store:` line.
+   This is the measurement bbhost took before its precompile (the "created before" and flips-ahead
+   counts).
+2. **6b, compute at creation (`LANTERN_GX_COMPUTE_LIFT=1`, off by default; needs `LANTERN_LIFTER_CONTAINER=1` and the
+   lifter on, else the start lists it as inactive).** The store hands each new compute program (its `Shdr` stage block
+   and a copy of its code and footer) to one worker (`vk_pipeline_creation.cpp`). There the runtime info comes from the
+   block's rsrc1, rsrc2 and thread counts through `FillCompute`, which `BuildRuntimeInfo` now uses for every dispatch
+   too. The container path gives the layout (`ContainerInfo`). The flat table is filled with predicted sharps
+   (`vk_pipeline_creation_rules.h`): buffers bound, unswizzled, stride 0, four floats when formatted; images 2D (2D
+   array when arrayed) 8-bit unorm, depth images 32-bit float; samplers zero. `LiftContainer` then lifts it. At a
+   program's first dispatch the GPU thread adopts the result as permutation 0 of `program_cache[hash]`. The module and
+   its specialization both read the same predicted table, so they agree by construction, and the module goes through
+   the same patch and effect steps as any other (`FinishModule`). Effect shaders are left to the dispatch. A dispatch
+   whose specialization differs builds another permutation through the container path, as before. A program still
+   lifting at its first dispatch translates there as before, and the finished lift is dropped. The `GX compute lift:`
+   frame stats line counts each case. The lift is part of the GPU cache identity. Only the store's type alias and the
+   sink registration carry `GxShaderStore::` and are dropped.
+3. **6c, vertex and pixel.** Only after the store shows how many of the draws' first translations
+   were created ahead, and only with per-stage layouts or pipeline libraries (bbhost compiles graphics
+   stages at creation only with libraries). Until then the pipeline database warm-up stays the way
+   graphics stages are made ahead.
+
+The store's hooks are dropped from the GPU cache identity (`GxShaderStore::`, `engine/gx_shader_store`
+in `gpu_cache_stream`), as they change no cached module. 6b changes what the cache holds and must not
+use those names on lines that decide a module.
+
+## The pipeline manifest (`LANTERN_PIPELINE_MANIFEST`) and fast link on a miss (`LANTERN_GPL_FAST_LINK`)
+
+### What bbhost does (E:\re-ref\bbhost-daea6d0)
+
+- `PipelineRecipe` (src/host/render.cpp:5590-5672) records every graphics pipeline a draw created as its
+  inputs: the draw state, the targets' formats, the programs' words, image dimensions, sampler modes and the
+  vertex input. The next start rebuilds each on the precompile workers, so a translator or driver change
+  costs one background rebuild instead of a cold game.
+- Bookkeeping per recipe: `uses` (starts whose draws took it), `last_run` and `order` (render.cpp:5657-5663).
+  A recipe no draw took for `kRecipeIdleRuns` (16) starts is dropped; past `kRecipeMax` (16384) recipes or
+  `kRecipeMaxBytes` (64 MiB) the least recently used go first (render.cpp:5606-5608, 5723-5725).
+- Compute pipelines get their own `ComputeRecipe` (render.cpp:5733-5742).
+- `PipelineManifest` (render.cpp:5743-5762) counts what the start built and what the draws took
+  (`taken`, `not_ready`).
+- Pipeline libraries with fast link are the default where the device offers them (render.cpp:4320-4334: only with per-stage set layouts,
+  `g_set_layouts`, render.cpp:4316-4319; gpu.cpp:4316-4328), then an optimized relink replaces the fast-linked pipeline (render.cpp:8401,
+  9088-9190).
+
+### What we already had
+
+Our cache already keeps the inputs, not only the built results:
+
+- every shader permutation keeps its compile inputs beside its SPIR-V (`<pgm>_<perm>.bbs`,
+  `shader_recompiler/native/capture.cpp` `StoreState`, on unless `BB_SHADER_STATES=0`);
+- every pipeline keeps its key (`g_`/`c_` records, `RegisterPipelineData`, vk_pipeline_serialization.cpp);
+- `PipelineCache::WarmUp` builds every recorded pipeline before the game starts, and when the compiler
+  changes `bb-start` has `bb-shader-lab --recompile-cache` rebuild the SPIR-V from the states first
+  (start/main.cpp, tests/shader_lab.cpp `RecompileCache`).
+
+What was missing against bbhost is the bookkeeping: the cache only grows, every start builds everything
+in it, and nothing says how much of what the start built a session's draws used.
+
+### The manifest (`LANTERN_PIPELINE_MANIFEST=1`, off by default)
+
+- `pipeline-manifest.txt` in the cache folder: per pipeline record the starts whose draws took it and the
+  last one (`pipeline_manifest_rules.h`).
+- At the start (`WarmUp`) each cached pipeline gets a record. One without a record (cached before the
+  manifest, or by a start that ended before it saved) counts as taken by the last start. A pipeline no draw
+  took for 16 starts is left out of the warm-up and its record is removed from the cache; past 16384
+  records the least recently taken go first. A left-out pipeline compiles again at the draw that needs it
+  and is recorded again.
+- The first draw or dispatch that takes a pipeline in a start notes it (a flag per pipeline; a name is
+  made once per pipeline per start). The file is written after every 64 new notes on its own thread and at
+  shutdown (`PipelineCache::Sync`).
+- Start line: `Pipeline manifest: start N; K cached pipelines kept, D left out ...`. With `BB_FRAME_STATS=1`:
+  `Pipeline manifest: start N; draws took T of the K pipelines built at the start, M new in play`. That
+  last line is the count bbhost's `taken` gives: how much of the warm-up a session uses.
+- Each record also keeps its place in the order its start's draws first took the pipelines (file version 2;
+  a version 1 file still reads, its records without a place), as bbhost's `order` (render.cpp:5655-5665).
+- With the manifest on, the start still rebuilds every kept pipeline's state (programs, shader modules,
+  layouts) before the game starts, but the driver's part goes to background threads (a quarter of the
+  hardware threads, 2 to 16, `BB_BACKGROUND_PIPELINE_THREADS`, as bbhost's precompile workers,
+  render.cpp:8809-8823), the last start's pipelines first in the order its draws took them, then older ones
+  the most recent start first, then those without a record (bbhost render.cpp:5600-5611, 5743-5762). A draw
+  that needs one still queued builds it itself (as for a compile thread's job); its draws in the meantime are
+  handled as for any pipeline still compiling (`BB_SKIP_UNCOMPILED`, `BB_LATE_PIPELINE_BIND`). The crash
+  guard (`warmup.running`) is kept by the background threads and removed after the last one.
+  `Pipeline manifest: N cached pipelines go to T background threads ...` at the start, `... built in the
+  background in S s` once done. A pipeline the driver refuses in the background has its record removed and
+  stops the game as a refused pipeline in play does; the start with a damaged record keeps the blocking path.
+- Our own variant: the state is rebuilt at the start, not on the workers as bbhost builds whole recipes,
+  because the program cache and the selection state it fills are shared with the draws and not locked for
+  a second writer; only the driver's creation (100-300 ms a pipeline with its cache cold) moves.
+
+### Fast link on a miss (`LANTERN_GPL_FAST_LINK=1`, off by default)
+
+- Only where the device offers `VK_EXT_graphics_pipeline_library` with `graphicsPipelineLibrary` and
+  `graphicsPipelineLibraryFastLinking`; then it and `VK_KHR_pipeline_library` are enabled. Elsewhere the
+  switch does nothing and the start line says the library is not used. AMD Polaris and Vega on Windows and
+  older drivers have no library: unchanged.
+- A pipeline first seen in play (the compile threads' job, not the warm-up) is split into the four
+  libraries: vertex input, pre-rasterization, fragment shader, fragment output. Each part is kept by an
+  exact byte description of all it reads (`pipeline_library_rules.h` `Describe`: the state structures
+  field by field, the stages' modules, the full layout's definition, the rendering formats and the
+  dynamic state list). A chain structure it does not know makes the pipeline undescribable, and it is
+  built whole as before. The parts are linked without link-time optimization (fast link).
+- Every library gets the whole dynamic state list (the specification requires a dynamic state to be
+  dynamic in every library it applies to). The fragment and output parts both get the multisample state.
+- Layouts are not created with independent sets: one push descriptor set is shared by both stages
+  (see "Why not VK_EXT_graphics_pipeline_library"), so the specification requires identically defined
+  layouts, and the layout definition is part of the pre-rasterization and fragment keys. A library is
+  therefore reused only by a pipeline whose stages give the same set bindings.
+- Libraries live for the session (8192 per part at most; past that a miss is built whole). The next
+  start's warm-up builds the pipeline whole from its key.
+- The optimized relink (`LANTERN_GPL_RELINK`, on with the fast link; bbhost render.cpp:4316-4333,
+  8401, 9030-9190): libraries are made with `RETAIN_LINK_TIME_OPTIMIZATION_INFO`; after a fast link the
+  same four libraries are linked again with `LINK_TIME_OPTIMIZATION` on a background thread, and the
+  pipeline's handle becomes the relinked one once it is there (an atomic handle the draws read). The
+  fast-linked pipeline stays alive with its pipeline object, so command buffers recorded with it keep it, as
+  bbhost keeps it (`apply_relinks_locked`). A refused relink keeps the fast-linked one. Unlike bbhost the
+  relink is queued at the link, not at the first draw: bbhost's relink takes constants from that draw
+  (`queue_library_relink`, words 3 and strides), ours specializes nothing. A pipeline destroyed with its
+  relink still queued drops it.
+- A shader replaced by the debug hot reload drops the libraries from the lookup (their module handles may
+  be reused).
+
+### The census (with `BB_FRAME_STATS=1` or the switch)
+
+Each pipeline new in play is described as above, whether or not the switch is on, and compared with
+the parts of earlier new pipelines and of those the start built:
+
+`Pipeline library: N pipelines new in play (U not describable), W built at the start; parts an earlier new
+pipeline had: vertex input a, pre-rasterization b, fragment c, output d, all four e; with the start's too: ...`
+
+This is the count the 9% figure above (stage sets) left open: how many library parts would really be
+reused. With the switch, a second line gives the fast links, the libraries built and reused and the link
+time, and a third the optimized relinks, their time, how many pipelines adopted one and how many the
+driver refused. Not measured yet: it needs a play session with `BB_FRAME_STATS=1`.
 
 ## Waits behind the draw recording thread (write faults, drains)
 

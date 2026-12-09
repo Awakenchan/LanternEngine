@@ -9,9 +9,11 @@
 #include <system_error>
 #ifdef _WIN32
 #include <process.h>
+#include <stdlib.h>
 #else
 #include <unistd.h>
 #endif
+#include "common/path_util.h"
 #include "video_core/renderer_vulkan/vk_breadcrumbs_note.h"
 
 using namespace Vulkan::Breadcrumbs::Arming;
@@ -140,14 +142,14 @@ bool OnlyFile(const fs::path& folder, const fs::path& name) {
 }
 
 void TestFiles(const fs::path& root) {
-    CHECK(NotePath(nullptr, nullptr) == fs::path("logs") / kNoteName);
+    CHECK(NotePath({}, {}) == fs::path("logs") / kNoteName);
     CHECK(NotePath("", "") == fs::path("logs") / kNoteName);
-    CHECK(NotePath("session.log", nullptr) == fs::path("logs") / kNoteName);
+    CHECK(NotePath("session.log", {}) == fs::path("logs") / kNoteName);
     CHECK(NotePath("a/b/last_session.log", "port/user") == fs::path("a/b") / kNoteName);
-    CHECK(NotePath(nullptr, "port/user") == fs::path("port/logs") / kNoteName);
-    CHECK(NotePath(nullptr, "port/user/") == fs::path("port/logs") / kNoteName);
-    CHECK(NotePath(nullptr, "C:/Games/Lantern Engine/user") == fs::path("C:/Games/Lantern Engine/logs") / kNoteName);
-    CHECK(NotePath(nullptr, "elsewhere/gpu") == fs::path("logs") / kNoteName);
+    CHECK(NotePath({}, "port/user") == fs::path("port/logs") / kNoteName);
+    CHECK(NotePath({}, "port/user/") == fs::path("port/logs") / kNoteName);
+    CHECK(NotePath({}, "C:/Games/Lantern Engine/user") == fs::path("C:/Games/Lantern Engine/logs") / kNoteName);
+    CHECK(NotePath({}, "elsewhere/gpu") == fs::path("logs") / kNoteName);
 
     const fs::path folder = root / "logs";
     const fs::path note = folder / kNoteName;
@@ -210,7 +212,7 @@ void TestStarts(const fs::path& root) {
 }
 
 void TestFallback(const fs::path& root) {
-    CHECK(FallbackNotePath(nullptr, "x") == fs::path());
+    CHECK(FallbackNotePath({}, "x") == fs::path());
     CHECK(FallbackNotePath("port/user", "logs/a") == fs::path("port/user") / kNoteName);
     CHECK(FallbackNotePath("port/user", fs::path("port/user") / kNoteName) == fs::path());
 
@@ -239,6 +241,54 @@ void TestFallback(const fs::path& root) {
     CHECK(first.decision.on && !first.from_fallback && first.update == NoteUpdate::Written);
 }
 
+void SetEnvPath(const char* name, const fs::path& value) {
+#ifdef _WIN32
+    const std::wstring wide(name, name + std::char_traits<char>::length(name));
+    _wputenv_s(wide.c_str(), value.wstring().c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+void ClearEnv(const char* name) {
+#ifdef _WIN32
+    const std::wstring wide(name, name + std::char_traits<char>::length(name));
+    _wputenv_s(wide.c_str(), L"");
+#else
+    unsetenv(name);
+#endif
+}
+
+void TestNonAsciiFolders(const fs::path& root) {
+    const fs::path accented = root / fs::path(u8"OneDrive") / fs::path(u8"\u00C1rea de Trabalho") / "Lantern";
+    const fs::path cjk = root / fs::path(u8"V1.09 \u61D2\u4EBA\u6574\u5408\u5305") / "Lantern";
+    for (const fs::path& package : {accented, cjk}) {
+        const fs::path user = package / "user";
+        const fs::path log = package / "logs" / "lantern-1.log";
+        SetEnvPath("BB_TEST_NOTE_USER", user);
+        SetEnvPath("BB_TEST_NOTE_LOG", log);
+        CHECK(Common::FS::EnvPath("BB_TEST_NOTE_USER") == user);
+        CHECK(Common::FS::EnvPath("BB_TEST_NOTE_LOG") == log);
+
+        const fs::path note = NotePath(Common::FS::EnvPath("BB_TEST_NOTE_LOG"), Common::FS::EnvPath("BB_TEST_NOTE_USER"));
+        CHECK(note == package / "logs" / kNoteName);
+        CHECK(NotePath({}, Common::FS::EnvPath("BB_TEST_NOTE_USER")) == package / "logs" / kNoteName);
+        const fs::path fallback = FallbackNotePath(Common::FS::EnvPath("BB_TEST_NOTE_USER"), note);
+        CHECK(fallback == user / kNoteName);
+
+        CHECK(Arm(note, fallback) == ArmResult::Written);
+        CHECK(Contents(note) == "starts 3\n");
+        CHECK(fs::exists(package / "logs" / kNoteName));
+        const StartResult first = Start(Override::None, note, fallback);
+        CHECK(first.decision.on && first.update == NoteUpdate::Written);
+        CHECK(Contents(note) == "starts 2\n");
+        CHECK(RemoveNote(note) == RemoveResult::Removed);
+    }
+    ClearEnv("BB_TEST_NOTE_USER");
+    ClearEnv("BB_TEST_NOTE_LOG");
+    CHECK(Common::FS::EnvPath("BB_TEST_NOTE_USER").empty());
+}
+
 int RunAll(const fs::path& root) {
     failures = 0;
     std::error_code error;
@@ -252,6 +302,7 @@ int RunAll(const fs::path& root) {
     TestFiles(root);
     TestStarts(root);
     TestFallback(root);
+    TestNonAsciiFolders(root);
     return failures;
 }
 

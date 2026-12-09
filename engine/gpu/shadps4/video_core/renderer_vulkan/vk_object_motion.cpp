@@ -15,6 +15,7 @@
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_vram_owners.h"
 
 namespace Vulkan {
 
@@ -44,6 +45,7 @@ bool CreateBuffer(const Instance& instance, vk::DeviceSize size, bool host, vk::
         VK_SUCCESS) {
         return false;
     }
+    Vulkan::VramOwners::Note(BbEngine::VramOwners::Owner::EngineBuffers, instance.GetAllocator(), allocation);
     buffer = raw;
     if (mapped) {
         *mapped = info.pMappedData;
@@ -194,13 +196,13 @@ ObjectMotion::~ObjectMotion() {
     scheduler.Finish();
     const auto allocator = instance.GetAllocator();
     if (address_buffer) {
-        vmaDestroyBuffer(allocator, address_buffer, address_allocation);
+        Vulkan::VramOwners::DestroyBuffer(allocator, address_buffer, address_allocation);
     }
     if (params_buffer) {
-        vmaDestroyBuffer(allocator, params_buffer, params_allocation);
+        Vulkan::VramOwners::DestroyBuffer(allocator, params_buffer, params_allocation);
     }
     if (positions_buffer) {
-        vmaDestroyBuffer(allocator, positions_buffer, positions_allocation);
+        Vulkan::VramOwners::DestroyBuffer(allocator, positions_buffer, positions_allocation);
     }
 }
 

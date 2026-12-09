@@ -130,7 +130,29 @@ float marchVisibility(vec3 P, vec3 L, vec2 uv0, float jitter) {
     return 1.0;
 }
 
-float visibility(vec3 origin, float reach, vec3 L, vec3 P, vec2 uv0, float jitter) {
+const uint SOFT_BIT = 0x10000000u;
+const float SOFT_LAMP_RADIUS = 0.1;
+
+float nextUniform(inout uint seed) {
+    seed = seed * 747796405u + 2891336453u;
+    const uint mixed = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
+    return float((mixed >> 22u) ^ mixed) * (1.0 / 4294967296.0);
+}
+
+vec3 lampPoint(vec3 L, vec3 P, inout uint seed) {
+    if ((steps & SOFT_BIT) == 0u) {
+        return L;
+    }
+    const vec3 axis = normalize(L - P);
+    const vec3 tangent = normalize(abs(axis.y) < 0.9 ? cross(axis, vec3(0.0, 1.0, 0.0)) : cross(axis, vec3(1.0, 0.0, 0.0)));
+    const vec3 bitangent = cross(axis, tangent);
+    const float r = SOFT_LAMP_RADIUS * sqrt(nextUniform(seed));
+    const float a = 6.2831853 * nextUniform(seed);
+    return L + (tangent * cos(a) + bitangent * sin(a)) * r;
+}
+
+float visibility(vec3 origin, float reach, vec3 L_centre, vec3 P, vec2 uv0, float jitter, inout uint seed) {
+    const vec3 L = lampPoint(L_centre, P, seed);
     const vec3 ray_to = L - origin;
     const float ray_len = length(ray_to);
     const float tmax = ray_len - LAMP_CLEARANCE;
@@ -155,7 +177,41 @@ float facing(vec3 n, vec3 to_light) {
 }
 
 const uint CONE_MARK = 0x53504f54u;
+const uint NO_SHADOW_AT = 13u;
+const uint NO_SHADOW_MARK = 0x4e534844u;
 const uint CONE_BIT = 0x80000000u;
+const uint GAME_WEIGHT_BIT = 0x40000000u;
+const uint DIRECT_BIT = 0x20000000u;
+const uint LISTED_AT = 6u;
+const float LISTED_F0 = 0.04;
+const float LISTED_NEAR = 0.35;
+const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+
+float lightWeight(float t2, float d2, float inv_r2, vec3 col, float face, bool game_weight) {
+    float shape;
+    if (game_weight) {
+        shape = max(0.0, 1.0 / max(d2, 1e-6) - inv_r2);
+    } else {
+        shape = 1.0 - t2;
+        shape *= shape;
+    }
+    return shape * dot(col, LUMA) * face;
+}
+
+vec3 listedDiffuse(vec3 col, float d2, float inv_r2, vec3 n, vec3 to_light) {
+    const float n_dot_l = dot(n, n) > 0.0 ? max(dot(n, to_light) / max(sqrt(d2), 1e-6), 0.0) : 1.0;
+    return col * (max(0.0, 1.0 / max(d2, LISTED_NEAR * LISTED_NEAR) - inv_r2) * n_dot_l * (1.0 - 0.5 * LISTED_F0));
+}
+
+float lampTerm(bool listed, float t2, float d2, float inv_r2, vec3 col, vec3 n, vec3 to_light, bool game_weight,
+               out vec3 shade) {
+    if (listed) {
+        shade = listedDiffuse(col, d2, inv_r2, n, to_light);
+        return dot(shade, LUMA);
+    }
+    shade = vec3(0.0);
+    return lightWeight(t2, d2, inv_r2, col, facing(n, to_light), game_weight);
+}
 
 bool outsideCone(uint at, vec3 P) {
     if (data.d[at + 15u] != CONE_MARK) {
@@ -178,10 +234,22 @@ bool inside(uint tile, ivec2 lo, ivec2 hi) {
 
 const uint HISTORY_READ = 1u;
 const uint HISTORY_WRITE = 2u;
+const uint HISTORY_EVERY_FRAME = 4u;
 const float STABLE_FRAMES = 3.0;
 const float STABLE_CHANGE = 0.05;
+const float HISTORY_BLEND = 0.1;
+const float SOFT_HISTORY_BLEND = 0.15;
+const float STILL_BLEND_SHARE = 0.4;
+const float CLAMP_MARGIN = 0.05;
 
 shared uint group_trace;
+shared uint group_from_list;
+shared float group_ratio[64];
+shared float group_list[64];
+
+bool tileFromList(bool direct, uint tile) {
+    return direct && data.d[first_light + tile * 8u + LISTED_AT] != 0u;
+}
 
 void main() {
     if (gl_LocalInvocationIndex == 0u) {
@@ -189,8 +257,10 @@ void main() {
         shared_projection = inverse(shared_inverse);
         group_count = 0u;
         group_trace = 0u;
+        group_from_list = 0u;
     }
     barrier();
+    const bool direct = (steps & DIRECT_BIT) != 0u;
     const ivec2 group_lo = ivec2(gl_WorkGroupID.xy) * 8;
     const ivec2 group_hi = group_lo + 8;
     for (uint t = gl_LocalInvocationIndex; t < light_count; t += 64u) {
@@ -199,9 +269,13 @@ void main() {
             if (slot < MAX_GROUP_TILES) {
                 group_tiles[slot] = t;
             }
+            if (tileFromList(direct, t)) {
+                atomicOr(group_from_list, 1u);
+            }
         }
     }
     barrier();
+    const bool any_from_list = group_from_list != 0u;
     const uint listed = group_count;
     if (listed == 0u) {
         return;
@@ -224,8 +298,9 @@ void main() {
         const vec4 c1v = imageLoad(cur1, px);
         c1 = c1v.rgb;
         a1 = c1v.a;
-        live = !(all(lessThanEqual(c0, s0)) && all(lessThanEqual(c1, s1)));
     }
+    bool changed = live && !(all(lessThanEqual(c0, s0)) && all(lessThanEqual(c1, s1)));
+    live = live && (changed || any_from_list);
     const vec2 uv = (vec2(px) + 0.5) / size;
     vec3 P = vec3(0.0);
     float fade = 0.0;
@@ -239,27 +314,35 @@ void main() {
             live = live && fade > 0.0;
         }
     }
-    if (live) {
+    if (live && changed) {
         const vec3 delta = max(c0 - s0, vec3(0.0)) + max(c1 - s1, vec3(0.0));
         const vec3 base_light = s0 + s1;
-        live = max(max(delta.r, delta.g), delta.b) * strength * fade >
-                 max(max(base_light.r, base_light.g), base_light.b) * (1.0 / 512.0) + 1e-7;
+        changed = max(max(delta.r, delta.g), delta.b) * strength * fade >
+                    max(max(base_light.r, base_light.g), base_light.b) * (1.0 / 512.0) + 1e-7;
     }
+    live = live && (changed || any_from_list);
 
     float wsum = 0.0;
     const bool cones = (steps & CONE_BIT) != 0u;
-    const uint pick = steps & ~CONE_BIT;
+    const bool game_weight = (steps & GAME_WEIGHT_BIT) != 0u;
+    const uint pick = steps & ~(CONE_BIT | GAME_WEIGHT_BIT | DIRECT_BIT | SOFT_BIT);
     const bool exact = pick == 0u;
     const uint keep = min(pick, MAX_KEEP);
     float top_w[MAX_KEEP];
     vec3 top_l[MAX_KEEP];
+    bool top_from_list[MAX_KEEP];
     for (uint j = 0u; j < MAX_KEEP; ++j) {
         top_w[j] = 0.0;
         top_l[j] = vec3(0.0);
+        top_from_list[j] = false;
     }
+    float rest_list_w = 0.0;
+    float list_wsum = 0.0;
+    float list_free = 0.0;
+    vec3 list_light = vec3(0.0);
     float rest_w = 0.0;
     vec3 rest_l = vec3(0.0);
-    float vsum = 0.0;
+    float free_w = 0.0;
     vec3 n = vec3(0.0);
     float reach = 0.0;
     vec3 origin = vec3(0.0);
@@ -281,6 +364,7 @@ void main() {
         const uint table = first_light + tile * 8u;
         const uint lights_at = data.d[table + 4u];
         const uint lights = data.d[table + 5u];
+        const bool from_list = tileFromList(direct, tile);
         for (uint k = 0u; k < lights; ++k) {
             const uint at = lights_at + k * 16u;
             const float inv_r2 = word(at + 3u);
@@ -294,30 +378,49 @@ void main() {
                 continue;
             }
             const vec3 col = vec3(word(at + 4u), word(at + 5u), word(at + 6u));
-            float w = 1.0 - t2;
-            w *= w * dot(col, vec3(0.299, 0.587, 0.114)) * facing(n, to_light);
+            vec3 shade;
+            const float w = lampTerm(from_list, t2, dot(to_light, to_light), inv_r2, col, n, to_light, game_weight,
+                                     shade);
             if (!(w > 1e-5)) {
                 continue;
             }
-            wsum += w;
+            if (from_list) {
+                list_light += shade;
+                list_wsum += w;
+            } else {
+                wsum += w;
+            }
+            if (data.d[at + NO_SHADOW_AT] == NO_SHADOW_MARK) {
+                if (from_list) {
+                    list_free += w;
+                } else {
+                    free_w += w;
+                }
+                continue;
+            }
             if (exact) {
                 exact_pending = true;
                 continue;
             }
             float cand_w = w;
             vec3 cand_l = L;
+            bool cand_from_list = from_list;
             for (uint j = 0u; j < keep; ++j) {
                 if (cand_w > top_w[j]) {
                     const float held_w = top_w[j];
                     const vec3 held_l = top_l[j];
+                    const bool held_from_list = top_from_list[j];
                     top_w[j] = cand_w;
                     top_l[j] = cand_l;
+                    top_from_list[j] = cand_from_list;
                     cand_w = held_w;
                     cand_l = held_l;
+                    cand_from_list = held_from_list;
                 }
             }
             if (cand_w > 0.0) {
                 rest_w += cand_w;
+                rest_list_w += cand_from_list ? cand_w : 0.0;
                 seed = seed * 747796405u + 2891336453u;
                 const uint mixed = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
                 const float u = float((mixed >> 22u) ^ mixed) * (1.0 / 4294967296.0);
@@ -327,9 +430,10 @@ void main() {
             }
         }
     }
-    live = live && wsum > 0.0;
+    live = live && (wsum > 0.0 || list_wsum > 0.0);
 
     float old_ratio = 1.0;
+    float old_list = 1.0;
     float old_stable = 0.0;
     bool old_valid = false;
     if (live && (history_flags & HISTORY_READ) != 0u) {
@@ -344,30 +448,47 @@ void main() {
                                dot(row(history_at + 22u), vec4(p, 1.0)), dot(row(history_at + 26u), vec4(p, 1.0)));
         if (clip.w > 1e-4) {
             const vec2 ndc = clip.xy / clip.w;
-            const ivec2 hp = ivec2(floor(vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * size));
-            if (all(greaterThanEqual(hp, ivec2(0))) && all(lessThan(hp, ivec2(size)))) {
-                const vec4 h = imageLoad(history_prev, hp);
-                if (h.g > 0.0 && abs(h.g - p.z) < 0.03 * p.z + 0.02) {
-                    old_valid = true;
-                    old_ratio = h.r;
-                    old_stable = h.b;
+            const vec2 hf = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * size - 0.5;
+            const ivec2 hb = ivec2(floor(hf));
+            const vec2 hfrac = hf - vec2(hb);
+            vec4 hsum = vec4(0.0);
+            float hw = 0.0;
+            for (int i = 0; i < 4; ++i) {
+                const ivec2 o = ivec2(i & 1, i >> 1);
+                const ivec2 hp = hb + o;
+                if (any(lessThan(hp, ivec2(0))) || any(greaterThanEqual(hp, ivec2(size)))) {
+                    continue;
                 }
+                const vec4 h = imageLoad(history_prev, hp);
+                if (!(h.g > 0.0) || abs(h.g - p.z) >= 0.03 * p.z + 0.02) {
+                    continue;
+                }
+                const float w = (o.x == 0 ? 1.0 - hfrac.x : hfrac.x) * (o.y == 0 ? 1.0 - hfrac.y : hfrac.y) + 1e-4;
+                hsum += vec4(h.r, h.b, h.a, 0.0) * w;
+                hw += w;
+            }
+            if (hw > 0.0) {
+                old_valid = true;
+                old_ratio = hsum.x / hw;
+                old_stable = floor(hsum.y / hw + 0.5);
+                old_list = direct ? hsum.z / hw : 1.0;
             }
         }
     }
     const uint refresh = data.d[history_at + 1u];
-    const bool due = history_flags == 0u ||
+    const bool due = history_flags == 0u || (history_flags & HISTORY_EVERY_FRAME) != 0u ||
                      ((gl_WorkGroupID.x & 1u) + 2u * (gl_WorkGroupID.y & 1u)) == (refresh & 3u);
     if (live && (due || !old_valid || old_stable < STABLE_FRAMES)) {
         atomicOr(group_trace, 1u);
     }
     barrier();
-    if (!live) {
-        return;
-    }
-    float ratio;
-    float stable;
-    if (group_trace != 0u) {
+    float ratio = 1.0;
+    float ratio_list = 1.0;
+    float stable = old_stable;
+    float vsum = free_w;
+    float vsum_list = list_free;
+    const bool traced = live && group_trace != 0u;
+    if (traced) {
         if (exact) {
             if (exact_pending) {
                 for (uint i = 0u; i < tile_count; ++i) {
@@ -378,6 +499,7 @@ void main() {
                     const uint table = first_light + tile * 8u;
                     const uint lights_at = data.d[table + 4u];
                     const uint lights = data.d[table + 5u];
+                    const bool from_list = tileFromList(direct, tile);
                     for (uint k = 0u; k < lights; ++k) {
                         const uint at = lights_at + k * 16u;
                         const float inv_r2 = word(at + 3u);
@@ -391,35 +513,98 @@ void main() {
                             continue;
                         }
                         const vec3 col = vec3(word(at + 4u), word(at + 5u), word(at + 6u));
-                        float w = 1.0 - t2;
-                        w *= w * dot(col, vec3(0.299, 0.587, 0.114)) * facing(n, to_light);
-                        if (!(w > 1e-5)) {
+                        vec3 shade;
+                        const float w = lampTerm(from_list, t2, dot(to_light, to_light), inv_r2, col, n, to_light,
+                                                 game_weight, shade);
+                        if (!(w > 1e-5) || data.d[at + NO_SHADOW_AT] == NO_SHADOW_MARK) {
                             continue;
                         }
-                        vsum += w * visibility(origin, reach, L, P, uv, jitter);
+                        const float seen = w * visibility(origin, reach, L, P, uv, jitter, seed);
+                        if (from_list) {
+                            vsum_list += seen;
+                        } else {
+                            vsum += seen;
+                        }
                     }
                 }
             }
         } else {
             for (uint j = 0u; j < keep; ++j) {
                 if (top_w[j] > 0.0) {
-                    vsum += top_w[j] * visibility(origin, reach, top_l[j], P, uv, jitter);
+                    const float seen = top_w[j] * visibility(origin, reach, top_l[j], P, uv, jitter, seed);
+                    if (top_from_list[j]) {
+                        vsum_list += seen;
+                    } else {
+                        vsum += seen;
+                    }
                 }
             }
             if (rest_w > 0.0) {
-                vsum += rest_w * visibility(origin, reach, rest_l, P, uv, jitter);
+                const float seen = visibility(origin, reach, rest_l, P, uv, jitter, seed);
+                vsum += (rest_w - rest_list_w) * seen;
+                vsum_list += rest_list_w * seen;
             }
         }
-        ratio = clamp(vsum / wsum, 0.0, 1.0);
-        stable = old_valid && abs(ratio - old_ratio) < STABLE_CHANGE ? min(old_stable + 1.0, 15.0) : 0.0;
+        ratio = wsum > 0.0 ? clamp(vsum / wsum, 0.0, 1.0) : 1.0;
+        ratio_list = list_wsum > 0.0 ? clamp(vsum_list / list_wsum, 0.0, 1.0) : 1.0;
+    }
+    const bool blend = group_trace != 0u && (history_flags & HISTORY_READ) != 0u;
+    if (blend) {
+        group_ratio[gl_LocalInvocationIndex] = traced ? ratio : -1.0;
+        group_list[gl_LocalInvocationIndex] = traced ? ratio_list : -1.0;
+        barrier();
+    }
+    if (!live) {
+        return;
+    }
+    if (traced) {
+        if (blend) {
+            const ivec2 lp = ivec2(gl_LocalInvocationID.xy);
+            float lo = ratio, hi = ratio, lo_list = ratio_list, hi_list = ratio_list;
+            float near_sum = 0.0, near_list = 0.0, near_count = 0.0;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const ivec2 q = lp + ivec2(dx, dy);
+                    if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, ivec2(7)))) {
+                        continue;
+                    }
+                    const uint at = uint(q.y * 8 + q.x);
+                    const float r = group_ratio[at];
+                    if (r >= 0.0) {
+                        lo = min(lo, r);
+                        hi = max(hi, r);
+                        lo_list = min(lo_list, group_list[at]);
+                        hi_list = max(hi_list, group_list[at]);
+                        near_sum += r;
+                        near_list += group_list[at];
+                        near_count += 1.0;
+                    }
+                }
+            }
+            if (!old_valid) {
+                old_ratio = near_sum / near_count;
+                old_list = near_list / near_count;
+            }
+            const float moving_weight = (steps & SOFT_BIT) != 0u ? SOFT_HISTORY_BLEND : HISTORY_BLEND;
+            const float weight = old_valid && old_stable >= STABLE_FRAMES ? moving_weight * STILL_BLEND_SHARE
+                                                                           : moving_weight;
+            const bool path = (history_flags & HISTORY_EVERY_FRAME) != 0u;
+            const float picked = CLAMP_MARGIN + (path && wsum > 0.0 ? (rest_w - rest_list_w) / wsum : 0.0);
+            const float picked_list = CLAMP_MARGIN + (path && list_wsum > 0.0 ? rest_list_w / list_wsum : 0.0);
+            ratio = mix(clamp(old_ratio, lo - picked, hi + picked), ratio, weight);
+            ratio_list = mix(clamp(old_list, lo_list - picked_list, hi_list + picked_list), ratio_list, weight);
+        }
+        const bool held = abs(ratio - old_ratio) < STABLE_CHANGE && abs(ratio_list - old_list) < STABLE_CHANGE;
+        stable = old_valid && held ? min(old_stable + 1.0, 15.0) : 0.0;
     } else {
         ratio = old_ratio;
-        stable = old_stable;
+        ratio_list = old_list;
     }
     if ((history_flags & HISTORY_WRITE) != 0u) {
-        imageStore(history_cur, px, vec4(ratio, P.z, stable, 1.0));
+        imageStore(history_cur, px, vec4(ratio, P.z, stable, direct ? ratio_list : 1.0));
     }
     const float scale = mix(1.0, ratio, strength * fade);
-    imageStore(cur0, px, vec4(s0 + max(c0 - s0, vec3(0.0)) * scale, a0));
+    const vec3 added = list_light * mix(1.0, ratio_list, strength * fade);
+    imageStore(cur0, px, vec4(s0 + max(c0 - s0, vec3(0.0)) * scale + added, a0));
     imageStore(cur1, px, vec4(s1 + max(c1 - s1, vec3(0.0)) * scale, a1));
 }

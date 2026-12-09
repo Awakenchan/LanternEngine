@@ -4,6 +4,8 @@
 #include "gx_bindings.h"
 #include "gx_records.h"
 #include "gx_whole_stage_a.h"
+#include "proof_box.h"
+#include "proof_capture.h"
 #include "video_core/amdgpu/regs.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
@@ -27,6 +29,13 @@ public:
     }
     static bool Remembered(const PipelineCache& cache, std::uint64_t record) {
         return cache.gx_pipelines.contains(record);
+    }
+    static bool Compiling(const PipelineCache& cache, const GraphicsPipeline* pipeline) {
+        return pipeline && cache.CompilingCapture(pipeline);
+    }
+    static const GraphicsPipeline* StandIn(const PipelineCache& cache, const GraphicsPipeline* pipeline) {
+        const auto it = cache.plain_variants.find(pipeline);
+        return it == cache.plain_variants.end() ? nullptr : it->second;
     }
 };
 }
@@ -181,7 +190,25 @@ void Compare(Owner& o, Vulkan::PipelineCache& cache, AmdGpu::Regs& regs, std::sp
     const Vulkan::GraphicsPipeline* other = route == StageA::Route::Registers
                                                 ? (record_ok ? Vulkan::GxWholeKeyAccess::Find(cache, ours) : nullptr)
                                                 : (register_ok ? Vulkan::GxWholeKeyAccess::Find(cache, theirs) : nullptr);
-    const StageA::Outcome outcome = StageA::Judge(record_ok, register_ok, groups, other == used);
+    const bool same = StageA::SameChoice(used, other, Vulkan::GxWholeKeyAccess::Compiling(cache, other),
+                                         Vulkan::GxWholeKeyAccess::StandIn(cache, other));
+    const StageA::Outcome outcome = StageA::Judge(record_ok, register_ok, groups, same);
+    if (ProofCapture::On()) [[unlikely]] {
+        ProofCapture::StageAEvent e{};
+        e.record = record;
+        e.used = reinterpret_cast<u64>(used);
+        e.other = reinterpret_cast<u64>(other);
+        e.stand_in = reinterpret_cast<u64>(Vulkan::GxWholeKeyAccess::StandIn(cache, other));
+        e.record_ok = record_ok;
+        e.register_ok = register_ok;
+        e.compiling = Vulkan::GxWholeKeyAccess::Compiling(cache, other);
+        e.route = u8(route);
+        e.keys_equal = !record_ok || !register_ok || std::memcmp(&ours, &theirs, sizeof(Key)) == 0;
+        e.game_outcome = u8(outcome);
+        e.key_bytes = sizeof(Key);
+        if (e.keys_equal) ProofCapture::Note(ProofCapture::Kind::StageA, ProofCapture::Bytes(e));
+        else ProofCapture::Note(ProofCapture::Kind::StageA, ProofCapture::Bytes(e), Bytes(ours), Bytes(theirs));
+    }
     StageA::CountOutcome(o.chooser.counts, outcome, groups);
     if (StageA::IsDifference(outcome)) ReportFirst(o, outcome, groups, record);
 }
@@ -241,7 +268,7 @@ void Start(GxWhole::Mode mode, bool counting) {
         host_log("GX whole stage A: covered draws take their pipeline from the record, without a prepared draw; one in %u compared (LANTERN_GX_WHOLE=1)",
                  StageA::kSampleEvery);
     } else {
-        host_log("GX whole stage A: count only (LANTERN_GX_WHOLE=0, BB_FRAME_STATS=1)");
+        host_log("GX whole stage A: count only (LANTERN_GX_WHOLE=0, BB_FRAME_STATS=1, BB_DRAW_DIAG=1)");
     }
 }
 
@@ -249,12 +276,24 @@ bool Disabled() {
     return g_disabled.load(std::memory_order_acquire);
 }
 
+void DescribeCapture() {
+    static_assert(sizeof(Key) <= ProofCapture::kMaxKeyBytes && kKeyGroups.size() <= ProofCapture::kMaxGroups);
+    if (!ProofCapture::g_journal) return;
+    std::array<ProofCapture::GroupRange, kKeyGroups.size()> groups{};
+    for (std::size_t g = 0; g < kKeyGroups.size(); ++g) {
+        groups[g].offset = kKeyGroups[g].offset;
+        groups[g].size = kKeyGroups[g].size;
+        std::snprintf(groups[g].name, sizeof groups[g].name, "%s", kGroupNames[g]);
+    }
+    ProofCapture::g_journal->Describe(sizeof(Key), groups);
+}
+
 bool On() {
     return g_on.load(std::memory_order_acquire);
 }
 
 bool MarksPrepared() {
-    const StageA::Switches switches{g_on.load(std::memory_order_acquire), g_mode.load(std::memory_order_relaxed),
+    const StageA::Switches switches{g_on.load(std::memory_order_acquire), ProofBox::Live(g_mode.load(std::memory_order_relaxed)),
                                     g_disabled.load(std::memory_order_relaxed)};
     return switches.MarksPrepared();
 }
@@ -266,6 +305,7 @@ void NoteMarked(std::uint32_t draws) {
 const Vulkan::GraphicsPipeline* Select(Vulkan::PipelineCache& cache, AmdGpu::Regs& regs, const Vulkan::PreparedDraw* prepared,
                                        std::uint64_t gx_record, bool indexed) {
     Owner& o = *g_owner;
+    o.mode = ProofBox::Live(o.mode);
     NoteWriter(o);
     Port port{o, cache, regs};
     const Vulkan::GraphicsPipeline* pipeline = StageA::Choose(port, o.chooser, o.mode, prepared, gx_record, indexed);
@@ -273,14 +313,29 @@ const Vulkan::GraphicsPipeline* Select(Vulkan::PipelineCache& cache, AmdGpu::Reg
     return pipeline;
 }
 
-bool Line(char* out, std::size_t size, bool* suspect) {
-    if (!On()) return false;
+namespace {
+StageA::Counts Published() {
     std::array<u64, StageA::kCountWords> words;
     for (std::size_t i = 0; i < words.size(); ++i) words[i] = g_published[i].load(std::memory_order_relaxed);
     StageA::Counts counts;
     std::memcpy(&counts, words.data(), sizeof counts);
+    return counts;
+}
+}
+
+bool Checks(std::uint64_t& checked, std::uint64_t& differ) {
+    if (!On()) return false;
+    const StageA::Counts counts = Published();
+    checked = counts.checked;
+    differ = counts.differ;
+    return true;
+}
+
+bool Line(char* out, std::size_t size, bool* suspect) {
+    if (!On()) return false;
+    StageA::Counts counts = Published();
     counts.marked = g_marked.load(std::memory_order_relaxed);
-    const StageA::Mode mode = g_mode.load(std::memory_order_relaxed);
+    const StageA::Mode mode = ProofBox::Live(g_mode.load(std::memory_order_relaxed));
     StageA::FormatLine(out, size, mode, counts, kGroupNames);
     if (suspect) *suspect = StageA::InstrumentSuspect(mode, counts);
     return true;

@@ -303,7 +303,7 @@ struct CellTotals {
 inline CellTotals g_cells;
 
 inline bool On() {
-    return Lantern::Switches::Get().frame_stats;
+    return Lantern::DrawDiag();
 }
 
 struct Draw {

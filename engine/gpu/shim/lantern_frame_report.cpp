@@ -21,14 +21,22 @@
 #include "engine/const_census.h"
 #include "engine/gx_objects.h"
 #include "engine/gx_records.h"
+#include "engine/gx_shader_store.h"
+#include "video_core/renderer_vulkan/vk_pipeline_creation.h"
+#include "video_core/renderer_vulkan/pipeline_library.h"
+#include "video_core/renderer_vulkan/pipeline_manifest.h"
 #include "engine/gx_owed_check.h"
 #include "engine/gx_whole_route.h"
 #include "engine/ring_constants.h"
+#include "engine/const_skip.h"
 #include "engine/vertex_census.h"
 #include "engine/pipe_census.h"
+#include "engine/low_latency.h"
+#include "bbport_settings.h"
 #include "engine/graphics.h"
 #include "engine/batch.h"
 #include "bbport_platform.h"
+#include "bbport_guest_memory.h"
 #include "bbport_toggles.h"
 #include "bbport_wait_trace.h"
 #include "common/types.h"
@@ -53,6 +61,11 @@ extern "C" void sys_rwlock_census(uint64_t* live, uint64_t* found, uint64_t* ste
 extern "C" void sys_sema_census(uint64_t* live, uint64_t* found, uint64_t* steps);
 extern "C" void runtime_thread_census(uint64_t* made, uint64_t* finished, uint64_t* found, uint64_t* steps);
 extern "C" uint64_t runtime_memory_regions(void);
+extern "C" void runtime_memory_reset_counts(uint64_t* reset, uint64_t* zeroed_late, uint64_t* zeroed_at_once, int* on);
+#ifdef _WIN32
+extern "C" unsigned char* runtime_memory_backing(uint64_t* direct_size);
+extern "C" int runtime_memory_direct_phys(uintptr_t address, uint64_t* phys, uintptr_t* end);
+#endif
 extern "C" uint64_t runtime_heap_growths(void);
 extern "C" uint64_t runtime_process_time_us(void);
 extern "C" uint64_t runtime_tsc_frequency(void);
@@ -195,10 +208,51 @@ static void LogRam() {
     if (reports++ % 5 == 0) {
         std::thread([mib] {
             BbPlatform::MemoryBreakdown b;
-            if (!BbPlatform::GetMemoryBreakdown(b)) return;
+            BbPlatform::PoolCensusInput pool;
+            std::vector<std::uint64_t> pinned_phys, pinned_size;
+#ifdef _WIN32
+            std::uint64_t direct_size = 0;
+            pool.backing = runtime_memory_backing(&direct_size);
+            pool.bytes = direct_size;
+            pool.phys_of = runtime_memory_direct_phys;
+            pinned_phys.resize(1024);
+            pinned_size.resize(1024);
+            pool.pinned = BbGuestMemory::Imported(pinned_phys.data(), pinned_size.data(), pinned_phys.size());
+            pool.pinned_phys = pinned_phys.data();
+            pool.pinned_size = pinned_size.data();
+#endif
+            if (!BbPlatform::GetMemoryBreakdown(b, &pool)) return;
             std::printf("Memory by kind: game memory %llu MiB, other mapped %llu MiB, programs and DLLs %llu MiB, "
                         "engine and driver %llu MiB (shared %llu MiB)\n",
                         mib(b.game_pool), mib(b.mapped), mib(b.images), mib(b.priv), mib(b.shared));
+            uint64_t reset = 0, zeroed_late = 0, zeroed_at_once = 0;
+            int reset_on = 0;
+            runtime_memory_reset_counts(&reset, &zeroed_late, &zeroed_at_once, &reset_on);
+            std::printf("Memory commit: private %llu MiB committed (%llu MiB of it in RAM), %llu MiB of it in the game's "
+                        "address range, %u regions of 64 MiB or more hold %llu MiB (largest %llu MiB at 0x%llx); "
+                        "mapped views %llu MiB committed; %llu MiB reserved; released game memory: %llu MiB given back "
+                        "to Windows, %llu MiB zeroed when taken again, %llu MiB zeroed at release (LANTERN_POOL_RESET %s)\n",
+                        mib(b.priv_commit), mib(b.priv), mib(b.priv_commit_game), b.big_regions, mib(b.big_bytes),
+                        mib(b.largest), (unsigned long long)b.largest_at, mib(b.mapped_commit), mib(b.reserved),
+                        mib(reset), mib(zeroed_late), mib(zeroed_at_once), reset_on ? "1" : "0");
+            if (b.pool_counted) {
+                const u64 vulkan = BbStats::device_alloc_bytes.load() - BbStats::device_free_bytes.load();
+#ifdef _WIN32
+                const u64 window = BbGuestMemory::ImportWindow();
+#else
+                const u64 window = 0;
+#endif
+                const u64 ram = b.pool_ram + b.game_other_ws + b.priv + b.images + (b.mapped - std::min(b.mapped, b.backing_ws));
+                std::printf("Memory in RAM, each page once: %llu MiB (the game's memory %llu MiB: %llu MiB in the working set, "
+                            "%llu MiB pinned for the GPU outside it; game mappings outside direct memory %llu MiB; engine and "
+                            "driver %llu MiB; programs and DLLs %llu MiB); the working set counts %llu MiB of the game's memory "
+                            "twice (the game's view and the engine's view %llu MiB); GPU imports pin %llu MiB in %llu MiB "
+                            "windows (LANTERN_IMPORT_WINDOW_MB); private commit not in RAM %llu MiB, Vulkan memory "
+                            "the engine counts %llu MiB (the driver commits system memory for video memory it may evict)\n",
+                            mib(ram), mib(b.pool_ram), mib(b.pool_ws_once), mib(b.pool_pinned_outside), mib(b.game_other_ws),
+                            mib(b.priv), mib(b.images), mib(b.pool_twice), mib(b.backing_ws), mib(b.pool_pinned),
+                            mib(window), mib(b.priv_commit - std::min(b.priv_commit, b.priv)), mib(vulkan));
+            }
             std::fflush(stdout);
         }).detach();
     }
@@ -344,6 +398,7 @@ void OnFlip() {
         if (const auto now = flip_time; now >= next_ram) {
             next_ram = now + std::chrono::seconds(60);
             LogRam();
+            Vulkan::LogVideoMemoryCensus();
             LogLoad(std::chrono::duration<double>(now - load_start).count(), load_flips,
                     load_worst_ms, load_slow);
             std::fflush(stdout);
@@ -563,12 +618,15 @@ void OnFlip() {
             };
             window_draws = all_draws;
             window_gpu_us = gpu_us;
+            char low_latency_cost[512];
+            BbEngine::LowLatency::Format(low_latency_cost, sizeof low_latency_cost, BbSettings::LowLatency(),
+                                         BbEngine::LowLatency::g_cost.Take());
             std::printf("Frame stats: %.1f FPS, worst frame %.1f ms (vblank %u Hz); "
                         "%u shader/pipeline compiles, %.1f ms; %llu recorder syncs; "
                         "%.0f write faults/s, %lld hot pages; GPU thread %.2f us/draw, "
                         "%.0f draws/frame, idle %.1f%%; blocked: recorder %.1f%%, host copies "
                         "%.1f%% (%.0f/frame, %.0f/frame not needed), copy threads %.1f%%, GPU ticks %.1f%%; "
-                        "reduced-size draws %.0f/frame of %.0f in the scene\n",
+                        "reduced-size draws %.0f/frame of %.0f in the scene; %s\n",
                         frames / window, worst_ms, EmulatorSettings.GetVblankFrequency(), compiles,
                         compile_ns / 1e6, static_cast<unsigned long long>(direct),
                         faults / window, static_cast<long long>(BbStats::hot_pages.load()),
@@ -581,7 +639,7 @@ void OnFlip() {
                         BbStats::copy_threads_wait_ns.exchange(0) / (window * 1e7),
                         taken(BbStats::tick_wait_ns, last_tick_ns) / (window * 1e7),
                         frames ? double(BbStats::reduced_draws.exchange(0)) / frames : 0.0,
-                        frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0);
+                        frames ? double(BbStats::scene_draws.exchange(0)) / frames : 0.0, low_latency_cost);
             {
                 const double per = frames ? 1.0 / frames : 0.0;
                 const u64 sync_calls = BbStats::motion_sync_calls.exchange(0);
@@ -633,6 +691,22 @@ void OnFlip() {
                 Ring::Difference first;
                 if (Ring::TakeFirst(Ring::g_totals, first)) {
                     Ring::FormatDifference(line, sizeof line, first);
+                    std::printf("%s\n", line);
+                }
+            }
+            if (BbEngine::ConstSkip::g_mode != BbEngine::ConstSkip::Off) {
+                namespace Skip = BbEngine::ConstSkip;
+                static Skip::Counts last;
+                const Skip::Counts w = Skip::Take(Skip::g_totals, last);
+                char line[1024];
+                Skip::Format(line, sizeof line, Skip::g_mode, w, frames);
+                std::printf("%s\n", line);
+                if (const char* why = Skip::Suspect(Skip::g_mode, w)) {
+                    std::printf("Constant skip: INSTRUMENT SUSPECT (%s)\n", why);
+                }
+                Skip::Difference first;
+                if (Skip::TakeFirst(Skip::g_totals, first)) {
+                    Skip::FormatDifference(line, sizeof line, first);
                     std::printf("%s\n", line);
                 }
             }
@@ -735,6 +809,23 @@ void OnFlip() {
                                 static_cast<unsigned long long>(waits), wait_ns / 1e6,
                                 longest / 1e6);
                 }
+                const u64 ready = p.draws_ready.exchange(0), missed = p.draws_missed.exchange(0);
+                const u64 new_stages = p.new_pipeline_stages.exchange(0);
+                const u64 translated = p.stages_translated.exchange(0);
+                if (missed + new_stages + translated != 0) {
+                    std::printf("Pipeline readiness: %llu draws found their pipeline ready, %llu missed "
+                                "(%.2f%%); new graphics pipelines had %llu stages, %llu shader stages "
+                                "translated at the draw or dispatch\n",
+                                static_cast<unsigned long long>(ready),
+                                static_cast<unsigned long long>(missed),
+                                ready + missed ? 100.0 * double(missed) / double(ready + missed) : 0.0,
+                                static_cast<unsigned long long>(new_stages),
+                                static_cast<unsigned long long>(translated));
+                }
+                BbEngine::GxShaderStore::Print();
+                Vulkan::CreationLift::Print();
+                Vulkan::PipelineLibrary::Print();
+                Vulkan::PipelineManifest::Print();
             }
             VideoCore::PageManager::ReportFaultSites();
             if (const u64 notes = BbStats::cpu_write_notes.exchange(0)) {

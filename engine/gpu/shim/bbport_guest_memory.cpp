@@ -26,6 +26,7 @@ std::array<Chunk*, MaxChunks> chunks{};
 std::size_t chunk_count = 0;
 bool whole_only = false;
 std::atomic<u64> chunk_bytes{0};
+std::uint32_t chunk_type_bits = 0;
 
 std::uint32_t FindType(std::uint32_t bits) {
     const auto want = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached;
@@ -215,6 +216,7 @@ bool Usable(const Vulkan::Instance& instance) {
             dev.freeMemory(memory);
         }
         dev.destroyBuffer(buffer);
+        chunk_type_bits = ok && type != ~0u ? 1u << type : 0;
         if (!ok) {
             std::printf("Guest memory: the driver's dma-buf cannot be mapped (%s)\n",
                         fd >= 0 ? "mmap failed" : "no exportable cached system memory");
@@ -225,6 +227,10 @@ bool Usable(const Vulkan::Instance& instance) {
         return ok;
     }();
     return usable;
+}
+
+std::uint32_t ChunkMemoryTypes() {
+    return chunk_type_bits;
 }
 
 void Install(const Vulkan::Instance& instance) {

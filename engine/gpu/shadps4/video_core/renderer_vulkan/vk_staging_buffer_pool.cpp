@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "bbport_toggles.h"
+#include "engine/loading.h"
+#include "engine/vram_staging.h"
 #include <algorithm>
 #include <bit>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -14,6 +17,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
+#include "video_core/renderer_vulkan/vk_vram_owners.h"
 
 namespace Vulkan {
 
@@ -30,6 +34,13 @@ constexpr u64 LARGE_IDLE_FRAMES = 3000;
 constexpr u64 PREWARM_BLOCKS = 8;
 constexpr u64 LARGE_MIN_GRANULARITY = 64_KB;
 constexpr u64 BLOCK_SIZE = 16_MB;
+constexpr u64 kVramKeepBlocks = 2;
+
+template <class T, class... Args>
+std::unique_ptr<T> MakeStaging(Args&&... args) {
+    const BbEngine::VramOwners::Scope owner{BbEngine::VramOwners::Owner::Staging};
+    return std::make_unique<T>(std::forward<Args>(args)...);
+}
 
 u64 RoundAllocationSize(u64 size) {
     const u64 step = std::max(std::bit_floor(size) / 4, LARGE_MIN_GRANULARITY);
@@ -45,7 +56,7 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
     Ring& ring = rings[u32(MemoryType::HostUncached)];
     for (u64 i = 0; i < PREWARM_BLOCKS; ++i) {
         auto& block = ring.blocks.emplace_back(Block{
-            .buffer = std::make_unique<VideoCore::StreamBuffer>(
+            .buffer = MakeStaging<VideoCore::StreamBuffer>(
                 instance, scheduler, MemoryType::HostUncached, BLOCK_SIZE),
             .last_used_frame = frame,
         });
@@ -60,6 +71,9 @@ StagingBufferPool::~StagingBufferPool() = default;
 StagingBufferRef StagingBufferPool::Request(u64 size, MemoryType type, u64 alignment,
                                             bool deferred) {
     Ring& ring = rings[u32(type)];
+    if (type == MemoryType::DeviceLocal) {
+        vram_frame_bytes += size;
+    }
     if (deferred || size > BLOCK_SIZE) {
         return RequestLarge(size, type, deferred);
     }
@@ -84,7 +98,7 @@ StagingBufferRef StagingBufferPool::RequestFromRing(Ring& ring, u64 size, u64 al
     if (!best) {
         best = &ring.blocks.emplace_back(Block{
             .buffer =
-                std::make_unique<VideoCore::StreamBuffer>(instance, scheduler, type, BLOCK_SIZE),
+                MakeStaging<VideoCore::StreamBuffer>(instance, scheduler, type, BLOCK_SIZE),
             .last_used_frame = frame,
         });
         ring.current = ring.blocks.size() - 1;
@@ -124,7 +138,7 @@ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool
 
     if (!best) {
         best = &cache.emplace_back(LargeBuffer{
-            .buffer = std::make_unique<VideoCore::Buffer>(instance, 0, RoundAllocationSize(size),
+            .buffer = MakeStaging<VideoCore::Buffer>(instance, 0, RoundAllocationSize(size),
                                                           type, "StagingBufferPool:Dedicated"),
             .tick = 0,
             .last_used_frame = frame,
@@ -160,22 +174,71 @@ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
 }
 
 void StagingBufferPool::TickFrame() {
+    if (BbEngine::Loading::Unpaced()) {
+        PublishStats();
+        return;
+    }
     ++frame;
-    static const bool low_vram = [this] {
+    static const bool low_vram = [] {
         const char* env = std::getenv("BB_LOW_VRAM_STAGING");
-        return instance.IsLowVramAmd() && !(env && env[0] == '0');
+        return !(env && env[0] == '0');
     }();
     static const u64 vram_idle_frames = [] {
         const char* env = std::getenv("BB_STAGING_VRAM_IDLE_FRAMES");
         return env && env[0] ? std::strtoull(env, nullptr, 10) : u64{300};
     }();
+    static const bool keep_cap = BbEngine::VramStaging::Enabled(std::getenv("LANTERN_STAGING_VRAM_KEEP"));
     const u32 device_local = u32(VideoCore::MemoryType::DeviceLocal);
     for (u32 i = 0; i < NUM_TYPES; ++i) {
         const bool vram = low_vram && i == device_local;
-        TrimRing(rings[i], vram ? 2 : keep_blocks, vram ? vram_idle_frames : RING_IDLE_FRAMES);
-        TrimLarge(large_caches[i], vram ? vram_idle_frames : LARGE_IDLE_FRAMES);
+        TrimRing(rings[i], vram ? kVramKeepBlocks : keep_blocks, vram ? vram_idle_frames : RING_IDLE_FRAMES);
+        if (BbEngine::VramStaging::IdleTrim(keep_cap, i == device_local)) {
+            TrimLarge(large_caches[i], vram ? vram_idle_frames : LARGE_IDLE_FRAMES);
+        }
     }
+    if (keep_cap) {
+        TrimVramOverKeep();
+    }
+    ReportVram();
     PublishStats();
+}
+
+void StagingBufferPool::ReportVram() {
+    vram_frame_peak = std::max(vram_frame_peak, vram_frame_bytes);
+    vram_window_bytes += vram_frame_bytes;
+    ++vram_window_frames;
+    vram_frame_bytes = 0;
+    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+    if (vram_report_second == 0) {
+        vram_report_second = now;
+        return;
+    }
+    if (now - vram_report_second < 60) {
+        return;
+    }
+    vram_report_second = now;
+    const u32 device_local = u32(MemoryType::DeviceLocal);
+    u64 ring_bytes = 0, large_bytes = 0, held = 0, largest = 0;
+    for (const Block& block : rings[device_local].blocks) {
+        ring_bytes += block.buffer->SizeBytes();
+    }
+    for (const LargeBuffer& entry : large_caches[device_local]) {
+        large_bytes += entry.buffer->SizeBytes();
+        largest = std::max<u64>(largest, entry.buffer->SizeBytes());
+        held += entry.held ? 1 : 0;
+    }
+    std::printf("Staging in VRAM, last minute: ring %llu blocks (%llu MiB), %llu large buffers (%llu MiB, largest %llu, "
+                "%llu held); requested at most %llu MiB in a frame, %.1f MiB a frame on average (depth copies and "
+                "detiling); given back past the keep %llu MiB so far\n",
+                (unsigned long long)rings[device_local].blocks.size(), (unsigned long long)(ring_bytes >> 20),
+                (unsigned long long)large_caches[device_local].size(), (unsigned long long)(large_bytes >> 20),
+                (unsigned long long)(largest >> 20), (unsigned long long)held,
+                (unsigned long long)(vram_frame_peak >> 20),
+                double(vram_window_bytes) / double(std::max<u64>(vram_window_frames, 1)) / double(1 << 20),
+                (unsigned long long)(vram_given_back >> 20));
+    vram_frame_peak = 0;
+    vram_window_bytes = 0;
+    vram_window_frames = 0;
 }
 
 void StagingBufferPool::TrimRing(Ring& ring, u64 keep, u64 idle_frames) {
@@ -198,6 +261,56 @@ void StagingBufferPool::TrimRing(Ring& ring, u64 keep, u64 idle_frames) {
     }
 }
 
+void StagingBufferPool::TrimVramOverKeep() {
+    namespace Staging = BbEngine::VramStaging;
+    if (vram_keep == 0) {
+#ifdef _WIN32
+        constexpr bool windows = true;
+#else
+        constexpr bool windows = false;
+#endif
+        vram_returns = Staging::Returns(instance.IsIntegrated(), windows, instance.GetDeviceMemoryBudgetNow(),
+                                        instance.GetVendorID() == 0x10de);
+        vram_keep = Staging::Keep(vram_returns, instance.IsIntegrated() && windows);
+        std::printf("Staging: LANTERN_STAGING_VRAM_KEEP=1: %s %llu MiB\n",
+                    vram_returns ? "VRAM staging unused for 60 frames goes back, one buffer every 2 s once 30 s have "
+                                   "passed since a load (bbhost's upload staging return), down to"
+                                 : "VRAM staging unused for 60 frames is kept (bbhost: no return here, the driver's "
+                                   "free would stall a frame), the rest goes, up to",
+                    (unsigned long long)(vram_keep >> 20));
+    }
+    const u32 now = BbStats::coarse_second.load(std::memory_order_relaxed);
+    const bool loading = BbEngine::Loading::ScreenUp();
+    if (loading) {
+        last_loading_second = now;
+    }
+    if (!Staging::GiveNow(vram_returns, Staging::Settled(now, last_loading_second, loading), now,
+                          last_given_second)) {
+        return;
+    }
+    auto& cache = large_caches[u32(MemoryType::DeviceLocal)];
+    std::vector<Staging::Entry> entries;
+    entries.reserve(cache.size());
+    for (const LargeBuffer& entry : cache) {
+        entries.push_back({entry.buffer->SizeBytes(), entry.last_used_frame, entry.held, scheduler.IsFree(entry.tick)});
+    }
+    auto gone = Staging::OverKeep(entries, vram_keep, frame);
+    if (gone.empty()) {
+        return;
+    }
+    if (vram_returns) {
+        const auto oldest = std::min_element(gone.begin(), gone.end(), [&](std::size_t x, std::size_t y) {
+            return entries[x].last_used_frame < entries[y].last_used_frame;
+        });
+        gone = {*oldest};
+        last_given_second = now;
+    }
+    for (std::size_t k = gone.size(); k-- > 0;) {
+        vram_given_back += cache[gone[k]].buffer->SizeBytes();
+        cache.erase(cache.begin() + gone[k]);
+    }
+}
+
 void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache, u64 idle_frames) {
     std::erase_if(cache, [this, idle_frames](const LargeBuffer& entry) {
         return !entry.held && frame - entry.last_used_frame >= idle_frames &&
@@ -205,7 +318,20 @@ void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache, u64 idle_fram
     });
 }
 
+u64 StagingBufferPool::PoolBytes(u32 type) const {
+    u64 bytes = 0;
+    for (const Block& block : rings[type].blocks) {
+        bytes += block.buffer->SizeBytes();
+    }
+    for (const LargeBuffer& entry : large_caches[type]) {
+        bytes += entry.buffer->SizeBytes();
+    }
+    return bytes;
+}
+
 void StagingBufferPool::PublishStats() const {
+    BbStats::staging_vram_bytes.store(PoolBytes(u32(VideoCore::MemoryType::DeviceLocal)),
+                                      std::memory_order_relaxed);
     using namespace Core::Devtools::Widget;
     if (!GpuMemoryViewer::IsEnabled()) {
         return;
@@ -214,13 +340,7 @@ void StagingBufferPool::PublishStats() const {
                                                                  "HostCached"};
     GpuMemoryGroup group{.name = "Staging"};
     for (size_t i = 0; i < NUM_TYPES; ++i) {
-        u64 bytes = 0;
-        for (const Block& block : rings[i].blocks) {
-            bytes += block.buffer->SizeBytes();
-        }
-        for (const LargeBuffer& entry : large_caches[i]) {
-            bytes += entry.buffer->SizeBytes();
-        }
+        const u64 bytes = PoolBytes(u32(i));
         if (bytes != 0) {
             group.rows.push_back({.name = names[i], .bytes = bytes});
         }

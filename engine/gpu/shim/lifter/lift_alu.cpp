@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "lifter/lift_core.h"
+#include "shader_recompiler/gcn_float_rules.h"
 
 namespace Lifter {
 
@@ -506,6 +507,16 @@ void Lift_::LiftVop(const Inst& inst) {
     };
     const auto carry_in = [&] { return BoolToU(Mask(inst.src[2], inst)); };
     const auto ext_f = [&](GLSLstd450 fn, u32 a) { return Ext(fn, t_f32, Ty::F32, {a}); };
+    const auto legacy_mul = [&](u32 x, u32 y) {
+        const u32 zero = CF(0.f);
+        const u32 either = Or(FCmp(O(spv::Op::OpFOrdEqual), x, zero), FCmp(O(spv::Op::OpFOrdEqual), y, zero));
+        return Select(either, zero, FMul(x, y));
+    };
+    const auto clamp_inf = [&](u32 r) {
+        const u32 top = Select(FCmp(O(spv::Op::OpFOrdLessThan), r, CF(0.f)), CF(-Shader::GcnFloat::FloatMax),
+                               CF(Shader::GcnFloat::FloatMax));
+        return Select(Emit(O(spv::Op::OpIsInf), t_bool, Ty::Bool, {r}), top, r);
+    };
     switch (op) {
     case Op::V_NOP:
         return;
@@ -539,7 +550,11 @@ void Lift_::LiftVop(const Inst& inst) {
         if (!m.IsConst(lane)) {
             Fail("v_writelane with a computed lane");
         }
-        s.r[SlotFor(1, inst.dst, m.ConstBits(lane))] = SrcRaw(inst.src[0], inst);
+        const u32 value = SrcRaw(inst.src[0], inst);
+        s.r[SlotFor(1, inst.dst, m.ConstBits(lane))] = value;
+        if (in.discover) {
+            KeepLaneWrite(inst.dst, value);
+        }
         return;
     }
     case Op::V_CNDMASK_B32: {
@@ -556,18 +571,17 @@ void Lift_::LiftVop(const Inst& inst) {
         return SetDstF(inst, FSub(f(1), f(0)));
     case Op::V_MUL_F32:
         return SetDstF(inst, FMul(f(0), f(1)));
-    case Op::V_MUL_LEGACY_F32: {
-        const u32 x = f(0);
-        const u32 y = f(1);
-        const u32 zero = CF(0.f);
-        const u32 either = Or(FCmp(O(spv::Op::OpFOrdEqual), x, zero), FCmp(O(spv::Op::OpFOrdEqual), y, zero));
-        return SetDstF(inst, Select(either, zero, FMul(x, y)));
-    }
-    case Op::V_MAC_F32:
-    case Op::V_MAC_LEGACY_F32: {
+    case Op::V_MUL_LEGACY_F32:
+        return SetDstF(inst, legacy_mul(f(0), f(1)));
+    case Op::V_MAC_F32: {
         const u32 x = f(0);
         const u32 y = f(1);
         return SetDstF(inst, FAdd(FMul(x, y), VReadF(inst.dst - SrcVgpr)));
+    }
+    case Op::V_MAC_LEGACY_F32: {
+        const u32 x = f(0);
+        const u32 y = f(1);
+        return SetDstF(inst, FAdd(legacy_mul(x, y), VReadF(inst.dst - SrcVgpr)));
     }
     case Op::V_MADMK_F32: {
         const u32 x = f(0);
@@ -579,12 +593,17 @@ void Lift_::LiftVop(const Inst& inst) {
         const u32 y = f(1);
         return SetDstF(inst, FFma(x, y, m.Const(Ty::F32, t_f32, inst.literal)));
     }
-    case Op::V_MAD_F32:
-    case Op::V_MAD_LEGACY_F32: {
+    case Op::V_MAD_F32: {
         const u32 x = f(0);
         const u32 y = f(1);
         const u32 z = f(2);
         return SetDstF(inst, FAdd(FMul(x, y), z));
+    }
+    case Op::V_MAD_LEGACY_F32: {
+        const u32 x = f(0);
+        const u32 y = f(1);
+        const u32 z = f(2);
+        return SetDstF(inst, FAdd(legacy_mul(x, y), z));
     }
     case Op::V_FMA_F32:
         return SetDstF(inst, FFma(f(0), f(1), f(2)));
@@ -712,7 +731,14 @@ void Lift_::LiftVop(const Inst& inst) {
     case Op::V_LDEXP_F32:
         return SetDstF(inst, Ext(GLSLstd450Ldexp, t_f32, Ty::F32, {f(0), u(1)}));
     case Op::V_CVT_PKRTZ_F16_F32: {
-        const u32 pair = Emit(O(spv::Op::OpCompositeConstruct), t_v2f, Ty::V2F, {f(0), f(1)});
+        const auto packed_half = [&](u32 x) {
+            const u32 over = FCmp(O(spv::Op::OpFOrdGreaterThanEqual), FAbs(x), CF(Shader::GcnFloat::HalfOver));
+            const u32 top = Select(FCmp(O(spv::Op::OpFOrdLessThan), x, CF(0.f)), CF(-Shader::GcnFloat::HalfMax),
+                                   CF(Shader::GcnFloat::HalfMax));
+            return Select(over, top, x);
+        };
+        const u32 pair =
+            Emit(O(spv::Op::OpCompositeConstruct), t_v2f, Ty::V2F, {packed_half(f(0)), packed_half(f(1))});
         return SetVgpr(inst.dst, Ext(GLSLstd450PackHalf2x16, t_u32, Ty::U32, {pair}));
     }
     case Op::V_CUBEID_F32:
@@ -866,12 +892,14 @@ void Lift_::LiftVop(const Inst& inst) {
         return SetDstF(inst, ext_f(GLSLstd450Log2, f(0)));
     case Op::V_RCP_F32:
     case Op::V_RCP_IFLAG_F32:
-    case Op::V_RCP_CLAMP_F32:
         return SetDstF(inst, Emit(O(spv::Op::OpFDiv), t_f32, Ty::F32, {CF(1.f), f(0)}));
+    case Op::V_RCP_CLAMP_F32:
+        return SetDstF(inst, clamp_inf(Emit(O(spv::Op::OpFDiv), t_f32, Ty::F32, {CF(1.f), f(0)})));
     case Op::V_RSQ_F32:
     case Op::V_RSQ_LEGACY_F32:
-    case Op::V_RSQ_CLAMP_F32:
         return SetDstF(inst, ext_f(GLSLstd450InverseSqrt, f(0)));
+    case Op::V_RSQ_CLAMP_F32:
+        return SetDstF(inst, clamp_inf(ext_f(GLSLstd450InverseSqrt, f(0))));
     case Op::V_SQRT_F32:
         return SetDstF(inst, ext_f(GLSLstd450Sqrt, f(0)));
     case Op::V_SIN_F32:
