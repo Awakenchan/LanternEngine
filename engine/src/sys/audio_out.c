@@ -41,6 +41,7 @@ typedef struct {
     uint64_t next_deadline;
     int64_t correction;
     int lowest_queued, window;
+    float mute_level; /* background mute: 0 heard, 1 silent (faded over LANTERN_MUTE_FADE_MS) */
     unsigned resets;
     int stats;
     struct {
@@ -358,7 +359,42 @@ static int muted_in_background(void) {
     return setting && bbgpu_window_in_background();
 }
 
-static void feed_device(Port *port, const unsigned char *buffer, int bytes, uint64_t period) {
+/* Frames the background mute fades over (LANTERN_MUTE_FADE_MS, default 150; 0: a hard cut). */
+static int mute_fade_frames(void) {
+    static int frames = -1;
+    if (frames < 0) {
+        const char *ms = getenv("LANTERN_MUTE_FADE_MS");
+        long value = ms && *ms ? strtol(ms, NULL, 10) : 150;
+        if (value < 0) value = 0;
+        if (value > 2000) value = 2000;
+        frames = (int)(value * RATE / 1000);
+    }
+    return frames;
+}
+
+/* Fades the buffer towards the background mute state; returns whether it is all silence. */
+static int background_mute(Port *port, unsigned char *buffer) {
+    const float target = muted_in_background() ? 1.0f : 0.0f;
+    const int fade = mute_fade_frames();
+    if (port->mute_level == target || !fade) {
+        port->mute_level = target;
+        return target == 1.0f;
+    }
+    const float step = 1.0f / (float)fade;
+    const size_t channels = (size_t)port->device_channels;
+    for (size_t f = 0; f < (size_t)port->frames; ++f) {
+        float level = port->mute_level + (target > port->mute_level ? step : -step);
+        port->mute_level = level < 0.0f ? 0.0f : level > 1.0f ? 1.0f : level;
+        const float gain = 1.0f - port->mute_level;
+        for (size_t c = 0; c < channels; ++c) {
+            const size_t index = f * channels + c;
+            write_sample(port, buffer, index, read_sample(port, buffer, index) * gain);
+        }
+    }
+    return 0;
+}
+
+static void feed_device(Port *port, unsigned char *buffer, int bytes, uint64_t period) {
     static const unsigned char silence[MAX_FRAMES * MAX_CHANNELS * 4];
     int floor = 2 * bytes, queued = SDL_GetAudioStreamQueued(port->stream);
     if (queued < bytes) {
@@ -386,7 +422,7 @@ static void feed_device(Port *port, const unsigned char *buffer, int bytes, uint
         port->window = 0;
     }
     port->next_deadline += (uint64_t)port->correction;
-    SDL_PutAudioStreamData(port->stream, muted_in_background() ? silence : buffer, bytes);
+    SDL_PutAudioStreamData(port->stream, background_mute(port, buffer) ? silence : buffer, bytes);
 }
 
 static SYS_ABI int32_t audio_output(int32_t handle, const void *samples) {

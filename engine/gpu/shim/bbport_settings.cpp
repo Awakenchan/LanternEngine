@@ -1416,7 +1416,8 @@ KeyList CurrentKeys() {
     put("optiscaler_sync_submit", v.optiscaler_sync_submit == OptiSubmitAuto ? std::string("auto")
                                                                             : flag(v.optiscaler_sync_submit != 0));
     for (int e = 0; e < EffectCount; ++e) {
-        put(Effects[e].key, flag(v.effects[e]));
+        // bbport: effects vk_oom_fallback turned off for this run keep the player's choice.
+        put(Effects[e].key, flag(v.effects[e] || ((v.session_off_effects.load() >> e) & 1u)));
     }
     put("fullscreen", flag(v.fullscreen));
     put("hdr", flag(v.hdr));

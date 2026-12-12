@@ -231,8 +231,11 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
             std::printf("GPU: submissions go out from the recording threads (BB_ASYNC_SUBMIT)\n");
         }
     }
+    // bbport: on by default (a submission out of memory waits for the GPU and goes out once more,
+    // then vk_oom_fallback sheds the ray-traced effects for the session); =0: stop at once.
+    oom_retry = true;
     if (const char* retry = std::getenv("LANTERN_SUBMIT_OOM_RETRY")) {
-        oom_retry = retry[0] == '1';
+        oom_retry = retry[0] != '0';
     }
     AllocateWorkerCommandBuffers();
     priority_pending_ops_thread =

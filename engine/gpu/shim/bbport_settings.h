@@ -285,6 +285,9 @@ struct Values {
     std::atomic<int> active_render_width{1920}, active_render_height{1080};
     std::atomic<bool> motion_blur_held{false};
     std::atomic<bool> effects[EffectCount]{};
+    /// Effects turned off for this run after a submission ran out of video memory (bit per effect,
+    /// vk_oom_fallback); saved as they were chosen.
+    std::atomic<unsigned> session_off_effects{0};
     std::atomic<bool> camera_controls{false};
     std::atomic<bool> widescreen{true},pc_controls{true},mouse_camera{true},mouse_menu{true};
     std::atomic<bool> menu_move{false};
