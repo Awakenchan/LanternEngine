@@ -29,7 +29,9 @@ namespace BloodborneLauncher.Core
         {
             // As bb-start: 9152 MiB of direct memory for a scene above 1080p, unless
             // Live resolution is On (Auto is off on most GPUs; a missing value counts as off).
-            return (ini.Get("live_resolution") != "1" && LargeScene(ini) ? 9152 : 5056) + 1024;
+            // Dynamic resolution selects live resolution in bb-start.
+            var live = ini.Get("live_resolution") == "1" || ini.Get("dynamic_resolution") is "1" or "2";
+            return (!live && LargeScene(ini) ? 9152 : 5056) + 1024;
         }
 
         /// <summary>MiB the game needs: the pool and about 3 GiB for the engine, the graphics driver

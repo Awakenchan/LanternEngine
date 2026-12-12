@@ -13,6 +13,7 @@
 #include "bbport_toggles.h"
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <vector>
 
 namespace Vulkan {
@@ -72,18 +73,20 @@ bool SceneTargets::ShaderResampled(const VideoCore::Image& image) const {
 // 1 for the scene size, 2 for half resolution (the game's post-processing chain), else 0.
 // Half resolution needs a scene size that halves exactly: the proxy keeps the scene's factor,
 // so the shaders' FragCoord conversion (1920 / scene width) stays correct for it.
-static u32 SizeDivisor(const VideoCore::ImageInfo& i, SceneResolution::Size scene) {
+// `effects`: the scene size half-resolution proxies are made for (bbport: dynamic resolution's
+// effect stage lowers it under the scene's; the same as the scene otherwise).
+static u32 SizeDivisor(const VideoCore::ImageInfo& i, SceneResolution::Size effects) {
     const auto native = SceneResolution::Native();
     if (i.size.width == native.width && i.size.height == native.height) return 1;
-    if (i.size.width == native.width / 2 && i.size.height == native.height / 2 && scene.width % 2 == 0 &&
-        scene.height % 2 == 0 && !BbToggle::Disabled(BbToggle::SceneHalfRes)) {
+    if (i.size.width == native.width / 2 && i.size.height == native.height / 2 && effects.width % 2 == 0 &&
+        effects.height % 2 == 0 && !BbToggle::Disabled(BbToggle::SceneHalfRes)) {
         return 2;
     }
     return 0;
 }
 bool SceneTargets::Eligible(const VideoCore::Image& image) const {
     const auto& i = image.info;
-    const u32 div = SizeDivisor(i, size);
+    const u32 div = SizeDivisor(i, effects);
     if (!div || i.size.depth != 1 || i.resources.layers != 1 || i.num_samples != 1 ||
         i.props.is_block || !image.backing || image.backing->num_samples != 1) {
         return false;
@@ -100,20 +103,39 @@ bool SceneTargets::EligibleScene(const VideoCore::Image& image) const {
     return image.info.size.width == native.width && image.info.size.height == native.height && Eligible(image);
 }
 SceneResolution::Size SceneTargets::ProxySize(const VideoCore::Image& image, u32 level) const {
-    const u32 div = std::max(1u, SizeDivisor(image.info, size));
-    return {std::max(1u, size.width / div >> level), std::max(1u, size.height / div >> level)};
+    const u32 div = std::max(1u, SizeDivisor(image.info, effects));
+    const auto scene = div == 2 ? effects : size;
+    return {std::max(1u, scene.width / div >> level), std::max(1u, scene.height / div >> level)};
 }
-bool SceneTargets::SetSize(SceneResolution::Size next) {
-    if (next == size) return false;
+SceneResolution::Size SceneTargets::PassScene(const VideoCore::Image& image) const {
+    return SizeDivisor(image.info, effects) == 2 ? effects : size;
+}
+bool SceneTargets::SetSize(SceneResolution::Size next, bool defer_release) {
+    return SetSizes(next, next, defer_release);
+}
+bool SceneTargets::SetSizes(SceneResolution::Size next, SceneResolution::Size next_effects, bool defer_release) {
+    if (next == size && next_effects == effects) return false;
     ResolveAll();
-    scheduler.Finish();
+    static const bool finish = [] {
+        const char* env = std::getenv("BB_DYN_RES_FINISH");
+        return env && env[0] == '1';
+    }();
+    if (defer_release && !finish) {
+        // bbport: dynamic resolution: no stall per step; command buffers up to the open one
+        // may still use these images and views.
+        auto old = std::make_shared<decltype(entries)>(std::move(entries));
+        scheduler.DeferOperation([old]() mutable { old->clear(); });
+    } else {
+        scheduler.Finish();
+    }
     entries.clear(); // no command buffer can still reference these images/views
     tracked.clear();
     ++generation;
     recent = {};
     size = next;
+    effects = next_effects;
     std::printf("Scene resolution: raster %ux%u, half-resolution targets %ux%u, game targets %ux%u "
-                "(live)\n", size.width, size.height, size.width / 2, size.height / 2,
+                "(live)\n", size.width, size.height, effects.width / 2, effects.height / 2,
                 SceneResolution::Native().width, SceneResolution::Native().height);
     return true;
 }

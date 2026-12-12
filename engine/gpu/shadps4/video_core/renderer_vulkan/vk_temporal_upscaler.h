@@ -283,6 +283,7 @@ private:
     std::chrono::steady_clock::time_point last_frame{};
 
     u32 width = 0, height = 0;             ///< render size
+    u32 alloc_width = 0, alloc_height = 0; ///< bbport: size the images/context are made for (DynRes)
     u32 out_width = 0, out_height = 0;     ///< output size of the context
     bool context_hdr = true;
     u32 target_width = 1920, target_height = 1080; ///< output size of scaled presets

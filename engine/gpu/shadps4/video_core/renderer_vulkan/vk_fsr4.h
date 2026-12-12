@@ -43,6 +43,9 @@ public:
         /// bbport: the R8 reactive mask at render size, or none (view null). DLSS takes it as its
         /// bias-current-colour mask; FSR 4 does not read it (RecordFsr4Reactive blends after).
         Image reactive{};
+        /// bbport: the render size the upscaler is made for (dynamic resolution: the preset's; the
+        /// frame's render size is a subrect of it). 0: render_width/height.
+        u32 max_render_width = 0, max_render_height = 0;
     };
 
     /// Records FSR 4 into `frame.cmdbuf`; the output stays in General. False when FSR 4

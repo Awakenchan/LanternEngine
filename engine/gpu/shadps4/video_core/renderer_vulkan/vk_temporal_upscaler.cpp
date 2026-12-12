@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+#include "video_core/renderer_vulkan/vk_dynamic_resolution.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
 #include "video_core/renderer_vulkan/ui_composition.h"
@@ -489,12 +490,22 @@ bool TemporalUpscaler::OnFrameStart() {
             std::printf("Upscaler: the game renders %ux%u (a resolution patch): presets stay native; "
                         "set Output resolution in the launcher instead\n", game_size[0], game_size[1]);
         }
-        scene_targets.SetSize(SceneResolution::ForScale(active && game_1080p ? preset_scale : 1.0,
-                                                       {target_width, target_height}));
+        const auto preset_size = SceneResolution::ForScale(active && game_1080p ? preset_scale : 1.0,
+                                                           {target_width, target_height});
+        // bbport: dynamic resolution (vk_dynamic_resolution.h) moves the live scene size below the
+        // preset's (effects first: the half-resolution targets, then the scene); a step keeps the
+        // upscaler and its history (EnsureResources, Allocation).
+        const auto sizes = DynRes::Tick(preset_size, active && game_1080p && !early_upscale ? preset_scale : 1.0,
+                                        {target_width, target_height}, upscaler, active && !failed);
+        scene_targets.SetSizes(sizes.scene, sizes.effects, DynRes::Running());
         if (!early_upscale) {
             render_width = scene_targets.Size().width;
             render_height = scene_targets.Size().height;
         }
+    } else if (static bool told_fixed = false; !told_fixed && settings.dynamic_resolution.load()) {
+        told_fixed = true;
+        std::printf("[dynres] off: the scene size is patched at startup (BB_RENDER_RES); bb-start selects live "
+                    "resolution changes when dynamic_resolution is on\n");
     }
     const bool render_is_scene = Scaled() && !early_upscale;
     BbSettings::Get().active_render_width = render_is_scene ? render_width : scene_targets.Size().width;
@@ -655,8 +666,11 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
         std::printf("TAA: remove BB_RENDER_RES to use native-resolution TAA\n");
         return false;
     }
-    if (resources_ready && w == width && h == height && ow == out_width && oh == out_height &&
-        hdr == context_hdr && use_fsr4 == resources_fsr4 && use_taa == resources_taa) {
+    const auto alloc = DynRes::Allocation(w, h);
+    if (resources_ready && alloc[0] == alloc_width && alloc[1] == alloc_height && ow == out_width &&
+        oh == out_height && hdr == context_hdr && use_fsr4 == resources_fsr4 && use_taa == resources_taa) {
+        width = w; // bbport: a dynamic resolution step inside the allocation keeps the history
+        height = h;
         return true;
     }
     const auto device = instance.GetDevice();
@@ -670,6 +684,8 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     }
     width = w;
     height = h;
+    alloc_width = alloc[0];
+    alloc_height = alloc[1];
     out_width = ow;
     out_height = oh;
     context_hdr = hdr;
@@ -693,7 +709,7 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     create_info.flags = hdr ? FFX_VK_PORTABLE_CONTEXT_HDR_COLOR_INPUT |
                                   FFX_VK_PORTABLE_CONTEXT_AUTO_EXPOSURE
                             : 0;
-    create_info.maxRenderSize = {w, h};
+    create_info.maxRenderSize = {alloc_width, alloc_height};
     create_info.maxOutputSize = {ow, oh};
     // FSR 4 has its own model context (vk_fsr4); the images below are shared.
     if (!use_fsr4 && !use_taa) {
@@ -716,7 +732,7 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     motion_image.Create(vk::ImageCreateInfo{
         .imageType = vk::ImageType::e2D,
         .format = vk::Format::eR16G16Sfloat,
-        .extent = {w, h, 1},
+        .extent = {alloc_width, alloc_height, 1},
         .mipLevels = 1,
         .arrayLayers = 1,
         .samples = vk::SampleCountFlagBits::e1,
@@ -760,7 +776,7 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
             .flags = flags,
             .imageType = vk::ImageType::e2D,
             .format = format,
-            .extent = {iw ? iw : w, ih ? ih : h, 1},
+            .extent = {iw ? iw : alloc_width, ih ? ih : alloc_height, 1},
             .mipLevels = 1,
             .arrayLayers = 1,
             .samples = vk::SampleCountFlagBits::e1,
@@ -1536,7 +1552,7 @@ void TemporalUpscaler::Run() {
         info.depth = Describe(input_depth, depth_format, w, h, depth.usage_flags,
                               vk::ImageAspectFlagBits::eDepth,
                               FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-        info.motionVectors = Describe(vk::Image(motion_image), vk::Format::eR16G16Sfloat, w, h,
+        info.motionVectors = Describe(vk::Image(motion_image), vk::Format::eR16G16Sfloat, alloc_width, alloc_height,
                                       vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
                                       vk::ImageAspectFlagBits::eColor,
                                       FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
@@ -1549,7 +1565,7 @@ void TemporalUpscaler::Run() {
         info.exposure.structSize = sizeof(info.exposure);
         info.reactiveMask.structSize = sizeof(info.reactiveMask);
         if (has_reactive) {
-            info.reactiveMask = Describe(vk::Image(reactive_image), vk::Format::eR8Unorm, w, h,
+            info.reactiveMask = Describe(vk::Image(reactive_image), vk::Format::eR8Unorm, alloc_width, alloc_height,
                                          vk::ImageUsageFlagBits::eStorage |
                                              vk::ImageUsageFlagBits::eSampled,
                                          vk::ImageAspectFlagBits::eColor,
@@ -1579,7 +1595,7 @@ void TemporalUpscaler::Run() {
         FfxVkPortableUpscaleCreateInfo create_info{};
         create_info.structSize = sizeof(create_info);
         create_info.flags = FFX_VK_PORTABLE_CONTEXT_HDR_COLOR_INPUT | FFX_VK_PORTABLE_CONTEXT_AUTO_EXPOSURE;
-        create_info.maxRenderSize = {w, h};
+        create_info.maxRenderSize = {alloc_width, alloc_height};
         create_info.maxOutputSize = {ow, oh};
         if (const u64 issues = ffxVkPortableValidateUpscaleDispatchInfo(&create_info, &info)) {
             static bool printed = false;
@@ -2527,7 +2543,7 @@ void TemporalUpscaler::RunScaled() {
     info.depth = Describe(depth_image, depth_format, source_width, source_height, depth.usage_flags,
                           vk::ImageAspectFlagBits::eDepth,
                           FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
-    info.motionVectors = Describe(vk::Image(motion_image), vk::Format::eR16G16Sfloat, w, h,
+    info.motionVectors = Describe(vk::Image(motion_image), vk::Format::eR16G16Sfloat, alloc_width, alloc_height,
                                   vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
                                   vk::ImageAspectFlagBits::eColor,
                                   FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
@@ -2539,7 +2555,7 @@ void TemporalUpscaler::RunScaled() {
     info.exposure.structSize = sizeof(info.exposure);
     info.reactiveMask.structSize = sizeof(info.reactiveMask);
     if (mask_ready && ReactiveOn()) {
-        info.reactiveMask = Describe(vk::Image(reactive_image), vk::Format::eR8Unorm, w, h,
+        info.reactiveMask = Describe(vk::Image(reactive_image), vk::Format::eR8Unorm, alloc_width, alloc_height,
             vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
             vk::ImageAspectFlagBits::eColor, FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
     }
@@ -2563,7 +2579,7 @@ void TemporalUpscaler::RunScaled() {
 
     FfxVkPortableUpscaleCreateInfo create_info{};
     create_info.structSize = sizeof(create_info);
-    create_info.maxRenderSize = {w, h};
+    create_info.maxRenderSize = {alloc_width, alloc_height};
     create_info.maxOutputSize = {ow, oh};
     // The command buffer is the recording thread's, known when the dispatch is recorded: the
     // check sees a placeholder.
@@ -2840,7 +2856,7 @@ bool TemporalUpscaler::RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image 
         .cmdbuf = cmdbuf,
         .color = color,
         .depth = depth,
-        .motion = {vk::Image(motion_image), *motion_view, w, h, vk::Format::eR16G16Sfloat},
+        .motion = {vk::Image(motion_image), *motion_view, alloc_width, alloc_height, vk::Format::eR16G16Sfloat},
         .output = {vk::Image(output_image), *output_view, ow, oh,
                    vk::Format::eR16G16B16A16Sfloat},
         .render_width = w,
@@ -2856,9 +2872,11 @@ bool TemporalUpscaler::RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image 
         .reset = reset,
         .auto_exposure = settings.fsr4_auto_exposure,
         .reactive = reactive && vendor
-                        ? Fsr4Upscaler::Image{vk::Image(reactive_image), *reactive_view, w, h,
+                        ? Fsr4Upscaler::Image{vk::Image(reactive_image), *reactive_view, alloc_width, alloc_height,
                                               vk::Format::eR8Unorm}
                         : Fsr4Upscaler::Image{},
+        .max_render_width = alloc_width,
+        .max_render_height = alloc_height,
     };
     const bool ok = use_dlss ? dlss->Record(frame) : use_xess ? xess->Record(frame) : fsr4->Record(frame);
     if (ok && !vendor && Fsr4TooSlow(frame_ms)) {

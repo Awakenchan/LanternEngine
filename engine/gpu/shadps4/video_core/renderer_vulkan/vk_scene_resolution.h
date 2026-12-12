@@ -24,8 +24,16 @@ public:
     using Lookup = std::function<VideoCore::Image*(VideoCore::ImageId, u64)>;
     SceneTargets(const Instance&, Scheduler&, Runtime&, Lookup);
     ~SceneTargets();
-    bool SetSize(SceneResolution::Size);
+    /// `defer_release` (dynamic resolution steps): the old proxies are released once the GPU is done
+    /// with the open submission instead of waiting for the GPU here (BB_DYN_RES_FINISH=1: wait).
+    bool SetSize(SceneResolution::Size, bool defer_release = false);
+    /// bbport: dynamic resolution's effect stage: the half-resolution proxies follow `effects`
+    /// (at most the scene size, even) instead of the scene size.
+    bool SetSizes(SceneResolution::Size scene, SceneResolution::Size effects, bool defer_release);
     SceneResolution::Size Size() const { return size; }
+    /// The scene size a reduced pass into this image converts its coordinates with: the scene's,
+    /// or the effect size for half-resolution targets (proxy = PassScene / 2).
+    SceneResolution::Size PassScene(const VideoCore::Image&) const;
     bool Reduced() const { return size != SceneResolution::Native(); }
     /// A reduced proxy can stand in for the image: a 1920x1080 scene target or, scaled by
     /// the same factor, a half-resolution (960x540) one (toggle SceneHalfRes).
@@ -108,6 +116,7 @@ private:
     Runtime& runtime;
     Lookup lookup;
     SceneResolution::Size size;
+    SceneResolution::Size effects; ///< bbport: scene size the half-resolution proxies follow (DynRes)
     std::unordered_map<u64, std::unique_ptr<Entry>> entries; ///< by Key(uid, level)
     std::unordered_set<u64> tracked; ///< uids with proxies
     ProxyReleases releases;

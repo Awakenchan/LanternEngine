@@ -36,6 +36,16 @@ namespace BloodborneLauncher.Views
                 L.T("Output size divided by this is the render size: 1.00 renders at the output, 1.30 a little below, 3.00 like Ultra Performance. FSR 4 and DLSS use the nearest preset's model"),
                 1.0, 3.0, 0.05, () => ParseDouble(Ini.Get("render_scale", "1.30"), 1.3), v => Ini.Set("render_scale", Fmt(v)), format: "x0.00", valueWidth: 56);
             _renderScaleCard = (SettingRow)Body.Children[^1];
+            IniToggle(SymbolRegular.TopSpeed24, L.T("Dynamic resolution"),
+                L.T("Effects are lowered first, then resolution: while the GPU cannot hold the frame-rate target (up to 72 FPS) the half-resolution effects (particles, smoke, glow) drop to 75% and 50%, then the render size goes below the preset's; it all comes back with headroom, resolution first. DLSS, FSR 3.1 and XeSS; selects live resolution changes"),
+                "dynamic_resolution");
+            IniToggle(SymbolRegular.Sparkle24, L.T("Dynamic resolution: effects first"),
+                L.T("Lower the half-resolution effects before the render size (never under the console's own size). Off: only the render size changes"),
+                "dynamic_resolution_fx");
+            SliderRow(SymbolRegular.SlideSize24, L.T("Dynamic resolution floor"),
+                L.T("The lowest render size dynamic resolution goes to, as a share of the preset's"),
+                0.25, 0.95, 0.05, () => ParseDouble(Ini.Get("dynamic_resolution_floor", "0.75"), 0.75),
+                v => Ini.Set("dynamic_resolution_floor", Fmt(v)), format: "0.00", valueWidth: 56);
 
             IniToggle(SymbolRegular.Eyedropper24, L.T("Sharpening (RCAS)"), L.T("Works with every option above, TAA included: turn it up if the picture looks soft"), "sharpen");
             _sharpenCard = (SettingRow)Body.Children[^1];
