@@ -20,6 +20,7 @@
 #include "video_core/renderer_vulkan/vk_effect_shaders.h"
 #include "video_core/renderer_vulkan/pt_replace_rules.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_oom_fallback.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 namespace Vulkan {
@@ -82,6 +83,7 @@ bool AnyWanted() {
 }
 
 void Rasterizer::EffectsOnFrameEnd() {
+    OomFallback::OnFrameEnd();
     effects_wanted = AnyWanted();
     if (!effects_wanted) {
         point_shadow->Drop();

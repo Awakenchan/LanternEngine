@@ -2082,8 +2082,8 @@ void TextureCache::RefreshImage(Image& image) {
     const bool keep_hashes = is_gpu_dirty && image.mip_hashes_current &&
                              (entry_flags & CpuDirtyBits) == 0 && KeepMipHashes();
 
-    BbStats::image_upload_bytes.fetch_add(image.info.guest_size, std::memory_order_relaxed);
     boost::container::small_vector<vk::BufferImageCopy, 14> image_copies;
+    u64 upload_bytes = 0;
     for (u32 m = 0; m < num_mips; m++) {
         const u32 width = std::max(image.info.size.width >> m, 1u);
         const u32 height = std::max(image.info.size.height >> m, 1u);
@@ -2109,6 +2109,7 @@ void TextureCache::RefreshImage(Image& image) {
             continue;
         }
         image.mip_hashes[m] = mip_hash;
+        upload_bytes += mip_size;
 
         const u32 extent_width = mip_pitch ? std::min(mip_pitch, width) : width;
         const u32 extent_height = mip_height ? std::min(mip_height, height) : height;
@@ -2136,6 +2137,8 @@ void TextureCache::RefreshImage(Image& image) {
         RefreshTrace::Refresh(image, entry_flags, "unchanged guest memory, the GPU's contents kept");
         return;
     }
+    // bbport: only what is uploaded (refreshes that kept the GPU's contents counted before).
+    BbStats::image_upload_bytes.fetch_add(upload_bytes, std::memory_order_relaxed);
     RefreshTrace::Refresh(image, entry_flags,
                           !is_gpu_dirty ? "uploaded"
                           : keep_hashes ? "uploaded from the buffer cache, hashes kept"

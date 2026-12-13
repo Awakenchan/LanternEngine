@@ -419,7 +419,7 @@ void OnFlip() {
         static std::vector<double> intervals;
         intervals.push_back(frame_ms);
         last = now;
-        static u64 last_gpu_ns, last_images, last_image_bytes, last_buffer_bytes;
+        static u64 last_gpu_ns, last_images, last_image_bytes, last_buffer_bytes, last_busy_ns;
         static u64 last_t[6], last_minflt, last_sigf, last_pc, last_pp, last_rc, last_rp;
         const u64 pc = BbStats::protect_calls.load(), pp = BbStats::protect_pages.load(),
                   rc = BbStats::protect_revoke_calls.load(), rp = BbStats::protect_revoke_pages.load();
@@ -482,7 +482,16 @@ void OnFlip() {
                         static_cast<unsigned long long>(subs - last_subs), (user_us - last_user) / 1e3,
                         (sys_us - last_sys) / 1e3, static_cast<unsigned long long>(invol - last_invol),
                         static_cast<unsigned long long>(vol - last_vol));
+            // bbport: whether the GPU itself ran long (timestamps, when the meter has them).
+            const auto& meter = Lantern::Meter::g_state;
+            const u64 busy_ns = meter.gpu_busy_ns.load(std::memory_order_relaxed);
+            if (meter.gpu_seen.load(std::memory_order_acquire) && last_busy_ns != 0 &&
+                busy_ns > last_busy_ns) {
+                std::printf("       GPU busy %.1f ms since the last frame\n",
+                            (busy_ns - last_busy_ns) / 1e6);
+            }
         }
+        last_busy_ns = Lantern::Meter::g_state.gpu_busy_ns.load(std::memory_order_relaxed);
         if (frame_ms > 40.0 && last_gpu_ns != 0) {
             std::printf("       ms in: resident %.1f, protect %.1f, image create %.1f, "
                         "image refresh %.1f, staging %.1f, waiting for host copies %.1f\n",
