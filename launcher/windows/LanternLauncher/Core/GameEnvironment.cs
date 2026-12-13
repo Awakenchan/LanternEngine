@@ -21,6 +21,7 @@ namespace BloodborneLauncher.Core
         /// <summary>The dumped add-ons' folder (The Old Hunters on base-game dumps): the one chosen on
         /// the Play page, else one found next to the game folder (<see cref="FoundDlc"/>), or "".</summary>
         public static string DlcDir(LauncherSettings s) =>
+            s.Bool("dlc_ignore") ? "" :
             s.Str("dlc_dir") is { Length: > 0 } dir ? Paths.Expand(dir) : FoundDlc(GameDir(s)) ?? "";
 
         // A class, not a value tuple: the Play page looks on a worker thread, so the pair is
@@ -45,6 +46,13 @@ namespace BloodborneLauncher.Core
                     try { return Directory.EnumerateDirectories(dir); } catch (Exception) { return Array.Empty<string>(); }
                 }
                 var near = Children(game).ToList();
+                // An addcont folder inside the game folder: game\addcont\<add-on> or game\addcont\<title id>\<add-on>.
+                foreach (var inside in near.Where(d => string.Equals(Path.GetFileName(d), "addcont", StringComparison.OrdinalIgnoreCase)).ToList())
+                    foreach (var child in Children(inside))
+                    {
+                        near.Add(child);
+                        near.AddRange(Children(child).Take(50));
+                    }
                 if (parent != null)
                     foreach (var sibling in Children(parent).Take(200))
                     {
@@ -158,9 +166,11 @@ namespace BloodborneLauncher.Core
                 ["BB_VBLANK_HZ"] = fps switch { "90" => "90", "30" or "60" => "60", _ => "0" },
                 ["PYTHONUNBUFFERED"] = "1",
             };
-            // The Play page's DLC switch: off, the game is told no add-ons are installed.
-            env["BB_DLC"] = s.Bool("dlc_enabled") ? "1" : "0";
-            if (s.Bool("dlc_enabled") && DlcDir(s) is { Length: > 0 } dlc) env["BB_DLC_DIR"] = dlc;
+            // Add-on files and the Play page's switch work on their own: the files in the DLC folder are
+            // always reported installed, and the switch only adds The Old Hunters (even without its files).
+            // Playing without any DLC: clear the DLC folder (✕), which also stops it being found on its own.
+            if (s.Bool("dlc_enabled")) env["BB_DLC"] = "1";
+            if (DlcDir(s) is { Length: > 0 } dlc) env["BB_DLC_DIR"] = dlc;
             if (RegionPatchOnline is { } region) env["BB_REGION_PATCH_ONLINE"] = region;
             if (ResolutionPatchChoice is { } resolution) env["BB_RESOLUTION_PATCH"] = resolution;
             // Settings › Performance: empty is the engine's own choice (left unset).

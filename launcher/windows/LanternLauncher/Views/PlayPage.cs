@@ -138,11 +138,12 @@ namespace BloodborneLauncher.Views
             _resetDlc = IconButton(SymbolRegular.Dismiss24, L.T("No DLC folder"), (_, _) =>
             {
                 S.Set("dlc_dir", "");
+                S.Set("dlc_ignore", true); // not found on its own either: no add-on files are read
                 Ws.SaveSoon();
                 Refresh();
             });
             ToggleRow(SymbolRegular.PuzzlePiece24, L.T("The Old Hunters (DLC)"),
-                L.T("Off: the game starts without its DLC. The Game of the Year edition (CUSA03173) always has it"),
+                L.T("On: The Old Hunters is unlocked even without its files. Add-on files in the DLC folder are read either way; to play without them, clear the DLC folder (✕). The Game of the Year edition (CUSA03173) always has it"),
                 () => S.Bool("dlc_enabled"), v =>
                 {
                     S.Set("dlc_enabled", v);
@@ -200,7 +201,7 @@ namespace BloodborneLauncher.Views
             var gameDir = GameEnvironment.GameDir(S);
             var dlcChosen = S.Str("dlc_dir");
             SetHint(_gameHint, string.IsNullOrEmpty(gameDir) ? L.T("Not chosen") : gameDir);
-            _resetDlc.IsEnabled = dlcChosen.Length > 0;
+            _resetDlc.IsEnabled = !S.Bool("dlc_ignore");
             RefreshSaves();
             _engineCard.IsVisible = Updater.EngineOutdated;
             RefreshSummary();
@@ -216,7 +217,7 @@ namespace BloodborneLauncher.Views
             try
             {
                 (status, dlc) = await Task.Run(() => (GameCheck.InspectWithFiles(gameDir),
-                    dlcChosen.Length > 0 ? Paths.Expand(dlcChosen) : GameEnvironment.FoundDlc(gameDir) ?? ""));
+                    S.Bool("dlc_ignore") ? "" : dlcChosen.Length > 0 ? Paths.Expand(dlcChosen) : GameEnvironment.FoundDlc(gameDir) ?? ""));
             }
             catch (Exception e)
             {
@@ -245,6 +246,7 @@ namespace BloodborneLauncher.Views
 
             SetHint(_dlcHint, dlc.Length > 0
                 ? chosen ? dlc : L.F($"Found next to the game: {dlc}")
+                : S.Bool("dlc_ignore") ? L.T("Cleared: no add-on files are read. Browse to use a folder again")
                 : L.T("Only with a base-game dump: the folder of your dumped add-ons, one folder each (The Old Hunters: SPEXPANSIONDLC03). ") +
                   L.T("Found on its own when it is beside the game folder. The Game of the Year edition (CUSA03173) has it already"));
 
@@ -346,6 +348,7 @@ namespace BloodborneLauncher.Views
             var path = PickFolder(L.T("DLC folder (your dumped add-ons, like SPEXPANSIONDLC03)"), GameEnvironment.DlcDir(S));
             if (path == null) return;
             S.Set("dlc_dir", path);
+            S.Set("dlc_ignore", false);
             Ws.SaveSoon();
             Ws.Log(L.T("DLC folder: ") + path, LogLevel.Step);
             Refresh();

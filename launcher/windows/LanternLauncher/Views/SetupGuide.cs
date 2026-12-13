@@ -737,6 +737,7 @@ namespace BloodborneLauncher.Views
             var path = PickFolder(L.T("Add-ons folder (holds SPEXPANSIONDLC03 or similar)"), Directory.GetParent(game)?.FullName ?? game);
             if (path == null) return;
             S.Set("dlc_dir", path);
+            S.Set("dlc_ignore", false);
             Ws.SaveSoon();
             Ws.Log(L.T("DLC folder: ") + path, LogLevel.Step);
             _ = CheckAsync();
