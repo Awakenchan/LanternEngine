@@ -702,6 +702,14 @@ int Main(std::vector<std::wstring> arguments) {
             live = Trim(answer).empty() ? "0" : Trim(answer);
         }
         live = live == "1" ? "1" : "0";
+        // bbport: dynamic resolution resizes the scene each few seconds: the live path's scene
+        // proxies, not the startup patch (vk_dynamic_resolution.h).
+        std::string dyn = Env("BB_DYN_RES", "");
+        if (dyn.empty()) dyn = SettingValue(config, "dynamic_resolution").value_or("0");
+        if (live == "0" && (dyn == "1" || dyn == "2")) {
+            live = "1";
+            Log("Dynamic resolution on: live resolution changes instead of the startup patch");
+        }
     }
     const auto size_text = [](Size s) { return std::to_string(s.w) + "x" + std::to_string(s.h); };
     if (live == "1") {

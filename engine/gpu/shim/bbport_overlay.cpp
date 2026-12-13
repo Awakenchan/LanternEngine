@@ -1817,6 +1817,39 @@ void OutputSection() {
             "Выключена: всё рисуется в разрешении пресета, смена — через перезапуск. Авто включает "
             "её на мощных дискретных видеокартах. Применяется после перезапуска игры."));
     }
+    if (const char* label = Item("Dynamic resolution", "Динамическое разрешение")) {
+        const char* modes[] = {BbSettings::MenuText("Off", "Выключено"), BbSettings::MenuText("On", "Включено"),
+                               BbSettings::MenuText("On, also over budget", "Включено, и сверх бюджета")};
+        const int mode = std::clamp(s.dynamic_resolution.load(), 0, 2);
+        if (ImGui::BeginCombo(label, modes[mode])) {
+            for (int i = 0; i < 3; ++i) {
+                if (ImGui::Selectable(modes[i], i == mode)) Store(s.dynamic_resolution, i, true);
+            }
+            ImGui::EndCombo();
+        }
+        Hint(BbSettings::MenuText(
+            "Effects are lowered first, then resolution: while the GPU cannot hold the frame-rate "
+            "target, the half-resolution effects (particles, smoke, glow) drop to 75% and 50% (never "
+            "under the console's size), then the scene size goes under the preset's (down to the "
+            "floor); with headroom the scene comes back first, the effects last. Needs DLSS, FSR 3.1 "
+            "or XeSS, a preset below Native and live resolution changes (selected at startup when "
+            "this is on: turning it on in a startup-patched session applies after a restart). "
+            "[dynres] lines in the log show each step.",
+            "Сначала снижаются эффекты, затем разрешение: пока видеокарта не держит целевую частоту "
+            "кадров, эффекты половинного разрешения (частицы, дым, свечение) снижаются до 75% и 50%, "
+            "затем размер сцены опускается ниже пресета (до нижней границы); при запасе сначала "
+            "возвращается сцена, затем эффекты. Нужны DLSS, FSR 3.1 или XeSS, пресет ниже Native и "
+            "смена разрешения на лету (выбирается при запуске, если включено)."));
+        if (s.dynamic_resolution.load() != 0) {
+            bool fx = s.dynamic_resolution_fx.load() != 0;
+            if (const char* fx_label = Item("Effects first", "Сначала эффекты")) {
+                if (ImGui::Checkbox(fx_label, &fx)) Store(s.dynamic_resolution_fx, fx ? 1 : 0, true);
+            }
+            if (const char* floor_label = Item("Dynamic resolution floor", "Нижняя граница")) {
+                Slider(floor_label, s.dynamic_resolution_floor, 0.25f, 0.95f, "%.2f");
+            }
+        }
+    }
 }
 
 void CameraSection() {

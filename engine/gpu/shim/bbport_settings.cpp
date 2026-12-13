@@ -433,6 +433,16 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.hdr_mode = mode < 0 ? HdrModeNative : mode;
     } else if (key == "live_resolution") {
         v.live_resolution = value == "auto" ? -1 : std::clamp(i, 0, 1);
+    } else if (key == "dynamic_resolution") { // bbport: vk_dynamic_resolution.h
+        v.dynamic_resolution = std::clamp(i, 0, 2);
+    } else if (key == "dynamic_resolution_floor") {
+        v.dynamic_resolution_floor = std::isfinite(f) && f >= 0.25f && f <= 0.95f ? f : 0.75f;
+    } else if (key == "dynamic_resolution_max_fps") {
+        v.dynamic_resolution_max_fps = std::clamp(i, 0, 1000);
+    } else if (key == "dynamic_resolution_up") {
+        v.dynamic_resolution_up = std::clamp(i < 1 ? 3 : i, 1, 32);
+    } else if (key == "dynamic_resolution_fx") {
+        v.dynamic_resolution_fx = value.empty() ? 1 : std::clamp(i, 0, 2);
     } else if (key == "cheat_vials") {
         v.cheat_vials = CheatValue(key, value);
     } else if (key == "cheat_bullets") {
@@ -1174,6 +1184,9 @@ void Load() {
         {"BB_DLSS_MIP_BIAS", "dlss_mip_bias"},   {"BB_FRAME_GEN_FRAMES", "frame_gen_frames"},
         {"BB_REFLEX", "reflex"},                   {"BB_RENDER_SCALE", "render_scale"},
         {"BB_MIP_BIAS", "mip_bias"},               {"BB_DLSS_JITTER_FADE", "dlss_jitter_fade"},
+        {"BB_DYN_RES", "dynamic_resolution"},      {"BB_DYN_RES_FLOOR", "dynamic_resolution_floor"},
+        {"BB_DYN_RES_MAX_FPS", "dynamic_resolution_max_fps"}, {"BB_DYN_RES_UP", "dynamic_resolution_up"},
+        {"BB_DYN_RES_FX", "dynamic_resolution_fx"},
     };
     for (const auto& [env, key] : env_keys) {
         if (const char* value = std::getenv(env)) {
@@ -1479,6 +1492,11 @@ KeyList CurrentKeys() {
                                                   : std::to_string(OutputWidth(v.output_res)) + "x" +
                                                         std::to_string(OutputHeight(v.output_res)));
     put("live_resolution", v.live_resolution < 0 ? "auto" : flag(v.live_resolution != 0));
+    put("dynamic_resolution", std::to_string(v.dynamic_resolution.load()));
+    put("dynamic_resolution_floor", fixed(v.dynamic_resolution_floor, 3));
+    put("dynamic_resolution_max_fps", std::to_string(v.dynamic_resolution_max_fps.load()));
+    put("dynamic_resolution_up", std::to_string(v.dynamic_resolution_up.load()));
+    put("dynamic_resolution_fx", std::to_string(v.dynamic_resolution_fx.load()));
     if (v.menu_x >= 0.0f && v.menu_y >= 0.0f) {
         put("menu_pos", fixed(v.menu_x, 4) + "," + fixed(v.menu_y, 4));
     }

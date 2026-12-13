@@ -9,6 +9,7 @@ gx-whole: tests/test_gx_whole.cpp
 cache-settings: tests/test_cache_settings.cpp
 gx-shader-store: tests/test_gx_shader_store.cpp gpu/shim/engine/gx_shader_store.h gpu/shim/lifter/container.h
 pipeline-manifest: tests/test_pipeline_manifest.cpp gpu/shadps4/video_core/renderer_vulkan/pipeline_manifest_rules.h
+dyn-res: tests/test_dyn_res.cpp gpu/shadps4/video_core/renderer_vulkan/dyn_res_rules.h gpu/shadps4/video_core/renderer_vulkan/scene_resolution.h
 saved-meta-memo: tests/test_saved_meta_memo.cpp gpu/shim/engine/saved_meta_memo.h
 pipeline-library: tests/test_pipeline_library.cpp gpu/shadps4/video_core/renderer_vulkan/pipeline_library_rules.h
 creation-lift: tests/test_creation_lift.cpp gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_creation_rules.h gpu/shadps4/video_core/amdgpu/regs_shader.h gpu/shadps4/video_core/amdgpu/resource.h gpu/shadps4/shader_recompiler/runtime_info.h

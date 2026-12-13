@@ -469,7 +469,8 @@ struct XessUpscaler::Impl {
             return false;
         }
         auto& lib = Lib();
-        const Key wanted{f.output.width, f.output.height, QualityFor(f.render_width, f.output.width),
+        const Key wanted{f.output.width, f.output.height,
+                         QualityFor(std::max(f.max_render_width, f.render_width), f.output.width),
                          IsFloatFormat(f.color.format), f.reactive.view != nullptr};
         if (!initialized || !(wanted == key)) {
             // XeSS may be initialized again on the same context once its earlier command buffers

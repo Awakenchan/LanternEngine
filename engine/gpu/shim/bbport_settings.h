@@ -322,6 +322,16 @@ struct Values {
     std::atomic<int> hdr_mode{HdrModeNative};
     std::atomic<int> hdr_output{HdrOutputOff};
     std::atomic<int> live_resolution{0};
+    /// bbport: dynamic resolution (vk_dynamic_resolution.h): 0 off, 1 on, 2 also when the CPU is
+    /// the longer side; the lowest share of the preset's size; the frame-rate cap it aims at
+    /// (0 none); headroom windows before a step up.
+    std::atomic<int> dynamic_resolution{0};
+    std::atomic<float> dynamic_resolution_floor{0.75f};
+    std::atomic<int> dynamic_resolution_max_fps{72};
+    std::atomic<int> dynamic_resolution_up{3};
+    /// Effects first (half-resolution targets at 75% / 50% before the scene steps): 0 off, 1 not
+    /// under the console's size, 2 any size.
+    std::atomic<int> dynamic_resolution_fx{1};
     std::atomic<const char*> fsr4_problem{nullptr};
     std::atomic<bool> fsr4_supported{false}, fsr411_supported{false}, dlss_supported{false},
         fsr_sdk_supported{false}, xess_supported{false};

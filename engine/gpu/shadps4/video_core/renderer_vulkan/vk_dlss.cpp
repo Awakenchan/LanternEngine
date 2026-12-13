@@ -538,9 +538,13 @@ struct DlssUpscaler::Impl {
             return false;
         }
         // bbport: a scene at the output size (a native scene) is DLAA, whatever the preset.
-        const bool native = f.render_width == f.output.width && f.render_height == f.output.height;
+        // Dynamic resolution: the feature is made for the preset's size and each frame's render
+        // size is its subrect, so a step keeps the history.
+        const u32 max_w = std::max(f.max_render_width, f.render_width);
+        const u32 max_h = std::max(f.max_render_height, f.render_height);
+        const bool native = max_w == f.output.width && max_h == f.output.height;
         const int quality = native ? int(Dlaa) : Quality(f.preset);
-        const Key wanted{f.render_width, f.render_height, f.output.width, f.output.height,
+        const Key wanted{max_w, max_h, f.output.width, f.output.height,
                          quality, IsFloatFormat(f.color.format),
                          DlssPreset(quality, turing_or_ampere),
                          BbSettings::Get().dlss_auto_exposure.load(std::memory_order_relaxed)};

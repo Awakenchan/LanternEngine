@@ -1,5 +1,50 @@
 # Temporal upscaling and frame generation — frame analysis and plan
 
+## Dynamic resolution (dynamic_resolution, fork feature/dyn-res)
+
+`dynamic_resolution=1` (`BB_DYN_RES=1`; launcher Graphics → Dynamic resolution; in-game menu)
+moves the live scene size below the preset's while the GPU cannot hold the frame-rate target and
+back up when there is headroom (`vk_dynamic_resolution.{h,cpp}`, called from
+`TemporalUpscaler::OnFrameStart`).
+
+- **Scene path.** The live path (see "Live resolution changes"): bb-start selects it when dynamic
+  resolution is on, as the startup patch fixes the scene size. A step resizes the scene proxies
+  (`SceneTargets::SetSize(size, true)`: native copies resolved, the old proxies released after the
+  open submission instead of a `Finish`; `BB_DYN_RES_FINISH=1` waits as a preset change does).
+  Viewports, FragCoord, guest compute and the game's own 1080p post follow as for any live size.
+- **Upscaler.** Its context and images keep the preset's size (`DynRes::Allocation`); each frame
+  passes its render size as a subrect: DLSS `Render.Subrect`, FSR 3.1 `renderSize` under
+  `maxRenderSize`, XeSS `input_width` within the preset's quality mode. History is kept (no reset).
+  The FSR 4 / AMD FSR SDK providers take exact-size inputs: dynamic resolution waits under them.
+- **Governor** (as the Resistance ports' `RSX_DYN_RES`): levels 1, 7/8, 3/4 ... of the preset, not
+  under `dynamic_resolution_floor` (0.75) nor a third of the output. Windows of 1.5 s; GPU time is
+  `gpu_busy_ns` (the meter, `LANTERN_METER=1`). Target: the game's cap, at most the refresh rate
+  (divided by frame generation's multiple) and `dynamic_resolution_max_fps` (72). Two bound windows
+  step down; `dynamic_resolution_up` (3) headroom windows step up; a step up undone within 15 s
+  doubles that (up to 32), back after 60 s without a step. Gaps over 250 ms (loading) skip a
+  window. `=2` also counts a GPU over its budget as bound when it is not busy most of the frame.
+  `[dynres]` lines in the log show each step.
+- **Effects first** (`dynamic_resolution_fx`, `BB_DYN_RES_FX`; default 1; as the Resistance 2/3
+  ports' `RSX_DYN_RES_FX`): effects are lowered first, then resolution. The ladder starts with
+  levels at the full scene where the game's half-resolution targets drop to 75% then 50% of their
+  size (`dyn_res_rules.h` `MakeLevels`, `EffectSize`); every scene level keeps them at 50%. Going
+  up, the scene recovers first and the effects last; the next effects level up is predicted at
+  1.15x the frame's GPU time. `SceneTargets::SetSizes(scene, effects, true)`: the 960x540-class
+  targets' proxies follow `effects / 2` instead of `scene / 2`, and a pass into one converts
+  FragCoord and scales its viewport by its own factor (`PassScene`: push constant `scene_size`,
+  `target_scale` in `BeginRenderingFull`), so the game's 1/960 UV offsets and full-screen passes
+  that sample them (normalised UVs) stay right. A switch resolves and re-creates proxies like a
+  live preset change (no garbled frame, no hold frames); the upscaler is not touched.
+  Covered: everything the live path proxies at half resolution — the 960x540 effects pass
+  (particles, smoke, transparencies with their half-resolution depth) and the post chain's
+  960x540 bloom / glare levels. Not covered: quarter-size (480x270) and smaller targets, the
+  YEBIS 784x662 chain (not proxied, already the console's size), the volumetric fog (guest
+  compute at full size), shadow maps (not scene-sized) and Lantern's own effects (they follow the
+  scene). The effects never go under the console's size (960x540 half targets) with `=1`, so at a
+  scene of 1920x1080 or less (4K Performance, 1440p Quality ...) the stage has nothing to lower and
+  the ladder is the scene's alone; `=2` lets them go to 50% of any scene; `=0` turns the stage off.
+  `[dynres] effects A% -> B%` lines show each effects step.
+
 ## Intel XeSS Super Resolution (upscaler=xess, 2026-11-01)
 
 `upscaler=xess` runs XeSS-SR from Intel's XeSS SDK 3.0.2 (`vk_xess.cpp`, Windows only) on the same

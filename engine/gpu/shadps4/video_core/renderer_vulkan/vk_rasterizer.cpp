@@ -9611,10 +9611,13 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                                     ? u32(cb_descs.size())
                                     : u32(std::bit_width(key.mrt_mask));
     // All attachments of a reduced pass share one proxy size (scene or half resolution).
-    std::optional<SceneResolution::Size> pass_size;
+    std::optional<SceneResolution::Size> pass_size, pass_scene;
     const auto same_size = [&](const VideoCore::Image& image, u32 level) {
         const auto proxy = scene_targets->ProxySize(image, level);
-        if (!pass_size) pass_size = proxy;
+        if (!pass_size) {
+            pass_size = proxy;
+            pass_scene = scene_targets->PassScene(image); // bbport: DynRes effect stage
+        }
         return *pass_size == proxy;
     };
     for (u32 cb = 0; cb < num_attachments; ++cb) {
@@ -9648,7 +9651,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
         std::printf("Scene pass: reduced %d %s\n", reduced, why.c_str());
     }
-    dc.push_data.scene_size = reduced ? SceneResolution::Pack(scene_targets->Size()) : 0;
+    dc.push_data.scene_size = reduced ? SceneResolution::Pack(pass_scene.value_or(scene_targets->Size())) : 0;
     if (BbStats::enabled) {
         BbStats::reduced_draws.fetch_add(reduced, std::memory_order_relaxed);
         BbStats::scene_draws.fetch_add(scene_started, std::memory_order_relaxed);
@@ -9869,8 +9872,9 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     }
 
     if (reduced) {
-        // Half-resolution passes keep the scene's factor (proxy / native = scene / 1920).
-        const auto size = scene_targets->Size();
+        // Half-resolution passes keep the scene's factor (proxy / native = scene / 1920), or the
+        // effect stage's (bbport: DynRes; PassScene).
+        const auto size = pass_scene.value_or(scene_targets->Size());
         const auto proxy = pass_size.value_or(size);
         state.width = proxy.width;
         state.height = proxy.height;
