@@ -33,6 +33,7 @@ namespace BloodborneLauncher.Views
         public static bool Capturing { get; private set; }
         private ControlDef? _padControl;
         private HashSet<string> _padHeld = new();
+        private string? _padFirst; // controller capture: the first button pressed, still held
         private string? _padState;
         private DateTime? _padSeen;
         private ControlDef? _target;
@@ -696,6 +697,7 @@ namespace BloodborneLauncher.Views
             _pendingModifier = null;
             _padInput = null;
             _padControl = null;
+            _padFirst = null;
             _padTimer.Stop();
         }
 
@@ -707,7 +709,7 @@ namespace BloodborneLauncher.Views
             _captureTitle.Text = L.F($"Controller button for {control.Label}");
             var live = !Ws.Game.Running && SdlPad.Available;
             _captureHelp.Text = live
-                ? L.T("Press the button on your controller, or pick one below. Esc cancels. A button another action uses swaps over.")
+                ? L.T("Press the button on your controller, or hold one and press another for a combination (Back + LB). Or pick one below. Esc cancels. A button another action uses swaps over.")
                 : Ws.Game.Running ? L.T("Pick a button below (pressing one works while the game is closed).")
                 : L.T("Pick a button below.");
             _captureBoxText.Text = live ? L.T("Waiting for a button…") : L.T("Controller input is not available right now");
@@ -729,7 +731,17 @@ namespace BloodborneLauncher.Views
             var held = SdlPad.Held();
             var pressed = held.Except(_padHeld).FirstOrDefault();
             _padHeld = held;
-            if (pressed != null) CommitPad(pressed);
+            // One button: kept when it is released. Another button pressed while it is held: the combination.
+            if (_padFirst == null)
+            {
+                if (pressed == null) return;
+                _padFirst = pressed;
+                _captureBoxText.Text = L.F($"{PadMap.Label(pressed)}: release it, or press another button for a combination");
+            }
+            else if (pressed != null && pressed != _padFirst)
+                CommitPad(_padFirst + "+" + pressed);
+            else if (!held.Contains(_padFirst))
+                CommitPad(_padFirst);
         }
 
         private void CommitPad(string button)

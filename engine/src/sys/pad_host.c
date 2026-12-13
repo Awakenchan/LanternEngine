@@ -47,7 +47,13 @@ typedef struct {
     int key_count, pad_count;
     SDL_Scancode keys[MAX_PER_INPUT];
     int pad[MAX_PER_INPUT];
+    // Button combinations ("back+leftshoulder"): the button held first, plus one, 0 for a single
+    // button. The entry counts only while it is held; its own button then stops counting alone.
+    int pad_hold[MAX_PER_INPUT];
 } Binding;
+
+#define PAD_BUTTON_SLOTS (RIGHT_PAD_TOUCH + 1)
+static unsigned char combo_taken[PAD_BUTTON_SLOTS];
 
 static Binding bindings[IN_COUNT];
 static int bindings_loaded;
@@ -277,9 +283,22 @@ static void bind_names(Binding *b, int keyboard, char *list, const char *input) 
             if (key == SDL_SCANCODE_UNKNOWN) printf("Runtime: controls: unknown key \"%s\" for %s\n", name, input);
             else if (b->key_count < MAX_PER_INPUT) b->keys[b->key_count++] = key;
         } else {
+            char *plus = strchr(name, '+');
+            int hold = -1;
+            if (plus) {
+                *plus = 0;
+                for (char *end = plus; end > name && end[-1] == ' ';) *--end = 0;
+                hold = gamepad_button_named(name);
+                name = plus + 1;
+                while (*name == ' ') ++name;
+            }
             int button = gamepad_button_named(name);
-            if (button < 0) printf("Runtime: controls: unknown gamepad button \"%s\" for %s\n", name, input);
-            else if (b->pad_count < MAX_PER_INPUT) b->pad[b->pad_count++] = button;
+            if (button < 0 || (plus && hold < 0))
+                printf("Runtime: controls: unknown gamepad button \"%s\" for %s\n", button < 0 ? name : "combination", input);
+            else if (b->pad_count < MAX_PER_INPUT) {
+                b->pad_hold[b->pad_count] = plus ? hold + 1 : 0;
+                b->pad[b->pad_count++] = button;
+            }
         }
     }
 }
@@ -426,16 +445,34 @@ static void apply_gyro(SDL_Gamepad *g, PadData *pad) {
     pad->right_y = offset_byte(pad->right_y, (invert_look_y ? -pitch : pitch) * k);
 }
 
+static int button_value(SDL_Gamepad *g, int b) {
+    return b >= LEFT_PAD_UP     ? track_button(b)
+           : b == LEFT_TRIGGER  ? trigger_byte(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER))
+           : b == RIGHT_TRIGGER ? trigger_byte(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER))
+           : SDL_GetGamepadButton(g, (SDL_GamepadButton)b) ? 255
+                                                             : 0;
+}
+
+// Buttons pressed as the second half of a held combination this frame: their single-button
+// bindings do not count (Back+LB does not also press what LB alone is bound to). The held button
+// keeps its own binding.
+static void update_combos(SDL_Gamepad *g) {
+    memset(combo_taken, 0, sizeof(combo_taken));
+    for (int input = 0; input < IN_COUNT; ++input)
+        for (int i = 0; i < bindings[input].pad_count; ++i) {
+            int hold = bindings[input].pad_hold[i] - 1, b = bindings[input].pad[i];
+            if (hold >= 0 && b < PAD_BUTTON_SLOTS && button_value(g, hold) > PRESSED && button_value(g, b) > PRESSED)
+                combo_taken[b] = 1;
+        }
+}
+
 static int gamepad_value(SDL_Gamepad *g, int input, int skip_menu_buttons) {
     int value = 0;
     for (int i = 0; i < bindings[input].pad_count; ++i) {
-        int b = bindings[input].pad[i];
+        int b = bindings[input].pad[i], hold = bindings[input].pad_hold[i] - 1;
         if (skip_menu_buttons && menu_owns(b)) continue;
-        int v = b >= LEFT_PAD_UP     ? track_button(b)
-                : b == LEFT_TRIGGER  ? trigger_byte(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER))
-                : b == RIGHT_TRIGGER ? trigger_byte(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER))
-                : SDL_GetGamepadButton(g, (SDL_GamepadButton)b) ? 255
-                                                                  : 0;
+        if (hold >= 0 ? button_value(g, hold) <= PRESSED : b < PAD_BUTTON_SLOTS && combo_taken[b]) continue;
+        int v = button_value(g, b);
         if (v > value) value = v;
     }
     return value;
@@ -510,6 +547,7 @@ static void read_gamepad(SDL_Gamepad *g, PadData *pad) {
     uint32_t menu_confirm = 0, menu_back = 0;
     int in_menu = 0, menu_down = 0, touch_right = 0;
     update_trackpads(g);
+    update_combos(g);
     if (bindings[IN_MENU_CONFIRM].pad_count || bindings[IN_MENU_BACK].pad_count) {
         in_menu = bbgpu_menu_buttons(&menu_confirm, &menu_back);
         menu_down = (gamepad_value(g, IN_MENU_CONFIRM, 0) > PRESSED ? 1 : 0) |
@@ -647,6 +685,7 @@ int sys_pad_button(uint32_t button, int right_side) {
     const Binding *b = &bindings[input];
     for (int i = 0; i < b->pad_count && found < 0; ++i) {
         int p = b->pad[i];
+        if (b->pad_hold[i]) continue; // a combination has no single button to show
         int present = p >= LEFT_PAD_UP        ? 0
                       : !gamepad              ? 1
                       : p == LEFT_TRIGGER     ? SDL_GamepadHasAxis(gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER)
@@ -655,7 +694,7 @@ int sys_pad_button(uint32_t button, int right_side) {
         if (present) found = p;
     }
     for (int i = 0; i < b->pad_count && found < 0; ++i)
-        if (b->pad[i] < LEFT_PAD_UP) found = b->pad[i];
+        if (b->pad[i] < LEFT_PAD_UP && !b->pad_hold[i]) found = b->pad[i];
     sys_pad_unlock();
     return found;
 }

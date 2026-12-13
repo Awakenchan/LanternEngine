@@ -93,8 +93,10 @@ namespace BloodborneLauncher.Core
         public static bool IsDefault(IniFile ini, string input) =>
             Get(ini, input).SequenceEqual(Split(Defaults[input]));
 
+        /// <summary>A button's name; a combination ("back+leftshoulder") as "Back + LB".</summary>
         public static string Label(string sdl) =>
-            Buttons.FirstOrDefault(b => b.Sdl.Equals(sdl, StringComparison.OrdinalIgnoreCase))?.Label ?? sdl;
+            string.Join(" + ", sdl.Split('+').Select(part =>
+                Buttons.FirstOrDefault(b => b.Sdl.Equals(part, StringComparison.OrdinalIgnoreCase))?.Label ?? part));
 
         /// <summary>Puts <paramref name="button"/> on <paramref name="input"/>; the input that had it gets this one's old button.</summary>
         public static void Assign(IniFile ini, string input, string button)
