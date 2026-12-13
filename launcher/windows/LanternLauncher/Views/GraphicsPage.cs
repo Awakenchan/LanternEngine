@@ -131,7 +131,8 @@ namespace BloodborneLauncher.Views
             Body.Children.Add(Text(L.T("Patches to the game, applied when it starts."), "Faint"));
             IniCombo(SymbolRegular.Cube24, L.T("Model detail"), null, Choices.ModelLod, "model_lod");
             IniCombo(SymbolRegular.Camera24, L.T("Follow camera"), L.T("Original keeps the game's camera distance, angle and follow speed at 60 FPS and above"), Choices.CameraTuning, "camera_tuning");
-            foreach (var effect in Choices.Effects)
+            // Skip intro videos is on the Play page only; Free camera and Debug menu are in Cheats › Debug.
+            foreach (var effect in Choices.Effects.Where(e => e.Key is not ("skip_intro" or "debug_camera" or "debug_menu")))
             {
                 var motionBlur = effect.Key == "effect_motion_blur";
                 IniToggle(EffectIcon(effect.Key), effect.Title, effect.Hint, effect.Key, changed: motionBlur ? UpdateUpscaler : null);

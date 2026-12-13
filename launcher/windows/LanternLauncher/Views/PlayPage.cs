@@ -110,7 +110,14 @@ namespace BloodborneLauncher.Views
                 Body.Children.Add(discord);
             }
 
-            // ==================== Game ====================
+            // ==================== Settings ====================
+            // Steam: the game as a non-Steam game (Core/SteamShortcut.cs).
+            Add(Card(SymbolRegular.Games24, L.T("Add to Steam"),
+                L.T("Bloodborne as a non-Steam game in your Steam library: Steam Input, the overlay and Big Picture work with it"),
+                SmallButton(L.T("Add to Steam"), SymbolRegular.Add24, (_, _) => AddToSteam()), out _));
+            // The same setting as Graphics › Game effects › Skip intro videos (one setting, two places).
+            IniToggle(SymbolRegular.FastForward24, L.T("Skip intro videos"), null, "skip_intro");
+
             Group(L.T("Game"));
             var gameCard = Card(SymbolRegular.Folder24, L.T("Game folder"), "", Row(
                 SmallButton(L.T("Setup guide"), SymbolRegular.Lightbulb24, (_, _) => SetupGuide.Open()),
@@ -119,21 +126,6 @@ namespace BloodborneLauncher.Views
             _gameIcon = gameCard.Icon;
             gameCard.ShowIcon = true;
             Add(gameCard);
-            ToggleRow(SymbolRegular.TextBulletListSquare24, L.T("Lantern menus in the game"),
-                L.T("The PC menus Lantern Engine adds to the game: the extra pages in System (PC graphics, controls, camera), the title ") +
-                L.T("screen's entries and the Altar of Despair's rebirth. Off: only the game's own menus, as on PS4; the launcher and the ") +
-                MenuKey.Text(L.T("overlay (Insert or L3 + R3) still change every setting. Takes effect at the next start"), Ini),
-                () => Ini.Get("pc_menus", "1") != "0", v => Ini.Set("pc_menus", v ? "1" : "0"));
-            ToggleRow(SymbolRegular.PersonEdit24, L.T("Hunter's Dream Mirror"),
-                L.T("The Dream's mirror opens the appearance editor (the unused \"Put on Disguise\"). Takes effect at the next start"),
-                () => Ini.Get("change_appearance", "0") != "0", v => Ini.Set("change_appearance", v ? "1" : "0"));
-            ToggleRow(SymbolRegular.ArrowCounterclockwise24, L.T("Rebirth at the Altar"),
-                L.T("The Altar of Despair offers Rebirth: your stats go back to your origin's, the Blood Echoes are refunded, and it can be undone. Takes effect at the next start"),
-                () => Ini.Get("rebirth", "0") != "0", v => Ini.Set("rebirth", v ? "1" : "0"));
-            ToggleRow(SymbolRegular.Video24, L.T("PC Camera Controls"),
-                L.T("Camera field of view, distance and height in the game's System menu. Takes effect at the next start"),
-                () => Ini.Get("camera_controls", "0") != "0", v => Ini.Set("camera_controls", v ? "1" : "0"));
-
             // The Old Hunters on base-game dumps: the folder of the dumped add-ons (BB_DLC_DIR).
             _resetDlc = IconButton(SymbolRegular.Dismiss24, L.T("No DLC folder"), (_, _) =>
             {
@@ -142,7 +134,12 @@ namespace BloodborneLauncher.Views
                 Ws.SaveSoon();
                 Refresh();
             });
-            ToggleRow(SymbolRegular.PuzzlePiece24, L.T("The Old Hunters (DLC)"),
+            Add(Card(SymbolRegular.FolderOpen24, L.T("DLC folder"), "", Row(
+                SmallButton(L.T("Browse"), SymbolRegular.FolderOpen24, (_, _) => ChooseDlc()),
+                IconButton(SymbolRegular.Open24, OpenTip, (_, _) => Paths.OpenFolder(GameEnvironment.DlcDir(S))),
+                _resetDlc), out _dlcHint));
+            PatchToggle(SymbolRegular.AppsAddIn24, L.T("Extra Messenger Skins"), Patches.MessengerSkinsName);
+            ToggleRow(SymbolRegular.AppsAddIn24, L.T("The Old Hunters (DLC)"),
                 L.T("On: The Old Hunters is unlocked even without its files. Add-on files in the DLC folder are read either way; to play without them, clear the DLC folder (✕). The Game of the Year edition (CUSA03173) always has it"),
                 () => S.Bool("dlc_enabled"), v =>
                 {
@@ -150,21 +147,43 @@ namespace BloodborneLauncher.Views
                     Ws.SaveSoon();
                     Refresh();
                 });
-            Add(Card(SymbolRegular.FolderOpen24, L.T("DLC folder"), "", Row(
-                SmallButton(L.T("Browse"), SymbolRegular.FolderOpen24, (_, _) => ChooseDlc()),
-                IconButton(SymbolRegular.Open24, OpenTip, (_, _) => Paths.OpenFolder(GameEnvironment.DlcDir(S))),
-                _resetDlc), out _dlcHint));
+            ToggleRow(SymbolRegular.PersonEdit24, L.T("Hunter's Dream Mirror"),
+                L.T("The Dream's mirror opens the appearance editor (the unused \"Put on Disguise\"). Takes effect at the next start"),
+                () => Ini.Get("change_appearance", "0") != "0", v => Ini.Set("change_appearance", v ? "1" : "0"));
+            ToggleRow(SymbolRegular.ArrowCounterclockwise24, L.T("Rebirth at the Altar"),
+                L.T("The Altar of Despair offers Rebirth: your stats go back to your origin's, the Blood Echoes are refunded, and it can be undone. Takes effect at the next start"),
+                () => Ini.Get("rebirth", "0") != "0", v => Ini.Set("rebirth", v ? "1" : "0"));
 
-            // Steam: the game as a non-Steam game (Core/SteamShortcut.cs).
-            Add(Card(SymbolRegular.Games24, L.T("Add to Steam"),
-                L.T("Bloodborne as a non-Steam game in your Steam library: Steam Input, the overlay and Big Picture work with it"),
-                SmallButton(L.T("Add to Steam"), SymbolRegular.Add24, (_, _) => AddToSteam()), out _));
+            Group(L.T("Language"));
+            ComboRow(SymbolRegular.Translate24, L.T("Game language"),
+                L.T("The game's own text and voices. System follows Windows' display language, English when it isn't one of these"),
+                Choices.GameLanguages.Prepend(new Choice(L.T("System"), "system")).ToArray(),
+                () => S.Str("language"), v => S.Set("language", v));
+            PatchToggle(SymbolRegular.Translate24, L.T("Unlock All Languages (Works Online)"), Patches.UnlockLanguages);
+            PatchToggle(SymbolRegular.Globe24, L.T("Unlock Game Region"), Patches.UnlockRegion);
 
-            Add(Card(SymbolRegular.Save24, L.T("Saves and profiles"), L.T("Who is playing, their backups, and importing saves"),
-                SmallButton(L.T("Manage"), SymbolRegular.FolderOpen24, (_, _) => MainWindow.Instance?.Show("saves")), out _savesHint));
+            Group(L.T("Lantern Menu"));
+            ToggleRow(SymbolRegular.TextBulletListSquare24, L.T("Lantern menus in the game"),
+                L.T("The PC menus Lantern Engine adds to the game: the extra pages in System (PC graphics, controls, camera), the title ") +
+                L.T("screen's entries and the Altar of Despair's rebirth. Off: only the game's own menus, as on PS4; the launcher and the ") +
+                MenuKey.Text(L.T("overlay (Insert or L3 + R3) still change every setting. Takes effect at the next start"), Ini),
+                () => Ini.Get("pc_menus", "1") != "0", v => Ini.Set("pc_menus", v ? "1" : "0"));
+            ComboRow(SymbolRegular.LocalLanguage24, L.T("Lantern menu language"),
+                MenuKey.Text(L.T("The port's settings menu (Insert or L3 + R3). System follows Windows' display language, English when it isn't one of these"), Ini),
+                Choices.MenuLanguages.Prepend(new Choice(L.T("System"), "system")).ToArray(),
+                () => S.Str("menu_language_mode") == "system" ? "system" : Ini.Get("menu_language", "en"),
+                v =>
+                {
+                    S.Set("menu_language_mode", v == "system" ? "system" : "");
+                    Ini.Set("menu_language", v == "system" ? Choices.SystemMenuLanguage() : v);
+                });
+            ToggleRow(SymbolRegular.Video24, L.T("Lantern PC Camera Controls in System menu"),
+                L.T("Camera field of view, distance and height in the game's System menu. Takes effect at the next start"),
+                () => Ini.Get("camera_controls", "0") != "0", v => Ini.Set("camera_controls", v ? "1" : "0"));
 
-            ComboRow(SymbolRegular.LocalLanguage24, L.T("In-game menu language"), MenuKey.Text(L.T("The port's settings menu (Insert or L3 + R3)"), Ini),
-                Choices.MenuLanguages, () => Ini.Get("menu_language", "en"), v => Ini.Set("menu_language", v));
+            // "Saves and profiles" is not shown (the Saves page is in the menu); its hint is still kept up to date.
+            Card(SymbolRegular.Save24, L.T("Saves and profiles"), L.T("Who is playing, their backups, and importing saves"),
+                SmallButton(L.T("Manage"), SymbolRegular.FolderOpen24, (_, _) => MainWindow.Instance?.Show("saves")), out _savesHint);
 
             _clock = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             _clock.Tick += (_, _) => UpdateRunning();

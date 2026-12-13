@@ -32,6 +32,13 @@ namespace BloodborneLauncher.Views
                 Message = L.T("Your engine doesn't apply cheats yet: they arrive with the next engine update. What you pick here is saved and starts working then."),
             };
             Body.Children.Add(_engine);
+            // The Online page's switch, here too: off also turns seamless co-op off, so cheats work at once.
+            ToggleRow(SymbolRegular.Globe24, L.T("Play online"), L.T("Off: the game stays offline, and seamless co-op is turned off too, so cheats work"),
+                () => Ini.Get("online_enabled") == "1", v =>
+                {
+                    Ini.Set("online_enabled", v ? "1" : "0");
+                    if (!v) Ini.Set("seamless_enabled", "0");
+                }, changed: OnShown);
             _online = new InfoBar
             {
                 IsClosable = false,
@@ -46,24 +53,38 @@ namespace BloodborneLauncher.Views
             Group(L.T("Items"));
             Cheat(SymbolRegular.Drop24, L.T("Blood Vials"), "cheat_vials", "cheat_vials_amount");
             Cheat(SymbolRegular.Flash24, L.T("Quicksilver Bullets"), "cheat_bullets", "cheat_bullets_amount");
-            IniToggle(SymbolRegular.Beaker24, L.T("Infinite consumables"),
+            IniToggle(SymbolRegular.Beaker24, L.T("Infinite consumables") + L.T(" (Engine)"),
                 L.T("Molotovs, throwing knives, pebbles, antidotes, papers and the like are not used up (not Blood Vials or Bullets, which are above, and not insight items)"),
                 "cheat_consumables");
 
             Group(L.T("Character"));
-            IniToggle(SymbolRegular.Run24, L.T("Infinite stamina"), L.T("Your stamina stays full"), "cheat_stamina");
-            IniToggle(SymbolRegular.EyeOff24, L.T("Stealth"), L.T("Enemies don't notice you and your steps make no noise"), "cheat_stealth");
-            IniToggle(SymbolRegular.Shield24, L.T("No weapon wear"), L.T("Equipped weapons are kept at full durability, so no repairs"), "cheat_no_durability");
-            ComboRow(SymbolRegular.Target24, L.T("Firearm range"), L.T("How far firearm bullets travel (pistols, rifles, blunderbuss, cannons)"),
+            // (Engine): the engine's cheats, live. (Patch): built-in patches, at the next start.
+            IniToggle(SymbolRegular.EyeOff24, L.T("Stealth") + L.T(" (Engine)"), L.T("Enemies don't notice you and your steps make no noise"), "cheat_stealth");
+            PatchToggle(SymbolRegular.EyeOff24, L.T("Player Invisible") + L.T(" (Patch)"), Patches.PlayerStealth);
+            PatchToggle(SymbolRegular.EyeOff24, L.T("Player Silent") + L.T(" (Patch)"), Patches.PlayerSilent);
+            PatchToggle(SymbolRegular.Heart24, L.T("Player No Dead") + L.T(" (Patch)"), Patches.PlayerNoDead);
+            PatchToggle(SymbolRegular.ArrowCounterclockwise24, L.T(Patches.NoRallyDecay) + L.T(" (Patch)"), Patches.NoRallyDecay);
+            IniToggle(SymbolRegular.Run24, L.T("Infinite stamina") + L.T(" (Engine)"), L.T("Your stamina stays full"), "cheat_stamina");
+            IniToggle(SymbolRegular.Shield24, L.T("No weapon wear") + L.T(" (Engine)"), L.T("Equipped weapons are kept at full durability, so no repairs"), "cheat_no_durability");
+            ComboRow(SymbolRegular.Target24, L.T("Firearm range") + L.T(" (Engine)"), L.T("How far firearm bullets travel (pistols, rifles, blunderbuss, cannons)"),
                 new[] { new Choice(L.T("Normal"), "off"), new Choice("150%", "150"), new Choice("200%", "200"), new Choice("300%", "300") },
                 () => Ini.Get("cheat_gun_range", "off"), v => Ini.Set("cheat_gun_range", v));
 
             Group(L.T("Blood Echoes"));
-            IniToggle(SymbolRegular.Heart24, L.T("Keep echoes on death"), L.T("Dying never drops your Blood Echoes, so there is nothing to pick back up"), "cheat_keep_echoes");
-            ComboRow(SymbolRegular.ArrowTrendingLines24, L.T("Echoes from kills"), L.T("Enemies already loaded give the new amount after you rest at a lamp or reload"),
+            IniToggle(SymbolRegular.Heart24, L.T("Keep echoes on death") + L.T(" (Engine)"), L.T("Dying never drops your Blood Echoes, so there is nothing to pick back up"), "cheat_keep_echoes");
+            ComboRow(SymbolRegular.ArrowTrendingLines24, L.T("Echoes from kills") + L.T(" (Engine)"), L.T("Enemies already loaded give the new amount after you rest at a lamp or reload"),
                 new[] { new Choice(L.T("Normal"), "1"), new Choice("x2", "2"), new Choice("x5", "5"), new Choice("x10", "10") },
                 () => Ini.Get("cheat_echo_multiplier", "1"), v => Ini.Set("cheat_echo_multiplier", v));
-            Add(Card(SymbolRegular.Add24, L.T("Add echoes or insight"), MenuKey.Text(L.T("In the in-game menu (Insert or L3 + R3): +1,000, +10,000, +100,000 echoes and +1 insight"), Ini), null, out _));
+            Add(Card(SymbolRegular.Add24, L.T("Add echoes or insight") + L.T(" (Engine)"), MenuKey.Text(L.T("In the in-game menu (Insert or L3 + R3): +1,000, +10,000, +100,000 echoes and +1 insight"), Ini), null, out _));
+
+            // Debug: the engine's debug menu and free camera (moved from Graphics), then Enemy Control.
+            Group(L.T("Debug"));
+            foreach (var key in new[] { "debug_menu", "debug_camera" })
+            {
+                var effect = Choices.Effects.First(e => e.Key == key);
+                IniToggle(key == "debug_menu" ? SymbolRegular.Bug24 : SymbolRegular.Camera24, effect.Title + L.T(" (Engine)"), effect.Hint, key);
+            }
+            PatchToggle(SymbolRegular.Target24, L.T(Patches.EnemyControl) + L.T(" (Patch)"), Patches.EnemyControl);
         }
 
         private void Cheat(SymbolRegular icon, string title, string key, string amountKey)
@@ -77,7 +98,7 @@ namespace BloodborneLauncher.Views
             };
             int Amount() => Math.Clamp(int.TryParse(Ini.Get(key, ""), out var n) && n > 0 ? n : S.Int(amountKey), 1, 99);
 
-            ComboRow(icon, title, null, Modes, Mode, v =>
+            ComboRow(icon, title + L.T(" (Engine)"), null, Modes, Mode, v =>
             {
                 Ini.Set(key, v == "custom" ? Amount().ToString(CultureInfo.InvariantCulture) : v);
                 ShowAmount(amount, v == "custom");

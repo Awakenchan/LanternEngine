@@ -15,6 +15,7 @@ namespace BloodborneLauncher.Views
             nameof(OnlinePage) => new OnlinePage(),
             nameof(SettingsPage) => new SettingsPage(),
             nameof(MorePage) => new MorePage(),
+            nameof(PatchesPage) => new PatchesPage(),
             nameof(ModsPage) => new ModsPage(),
             nameof(CheatsPage) => new CheatsPage(),
             nameof(SaveEditorPage) => new SaveEditorPage(),

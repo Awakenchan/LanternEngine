@@ -240,6 +240,24 @@
             new("Русский", "ru"),
         };
 
+        /// <summary>The menu language matching Windows' display language; English when it isn't offered.</summary>
+        public static string SystemMenuLanguage()
+        {
+            var culture = System.Globalization.CultureInfo.CurrentUICulture;
+            var name = culture.Name;
+            var two = culture.TwoLetterISOLanguageName;
+            if (two == "zh") return name.Contains("Hant") || name.EndsWith("-TW") || name.EndsWith("-HK") || name.EndsWith("-MO") ? "en" : "zh_CN";
+            if (two == "pt") return "pt_BR";
+            return MenuLanguages.Any(c => c.Value == two) ? two : "en";
+        }
+
+        /// <summary>The game language matching Windows' display language; English ("1") when the game doesn't have it.</summary>
+        public static string SystemGameLanguage() => System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName switch
+        {
+            "ru" => "8", "ja" => "0", "fr" => "2", "es" => "3", "de" => "4", "it" => "5", "pt" => "17",
+            _ => "1",
+        };
+
         public static readonly Choice[] PresentModes =
         {
             new(L.T("Mailbox"), "Mailbox", L.T("Low latency without tearing")),

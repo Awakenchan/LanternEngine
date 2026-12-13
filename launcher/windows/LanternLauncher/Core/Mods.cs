@@ -224,6 +224,83 @@ namespace BloodborneLauncher.Core
             return Discover(directory).Where(p => p.ChangesRegion && IsOn(p, profile)).ToList();
         }
 
+        // ---- Built-in patches shown as switches on other pages ----
+
+        public const string MessengerSkinsName = "Enable Extra Messenger Skins";
+        public const string UnlockLanguages = "Unlock All Languages (Works Online)";
+        public const string UnlockRegion = "Unlock Game Region";
+        public const string Lamp2Lamp = "Lamp2Lamp (warp between lamps)";
+        public const string Lamp2LampBosses = "Lamp2Lamp: warp to bosses";
+        public const string DisableRally = "Disable Rally (HP Regain)";
+        public const string SensitiveAnalog = "Sensitive Analog Input (easier to run)";
+        public const string Ds1Physics = "DS1-like physics";
+        public const string LowerPhysics = "Lower object/corpse physics";
+        public const string NoAutoCamera = "Disable Camera Auto Rotation via Movement";
+        public const string CameraDistance = "Increased camera distance";
+        public const string PlayerNoDead = "Player No Dead (Read note)";
+        public const string NoRallyDecay = "No Rally Decay";
+        public const string EnemyControl = "Enemy Control";
+        public const string PlayerStealth = "Player Stealth (Read note)";
+        public const string PlayerSilent = "Player Silent (Read note)";
+
+        /// <summary>The Patches page's groups of built-in patches, in their order (light grids apart).</summary>
+        public static readonly (string Group, string[] Names)[] Groups =
+        {
+            ("Fixes & system", new[] { "Bookmark and Capture outputs", "Disable HTTP Requests", "FMOD Crash Fix" }),
+            ("Display & performance", new[] { "Performance Patch (perf increase)", "Optimal 1080p", "50% Text scale" }),
+        };
+
+        /// <summary>Shown on the Mods page.</summary>
+        public static readonly string[] Gameplay = { Lamp2Lamp, Lamp2LampBosses, DisableRally, SensitiveAnalog, Ds1Physics, LowerPhysics };
+        public static readonly string[] Camera = { NoAutoCamera, CameraDistance };
+
+        /// <summary>Shown on the Cheats page.</summary>
+        public static readonly string[] CheatPatches = { PlayerStealth, PlayerSilent, PlayerNoDead, NoRallyDecay, EnemyControl };
+
+        /// <summary>The light grids, one at a time (Patches page dropdown): value, label, patch.</summary>
+        public static readonly (string Value, string Label, string Name)[] LightGrids =
+        {
+            ("800", "800p", "1280x800 Light Grid For SteamDeck (READ NOTES)"),
+            ("1080", "1080p", "1080p Light Grid (READ NOTES)"),
+            ("1440", "1440p", "1440p Light Grid (READ NOTES)"),
+            ("2160", "2160p", "4k Light Grid (READ NOTES)"),
+        };
+
+        /// <summary>Built-in patches with a fixed place (a group, the light grid, the Play page): not in "Your patches".</summary>
+        public static readonly HashSet<string> NotListed = new(
+            Groups.SelectMany(g => g.Names).Concat(Gameplay).Concat(Camera).Concat(CheatPatches).Concat(LightGrids.Select(g => g.Name))
+                .Concat(new[] { MessengerSkinsName, UnlockLanguages, UnlockRegion }), StringComparer.Ordinal);
+
+        public static Patch BuiltIn(string name) => new($"Bloodborne.xml/{name}", name, "Bloodborne.xml", "", "", false);
+
+        public static bool BuiltInOn(string name) => IsOn(BuiltIn(name), LoadProfile());
+
+        public static void SetBuiltIn(params (string Name, bool On)[] changes) =>
+            Save(changes.Select(c => (BuiltIn(c.Name), c.On)).ToList());
+
+        private static Dictionary<string, string>? _builtInNotes;
+
+        /// <summary>A built-in patch's note, from the package's Bloodborne.xml ("" when it has none).</summary>
+        public static string BuiltInNote(string name)
+        {
+            if (_builtInNotes == null)
+            {
+                var notes = new Dictionary<string, string>(StringComparer.Ordinal);
+                try
+                {
+                    var xml = XDocument.Load(Path.Combine(Paths.EngineDir, "patches", "Bloodborne.xml"));
+                    foreach (var meta in xml.Descendants("Metadata"))
+                        if ((string?)meta.Attribute("Name") is { Length: > 0 } n)
+                            notes[n] = ((string?)meta.Attribute("Note") ?? "").Replace("\\n", "\n");
+                }
+                catch
+                {
+                }
+                _builtInNotes = notes;
+            }
+            return _builtInNotes.TryGetValue(name, out var note) ? note : "";
+        }
+
         public static string ProfilePath => Path.Combine(Paths.DataDir, "patches.json");
 
         /// <summary>"1.09" is "01.09" (patch files write either; scripts/patches.py same_app_version).</summary>

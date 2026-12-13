@@ -71,7 +71,7 @@ namespace BloodborneLauncher
         private readonly List<RadioButton> _tabs = new(), _classic = new();
         private RadioButton _savesItem = null!, _classicSaves = null!;
         private RadioButton _playItem = null!, _controlsItem = null!, _onlineItem = null!, _settingsItem = null!, _moreItem = null!;
-        private RadioButton _classicPlay = null!, _classicControls = null!, _classicMods = null!, _classicOnline = null!,
+        private RadioButton _classicPlay = null!, _classicControls = null!, _classicMods = null!, _classicPatches = null!, _classicOnline = null!,
             _classicSettings = null!, _classicSettingsBottom = null!, _classicEngine = null!, _classicOutput = null!;
         private RadioButton? _classicCheats; // only when the engine applies cheats
         private bool _sidebarNav; // the sidebar shown instead of the tabs (Classic, or Settings › Navigation)
@@ -589,7 +589,8 @@ namespace BloodborneLauncher
             Item(SymbolRegular.Desktop24, L.T("Display"), typeof(DisplayPage));
             Item(SymbolRegular.Sparkle24, L.T("Graphics"), typeof(GraphicsPage));
             Header(L.T("WORKSHOP"), new Thickness(18, 18, 0, 6));
-            _classicMods = Item(SymbolRegular.PuzzlePiece24, L.T("Mods & patches"), typeof(ModsPage));
+            _classicPatches = Item(SymbolRegular.Toolbox24, L.T("Patches"), typeof(PatchesPage));
+            _classicMods = Item(SymbolRegular.PuzzlePiece24, L.T("Mods"), typeof(ModsPage));
             // Cheats beside Mods & patches, once the engine applies them (as More's Cheats tab).
             if (CheatsPage.Supported)
                 _classicCheats = Item(SymbolRegular.Beaker24, L.T("Cheats"), typeof(CheatsPage));
@@ -729,7 +730,7 @@ namespace BloodborneLauncher
             if (current == null) return;
             var page = _pages[current.GetType()] = Pages.Create(current.GetType());
             _pageHost.Content = page;
-            page.OnShown();
+            page.Shown();
         }
 
         /// <summary>The game ended with an error by itself: what happened, safe mode, a report to copy.</summary>
@@ -1128,7 +1129,7 @@ namespace BloodborneLauncher
             if (item.Tag is not Type pageType) return;
             var page = PageOf(pageType);
             if (!ReferenceEquals(_pageHost.Content, page)) _pageHost.Content = page;
-            page.OnShown();
+            page.Shown();
             var name = ItemName(item);
             _titlePage.Text = string.IsNullOrEmpty(name) ? "" : $" — {name}";
         }
@@ -1162,7 +1163,7 @@ namespace BloodborneLauncher
                 shown = ((MorePage)more).ShownPage ?? typeof(PlayPage);
             // More holds Mods, Cheats, Engine and Log pages of its own: the ones of the navigation
             // left are dropped, so the other makes its own with the settings as they are now.
-            foreach (var type in new[] { typeof(MorePage), typeof(ModsPage), typeof(CheatsPage), typeof(EnginePage), typeof(OutputPage) })
+            foreach (var type in new[] { typeof(MorePage), typeof(PatchesPage), typeof(ModsPage), typeof(CheatsPage), typeof(EnginePage), typeof(OutputPage) })
                 _pages.Remove(type);
             _searchPagesReady = null; // made again for the search when its box is next focused
             var target = (sidebar ? _classic : _tabs).LastOrDefault(i => Equals(i.Tag, shown));
@@ -1175,7 +1176,7 @@ namespace BloodborneLauncher
                 return;
             }
             // A page of More's (Mods, Cheats, Engine, Log) back on the tabs: More, at that section.
-            var key = shown == typeof(ModsPage) ? "mods" : shown == typeof(CheatsPage) ? "cheats"
+            var key = shown == typeof(PatchesPage) ? "patches" : shown == typeof(ModsPage) ? "mods" : shown == typeof(CheatsPage) ? "cheats"
                 : shown == typeof(EnginePage) ? "engine" : shown == typeof(OutputPage) ? "output" : null;
             if (key != null) Show(key);
             else (sidebar ? _classicPlay : _playItem).IsChecked = true;
@@ -1204,6 +1205,7 @@ namespace BloodborneLauncher
                     "output" => _classicOutput,
                     "online" => _classicOnline,
                     "advanced" => _classicSettings,
+                    "patches" => _classicPatches,
                     "mods" => _classicMods,
                     "cheats" when _classicCheats != null => _classicCheats,
                     "engine" => _classicEngine,
@@ -1215,7 +1217,7 @@ namespace BloodborneLauncher
                     "saves" => _savesItem,
                     "online" => _onlineItem,
                     "advanced" => _settingsItem,
-                    "output" or "mods" or "engine" => _moreItem,
+                    "output" or "patches" or "mods" or "engine" => _moreItem,
                     "cheats" when CheatsPage.Supported => _moreItem,
                     "controls" => _controlsItem,
                     _ => _playItem,

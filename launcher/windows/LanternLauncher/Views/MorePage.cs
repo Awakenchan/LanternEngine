@@ -12,6 +12,7 @@ namespace BloodborneLauncher.Views
         // Cheats only once the engine applies them.
         private static readonly (string Key, string Label, Type Page)[] Sections = new (string, string, Type)[]
         {
+            ("patches", L.T("Patches"), typeof(PatchesPage)),
             ("mods", L.T("Mods"), typeof(ModsPage)),
             ("cheats", L.T("Cheats"), typeof(CheatsPage)),
             ("saves-editor", L.T("Save editor"), typeof(SaveEditorPage)),
@@ -78,13 +79,13 @@ namespace BloodborneLauncher.Views
             var page = PageOf(Sections[index].Page);
             if (_current != index) _frame.Content = page;
             _current = index;
-            page.OnShown();
+            page.Shown();
         }
 
         public override void OnShown()
         {
             if (_current >= 0 && _pages.TryGetValue(Sections[_current].Page, out var page))
-                page.OnShown();
+                page.Shown();
         }
     }
 }

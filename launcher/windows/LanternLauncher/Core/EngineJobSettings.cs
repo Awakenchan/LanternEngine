@@ -33,6 +33,9 @@ namespace BloodborneLauncher.Core
             ini.Set("launcher_label", Updater.CurrentLabel);
             ini.Set("launcher_number_group", GroupSeparatorCodes(CultureInfo.CurrentCulture));
             ini.Set("launcher_language", L.Language);
+            // In-game menu language "System": Windows' display language, worked out again at every write.
+            if (s.Str("menu_language_mode") == "system")
+                ini.Set("menu_language", Choices.SystemMenuLanguage());
             var game = GameEnvironment.GameDir(s);
             var sound = s.Str("trophy_sound_file");
             ini.Set("trophy_icons", OneLine(Prepared(ref _icons, game, () => TrophyIcons.RgbaFolder(game), ready)));

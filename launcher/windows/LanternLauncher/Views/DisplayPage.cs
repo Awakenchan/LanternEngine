@@ -258,10 +258,8 @@ namespace BloodborneLauncher.Views
             ComboRow(SymbolRegular.Color24, L.T("UI colour"), L.T("Native source only: Vivid shows the HUD and menus with the colours a wide-gamut monitor gives SDR; Exact keeps sRGB's"),
                 Choices.HdrUiColor, () => Ini.Get("hdr_ui_color", "1"), v => Ini.Set("hdr_ui_color", v), hdrMore);
 
-            Group(L.T("Language"));
-            ComboRow(SymbolRegular.LocalLanguage24, L.T("In-game menu language"), MenuKey.Text(L.T("The port's settings menu (Insert or L3 + R3)"), Ini),
-                Choices.MenuLanguages, () => Ini.Get("menu_language", "en"), v => Ini.Set("menu_language", v));
-            SettingCombo(SymbolRegular.Translate24, L.T("Game language"), L.T("The game's own text and voices"), Choices.GameLanguages, "language");
+            // The language settings are on the Play page.
+            Group(L.T("In-game menu"));
             SettingCombo(SymbolRegular.Keyboard24, L.T("In-game menu shortcut"),
                 L.T("What opens the port's settings menu while playing. Applied on the next launch"), MenuKey.Choices(Choices.OverlayKeys, Ini), "overlay_keys");
         }

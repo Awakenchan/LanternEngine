@@ -160,7 +160,7 @@ namespace BloodborneLauncher.Core
                 ["BB_MODS_ENABLED"] = s.Bool("mods_enabled") ? "1" : "0",
                 ["BB_PATCHES_DIR"] = PatchesDir(s),
                 ["BB_PATCHES_CONFIG"] = Path.Combine(Paths.DataDir, "patches.json"),
-                ["BB_LANGUAGE"] = s.Str("language"),
+                ["BB_LANGUAGE"] = s.Str("language") == "system" ? Choices.SystemGameLanguage() : s.Str("language"),
                 ["BB_FPS"] = customFps ? "uncap" : fps,
                 ["BB_FPS_LIMIT"] = customFps ? CustomFps(s).ToString(System.Globalization.CultureInfo.InvariantCulture) : fps == "uncap" ? "0" : fps,
                 ["BB_VBLANK_HZ"] = fps switch { "90" => "90", "30" or "60" => "60", _ => "0" },

@@ -12,6 +12,8 @@ namespace BloodborneLauncher.Views
     public enum SymbolRegular
     {
         Add24 = 0xF10A,
+        AppsAddIn24 = 0xF137,
+        Toolbox24 = 0xF82F,
         Alert24 = 0xF115,
         ArrowBidirectionalLeftRight24 = 0xF02A2,
         ArrowBidirectionalUpDown24 = 0xE085,
@@ -182,6 +184,7 @@ namespace BloodborneLauncher.Views
         private static readonly Dictionary<SymbolRegular, int> FilledCodes = new()
         {
         [SymbolRegular.Password24] = 0xF5A8,
+        [SymbolRegular.Toolbox24] = 0xF848,
         [SymbolRegular.PeopleTeam24] = 0xF5C3,
         [SymbolRegular.PlugConnected24] = 0xE9AC,
         [SymbolRegular.Tag24] = 0xF795,

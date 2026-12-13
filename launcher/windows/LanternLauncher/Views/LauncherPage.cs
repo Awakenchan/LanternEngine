@@ -400,6 +400,16 @@ namespace BloodborneLauncher.Views
         /// <summary>Called each time the page is shown; refresh anything read from disk.</summary>
         public virtual void OnShown() { }
 
+        // Switches read their setting again each time the page is shown: a setting offered on two pages
+        // (Skip intro videos, Play online) shows the same state on both.
+        private readonly List<Action> _resync = new();
+
+        public void Shown()
+        {
+            foreach (var resync in _resync) resync();
+            OnShown();
+        }
+
         /// <summary>Whether the page is on screen now (pages are kept while another one shows).</summary>
         protected bool IsShown => TopLevel.GetTopLevel(this) != null && IsEffectivelyVisible;
 
@@ -671,6 +681,7 @@ namespace BloodborneLauncher.Views
             Panel? into = null, Action? changed = null)
         {
             var toggle = new ToggleSwitch { IsChecked = get(), VerticalAlignment = VerticalAlignment.Center };
+            _resync.Add(() => toggle.IsChecked = get());
             toggle.Click += (_, _) =>
             {
                 set(toggle.IsChecked == true);
@@ -679,6 +690,26 @@ namespace BloodborneLauncher.Views
             };
             Add(Card(icon, title, hint, toggle, out _), into);
             return toggle;
+        }
+
+        /// <summary>A switch for one built-in patch (patches.json), titled as given, with the patch's own note.</summary>
+        protected ToggleSwitch PatchToggle(SymbolRegular icon, string title, string patchName, Panel? into = null)
+        {
+            var note = Patches.BuiltInNote(patchName);
+            var hint = (note.Length > 0 ? L.T(note) + " " : "") + L.T("Takes effect at the next start");
+            return ToggleRow(icon, title, hint, () => Patches.BuiltInOn(patchName), v => SavePatches((patchName, v)), into);
+        }
+
+        protected static void SavePatches(params (string Name, bool On)[] changes)
+        {
+            try
+            {
+                Patches.SetBuiltIn(changes);
+            }
+            catch (Exception e)
+            {
+                Ws.Log(L.T("Could not save patches.json: ") + e.Message, LogLevel.Bad);
+            }
         }
 
         protected ToggleSwitch SettingToggle(SymbolRegular icon, string title, string? hint, string key, Panel? into = null, Action? changed = null) =>
