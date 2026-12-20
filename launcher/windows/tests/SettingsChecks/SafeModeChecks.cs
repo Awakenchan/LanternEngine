@@ -92,7 +92,7 @@ static class SafeModeChecks
     {
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
         {
-            var path = Path.Combine(dir.FullName, "launcher", "LanternLauncher", "Core", "GameEnvironment.cs");
+            var path = Path.Combine(dir.FullName, "launcher", "windows", "LanternLauncher", "Core", "GameEnvironment.cs");
             if (File.Exists(path)) return path;
         }
         throw new FileNotFoundException("GameEnvironment.cs");
