@@ -13,7 +13,8 @@
   ],
   "start": {
     "program": ["engine/out/bb-start.exe", "engine/out/bb-start"],
-    "args": ["--game-dir", "{input:game}"]
+    "args": ["--game-dir", "{input:game}"],
+    "opens": "game"
   },
   "config": [
     {
@@ -101,5 +102,16 @@
   "actions": [
     { "id": "saves", "label": "Saves", "help": "Your Bloodborne saves.", "open": "saves" },
     { "id": "logs", "label": "Logs", "help": "One log per session. Attach the newest to a bug report.", "open": "logs" }
-  ]
+  ],
+  "system": {
+    "windows": { "version": "10" },
+    "linux": { "glibc": "2.38", "graphics": { "vulkan": "1.3" } },
+    "minimum": {
+      "os": "Windows 10 or 11, or Linux (Ubuntu 24.04 or newer, Arch, Fedora, SteamOS, Bazzite and similar)",
+      "cpu": "AVX, POPCNT and SSE4.2",
+      "gpu": "A Vulkan graphics card with a current driver. Players run it on NVIDIA GTX 10 series and newer, and AMD RX 400 series and newer.",
+      "ram": "About 6 GB of memory (RAM plus page file), about 10 GB above 1080p"
+    },
+    "recommended": { "ram": "16 GB of RAM is comfortable" }
+  }
 }
