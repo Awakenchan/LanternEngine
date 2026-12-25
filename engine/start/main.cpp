@@ -356,6 +356,19 @@ void WaitForPreviousStart() {
     CloseHandle(process);
 }
 
+// Started by RecompLauncher (RECOMPLAUNCHER=1), nothing keeps the output: each session's log goes to
+// logs\<time>.log in the data folder, as packaging/linux/bb-start keeps it on Linux.
+void SessionLogForRecompLauncher() {
+    if (Env("RECOMPLAUNCHER", "") != "1" || !Env("BB_LOG_FILE", "").empty()) return;
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    char name[32];
+    std::snprintf(name, sizeof name, "%04u%02u%02u_%02u%02u%02u.log", now.wYear, now.wMonth, now.wDay, now.wHour,
+                  now.wMinute, now.wSecond);
+    const fs::path data = Path(Env("BB_DATA_DIR", Utf8(Locate().package)));
+    SetEnv("BB_LOG_FILE", Utf8(data / "logs" / name));
+}
+
 void ApplyPackageSwitches(const fs::path& package) {
     UnsetEnv("LANTERN_PACKAGE_SWITCHES");
     const fs::path file = package / Path(kPackageSwitchesFile);
@@ -430,6 +443,23 @@ int Main(std::vector<std::wstring> arguments) {
             if (current == ReadSettings(shipped) && current != ReadSettings(old)) {
                 fs::copy_file(old, ini, fs::copy_options::overwrite_existing, ec);
                 if (!ec) Log("Settings: lantern.ini restored from bbport.ini (an update had put the shipped settings in it)");
+            }
+        }
+        // RecompLauncher (RECOMPLAUNCHER=1) may write the settings shown on its game page into a new
+        // lantern.ini before the first start: the shipped settings it left out are added to it.
+        if (Env("RECOMPLAUNCHER", "") == "1" && fs::is_regular_file(ini, ec) && fs::is_regular_file(shipped, ec)) {
+            const auto current = ReadSettings(ini);
+            std::string missing;
+            for (const std::string& line : Split(ReadText(shipped), '\n')) {
+                const std::string text = Trim(line);
+                const auto equals = text.find('=');
+                if (text.empty() || text[0] == '#' || text[0] == ';' || equals == std::string::npos) continue;
+                if (!current.count(Trim(text.substr(0, equals)))) missing += text + "\n";
+            }
+            if (!missing.empty()) {
+                const std::string old = ReadText(ini);
+                std::ofstream(ini, std::ios::binary | std::ios::app) << (old.empty() || old.back() == '\n' ? "" : "\n") << missing;
+                Log("Settings: the shipped settings missing from lantern.ini were added");
             }
         }
     }
@@ -823,6 +853,7 @@ int Main(std::vector<std::wstring> arguments) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    start::SessionLogForRecompLauncher();
     start::InitLog();
     std::vector<std::wstring> arguments(argv + 1, argv + argc);
     try {
