@@ -399,6 +399,8 @@ if [[ ${1:-} == --test ]]; then
     out/content-test
     "$CC" "${no_dialog[@]}" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc -DLANTERN_SWITCH_C_STUB tests/test_sys_rtc.c "${sys_plain[@]}" out/libatrac9.a -lm "${libraries[@]}" "${test_link[@]}" -o out/sys-rtc-test
     out/sys-rtc-test
+    "$CC" "${no_dialog[@]}" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc -DLANTERN_SWITCH_C_STUB tests/test_sys_trophy.c "${sys_plain[@]}" out/libatrac9.a -lm "${libraries[@]}" "${test_link[@]}" -o out/sys-trophy-test
+    out/sys-trophy-test
     sys_objects save "${sys_flags[@]}" -DLANTERN_SAVE_TEST_HOOKS
     mapfile -t sys_save < <(sys_list save)
     "$CC" "${no_dialog[@]}" "${cstd[@]}" -DLANTERN_SWITCH_C_STUB -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc tests/test_sys_mutex.c "${sys_plain[@]}" out/libatrac9.a -lm "${libraries[@]}" "${test_link[@]}" -o out/sys-mutex-test
