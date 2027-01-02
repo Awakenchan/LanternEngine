@@ -43,15 +43,30 @@ bool Matches(const std::uint8_t* image, std::size_t size, std::size_t at, std::s
     return at <= size && bytes.size() <= size - at && std::memcmp(image + at, bytes.data(), bytes.size()) == 0;
 }
 
-GUEST_ABI std::int64_t ReturnHeld(std::uint64_t, std::uint64_t* saved) noexcept {
-    const std::uint64_t job = saved[5];
+std::uint8_t* g_job_original = nullptr;
+
+bool GiveBack(std::uint64_t job) {
     std::uint64_t held = 0, pool = 0;
-    if (!Read(job + kHeld, &held) || !held || !Read(g_pool_slot, &pool) || !pool) return 0;
+    if (!Read(job + kHeld, &held) || !held || !Read(g_pool_slot, &pool) || !pool) return false;
     Call(g_release, pool, held);
     *reinterpret_cast<std::uint64_t*>(job + kHeld) = 0;
     const int n = g_returned.fetch_add(1);
     if (n < 4 || (n & (n + 1)) == 0)
         host_log("Job slots: a Havok job left its thread-memory slot taken; returned to the pool (%d so far)", n + 1);
+    return true;
+}
+
+GUEST_ABI std::int64_t RunJob(std::uint64_t, std::uint64_t* saved) noexcept {
+    const std::uint64_t job = saved[Saved::kRdi];
+    GiveBack(job);
+    const std::int64_t result = Call(reinterpret_cast<std::uint64_t>(g_job_original), job);
+    if (static_cast<std::uint32_t>(result) != 0) GiveBack(job);
+    saved[Saved::kResult] = static_cast<std::uint64_t>(result);
+    return 1;
+}
+
+GUEST_ABI std::int64_t ReturnHeld(std::uint64_t, std::uint64_t* saved) noexcept {
+    GiveBack(saved[Saved::kRdi]);
     return 0;
 }
 }
@@ -69,8 +84,9 @@ bool Install(std::uint8_t* image, std::size_t size) {
         return false;
     }
     Hook hooks[2];
-    if (!Prepare(hooks[0], image, size, kJob, SiteKind::Entry, kJobEntry, ReturnHeld) ||
-        !Prepare(hooks[1], image, size, kDestroy, SiteKind::Entry, kDestroyEntry, ReturnHeld)) {
+    if (!Prepare(hooks[0], image, size, kJob, SiteKind::Entry, kJobEntry, RunJob) ||
+        !Prepare(hooks[1], image, size, kDestroy, SiteKind::Entry, kDestroyEntry, ReturnHeld) ||
+        !(g_job_original = OriginalStub(hooks[0]))) {
         for (auto& h : hooks) Discard(h);
         host_log("Job slots off: the Havok job differs from 1.09");
         return false;
@@ -78,10 +94,14 @@ bool Install(std::uint8_t* image, std::size_t size) {
     g_pool_slot = reinterpret_cast<std::uint64_t>(image + kPoolSlot);
     g_release = reinterpret_cast<std::uint64_t>(image + kRelease);
     if (const WriteResult result = Commit(hooks); result != WriteResult::Applied) {
+        if (result == WriteResult::NotApplied) {
+            FreeStub(g_job_original);
+            g_job_original = nullptr;
+        }
         host_log("Job slots off: the Havok job could not be written (%s)", Describe(result));
         return false;
     }
-    host_log("Job slots: a Havok job that retries or ends returns its thread-memory slot (cutscene freezes)");
+    host_log("Job slots: a Havok job that fails or ends returns its thread-memory slot at once (cutscene freezes)");
     return true;
 }
 }
