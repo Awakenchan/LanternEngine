@@ -51,3 +51,5 @@ drop Lantern::Switches::(Get|Load)\(\)\.frame_stats
 drop "lantern_switches\.h"
 drop SavedMetaMemo::
 drop saved_meta_memo\.h
+drop FetchGuard::
+drop engine/fetch_guard\.h

@@ -13,6 +13,7 @@
 #include <string>
 #include <unordered_set>
 
+#include "engine/fetch_guard.h"
 #include "engine/gx_records.h"
 #include "engine/proof_box.h"
 #include "lantern_switches.h"
@@ -1539,6 +1540,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     sel.fetch_shader = std::nullopt;
 
     Shader::Backend::Bindings binding{};
+    BbEngine::FetchGuard::Refusal fetch_refused{};
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
         const auto stage_in_idx = static_cast<u32>(stage_in);
         const auto stage_out_idx = static_cast<u32>(stage_out);
@@ -1560,6 +1562,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
         std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx], fetch_shader_,
                  key.stage_hashes[stage_out_idx]) =
             GetProgram(sel, stage_in, stage_out, params, binding);
+        if (BbEngine::FetchGuard::Refused(sel.infos[stage_out_idx], sel.worker != nullptr, fetch_refused, params.hash, stage_in, regs)) return false;
         if (fetch_shader_) {
             sel.fetch_shader = fetch_shader_;
         }
@@ -1638,6 +1641,7 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
         LOG_WARNING(Render_Vulkan, "unimplemented shader stage {}", (u32)regs.stage_enable.raw);
         return false;
     }
+    if (BbEngine::FetchGuard::Any(fetch_refused)) return false;
 
     const auto* vs_info = sel.infos[static_cast<u32>(SwStage::Vertex)];
     if (vs_info && sel.fetch_shader && !instance.IsVertexInputDynamicState()) {
@@ -1821,12 +1825,17 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         adopted = it_pgm != program_cache.end();
     }
     if (it_pgm == program_cache.end()) {
-        BbEngine::GxShaderStore::NoteTranslated(static_cast<u32>(hw_stage), params.hash, params.Base());
         auto new_program = std::make_unique<Program>(hw_stage, sw_stage, params);
+        BbEngine::FetchGuard::Parsed fetch;
+        if (BbEngine::FetchGuard::SkipNew(new_program->info, hw_stage, params.code, fetch)) return {};
+        BbEngine::GxShaderStore::NoteTranslated(static_cast<u32>(hw_stage), params.hash, params.Base());
         auto start = binding;
+        const auto* const outer_fetch_override = Shader::Gcn::fetch_override;
+        if (fetch) Shader::Gcn::fetch_override = &*fetch;
         const auto module =
             CompileModule(new_program->info, runtime_info, params.code, 0, binding);
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
+        Shader::Gcn::fetch_override = outer_fetch_override;
         const auto perm_hash = HashCombine(params.hash, 0);
 
         RegisterShaderMeta(new_program->info, spec.fetch_shader_data, spec, perm_hash, 0);
@@ -1858,6 +1867,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     }
     if (!info.from_container && Shader::Native::CaptureEnabled()) Shader::Native::Capture(info, runtime_info, params.code, profile);
     auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
+    if (BbEngine::FetchGuard::SkipKnown(info, spec.fetch_shader_data)) return {};
 
     size_t perm_idx = program->modules.size();
     u64 perm_hash = HashCombine(params.hash, perm_idx);
@@ -1878,7 +1888,10 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         perm_idx = SavedPermutationIndex(program->modules, params.hash, spec);
         perm_hash = HashCombine(params.hash, perm_idx);
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
+        const auto* const outer_fetch_override = Shader::Gcn::fetch_override;
+        if (spec.fetch_shader_data) Shader::Gcn::fetch_override = &*spec.fetch_shader_data;
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding, &info);
+        Shader::Gcn::fetch_override = outer_fetch_override;
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
         std::unique_lock lk{programs_mutex};

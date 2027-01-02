@@ -35,6 +35,20 @@ void TestLoads() {
     Check(!F::LoadFits(127), "a decoded scalar destination of 127 is refused, not written past the table");
 }
 
+void TestCalls() {
+    Check(F::CallFits(0), "a fetch shader called through s[0:1] fits the user registers");
+    Check(F::CallFits(14), "a fetch shader called through s[14:15] fits");
+    Check(!F::CallFits(15), "s[15:16] reaches past the 16 user registers and is refused");
+    Check(!F::CallFits(103), "a call through a register past the user data is refused");
+}
+
+void TestDraws() {
+    Check(F::ForCall(false, false) == F::Draw::Translate, "a vertex shader that calls no fetch shader is translated");
+    Check(F::ForCall(true, true) == F::Draw::Translate, "a vertex shader whose fetch shader parses is translated");
+    Check(F::ForCall(true, false) == F::Draw::Skip,
+          "a vertex shader whose fetch shader was refused (3f80008c b7520000 457a0000 00000000, v_add_i32 into v1) skips its draw instead of reaching EmitFetch");
+}
+
 void TestRecords() {
     Check(F::RecordFits(0), "an element read through s[0:3] fits");
     Check(F::RecordFits(2), "an element read through s[8:11] fits");
@@ -48,6 +62,8 @@ int RunSuite() {
     TestOffsets();
     TestLoads();
     TestRecords();
+    TestCalls();
+    TestDraws();
     return g_failed;
 }
 }
@@ -56,7 +72,8 @@ int main() {
 #ifdef LANTERN_FETCH_SHAPE_MUTANTS
     static const char* names[] = {"none", "vertex offset taken from v3", "an unknown target taken as the vertex offset",
                                   "s104 taken into the load table", "the resource register taken in single registers",
-                                  "the record slot one past the table taken"};
+                                  "the record slot one past the table taken", "a call through s15 taken",
+                                  "a shader without a fetch call skipped", "a refused fetch shader translated"};
     static_assert(std::size(names) == F::kMutants + 1);
     int survivors = 0;
     for (int m = 0; m <= F::kMutants; ++m) {

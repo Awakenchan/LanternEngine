@@ -226,7 +226,7 @@ gpu_cache_versions() {
 }
 gpu_cache_stream() {
     { gpu_cache_inputs | xargs cat; gpu_cache_versions; } | tr -d '\r' |
-        grep -v -E 'Shader::Native::Capture|shader_recompiler/native/capture\.h|lab_flat|fetch_override|GxWholeCensus|engine/gx_whole_census|GxWhole::Owed|owed_check|on_mark|GxWholeKey|GxShaderStore::|engine/gx_shader_store|pipeline_ready_counts|pipeline_compile_queue\.h|PipelineManifest::|pipeline_manifest\.h|PipelineLibrary::|pipeline_library\.h|warmup->owners|Lantern::Switches::(Get|Load)\(\)\.frame_stats|"lantern_switches\.h"|SavedMetaMemo::|saved_meta_memo\.h' |
+        grep -v -E 'Shader::Native::Capture|shader_recompiler/native/capture\.h|lab_flat|fetch_override|GxWholeCensus|engine/gx_whole_census|GxWhole::Owed|owed_check|on_mark|GxWholeKey|GxShaderStore::|engine/gx_shader_store|pipeline_ready_counts|pipeline_compile_queue\.h|PipelineManifest::|pipeline_manifest\.h|PipelineLibrary::|pipeline_library\.h|warmup->owners|Lantern::Switches::(Get|Load)\(\)\.frame_stats|"lantern_switches\.h"|SavedMetaMemo::|saved_meta_memo\.h|FetchGuard::|engine/fetch_guard\.h' |
         sed -E 's#^[[:space:]]*//.*$##; s/[[:space:]]+$//' | grep -v '^$'
 }
 gpu_cache_id() {

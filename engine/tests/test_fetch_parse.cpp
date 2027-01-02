@@ -6,6 +6,7 @@
 #include <cstring>
 #include <optional>
 #include <vector>
+#include "engine/fetch_guard.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/info.h"
 
@@ -43,6 +44,12 @@ std::uint32_t WaitAll() {
 std::uint32_t Return() {
     return kSop1 | (32u << 8);
 }
+std::uint32_t CallFetch(std::uint32_t sgpr) {
+    return kSop1 | (33u << 8) | sgpr;
+}
+std::uint32_t EndProgram() {
+    return kSopp | (1u << 16);
+}
 std::uint32_t AddOffset(std::uint32_t vdst, std::uint32_t sgpr) {
     return (37u << 25) | (vdst << 17) | (vdst << 9) | sgpr;
 }
@@ -54,6 +61,22 @@ void TypedElementLoad(std::vector<std::uint32_t>& code, std::uint32_t vdata, std
                       std::uint32_t nfmt) {
     code.push_back(kMtbuf | (nfmt << 23) | (dfmt << 19) | (3u << 16) | (1u << 13));
     code.push_back((kInlineZero << 24) | (srsrc << 16) | (vdata << 8));
+}
+
+struct Draw {
+    std::array<std::uint32_t, 16> user_data{};
+    Shader::Info info{};
+    std::optional<Shader::Gcn::FetchShaderData> fetch;
+};
+
+BbEngine::FetchShape::Draw Select(const std::vector<std::uint32_t>& vertex_shader, const std::vector<std::uint32_t>& fetch_code,
+                                  Draw& draw) {
+    const std::uint32_t* address = fetch_code.data();
+    std::memcpy(draw.user_data.data() + 2, &address, sizeof(address));
+    draw.info.user_data = draw.user_data;
+    const bool skip = BbEngine::FetchGuard::SkipNew(draw.info, Shader::HwStage::Vertex, vertex_shader, draw.fetch);
+    Expect(skip == BbEngine::FetchGuard::SkipKnown(draw.info, draw.fetch), "a known program decides as a new one does");
+    return skip ? BbEngine::FetchShape::Draw::Skip : BbEngine::FetchShape::Draw::Translate;
 }
 
 std::optional<Shader::Gcn::FetchShaderData> Parse(const std::vector<std::uint32_t>& code) {
@@ -141,6 +164,44 @@ void TestRefusalIsNotCached() {
            "the fetch shader written there afterwards parses: the refusal was not kept");
 }
 
+void TestCrashWordsRefused() {
+    static std::vector<std::uint32_t> code{0x3f80008cu, 0xb7520000u, 0x457a0000u, 0x00000000u, AddOffset(1, 12), Return()};
+    Expect(!Parse(code).has_value(),
+           "the words at 00000010DC9EB0D0 (3f80008c b7520000 457a0000 00000000, floats 1.0 and 4000.0) with v_add_i32 into v1 are refused");
+}
+
+void TestFetchCallFound() {
+    const std::vector<std::uint32_t> vs{CallFetch(2), EndProgram()};
+    const auto sgpr = BbEngine::FetchGuard::CallSgpr(vs);
+    Expect(sgpr.has_value() && *sgpr == 2, "s_swappc_b64 through s[2:3] names s2 as the fetch shader's address");
+    const std::vector<std::uint32_t> fetchless{EndProgram()};
+    Expect(!BbEngine::FetchGuard::CallSgpr(fetchless).has_value(), "a vertex shader without s_swappc_b64 calls no fetch shader");
+}
+
+void TestCrashDrawSkipped() {
+    static std::vector<std::uint32_t> fetch{0x3f80008cu, 0xb7520000u, 0x457a0000u, 0x00000000u, AddOffset(1, 12), Return()};
+    const std::vector<std::uint32_t> vs{CallFetch(2), EndProgram()};
+    Draw draw;
+    Expect(Select(vs, fetch, draw) == BbEngine::FetchShape::Draw::Skip,
+           "the crash draw is skipped before translation: EmitFetch never sees the refused fetch shader");
+}
+
+void TestParsedFetchIsTheTranslatorsCopy() {
+    static std::vector<std::uint32_t> fetch{LoadRecord(4, 1, 0), WaitAll(), AddOffset(0, 12)};
+    ElementLoad(fetch, 3, 4, 1);
+    fetch.push_back(Return());
+    const std::vector<std::uint32_t> vs{CallFetch(2), EndProgram()};
+    Draw draw;
+    Expect(Select(vs, fetch, draw) == BbEngine::FetchShape::Draw::Translate, "a draw whose fetch shader parses is translated");
+    if (!draw.fetch) return;
+    fetch[2] = AddOffset(1, 12);
+    Shader::Gcn::fetch_override = &*draw.fetch;
+    const auto seen = Shader::Gcn::ParseFetchShader(draw.info);
+    Shader::Gcn::fetch_override = nullptr;
+    Expect(seen.has_value() && seen->vertex_offset_sgpr == 12 && seen->attributes.size() == 1,
+           "the translation reads the checked parse, not guest words rewritten after the check");
+}
+
 }
 
 int main() {
@@ -150,6 +211,10 @@ int main() {
     TestLoadPastTheTable();
     TestElementPastTheTable();
     TestRefusalIsNotCached();
+    TestCrashWordsRefused();
+    TestFetchCallFound();
+    TestCrashDrawSkipped();
+    TestParsedFetchIsTheTranslatorsCopy();
     if (g_failures) {
         std::printf("fetch-parse-test: %d failures\n", g_failures);
         return 1;
