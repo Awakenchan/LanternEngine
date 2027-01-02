@@ -8,7 +8,7 @@ namespace BloodborneLauncher.Core
     public static class EngineCrashSummary
     {
         public static readonly string[] Experimental =
-            { "exp_vram_cleanup", "exp_frame_pacing", "exp_vram_budget", "exp_thread_priority", "exp_sleep_spin", "exp_async_pipelines", "exp_occlusion", "exp_fast_draws", "exp_compile_skip", "exp_fast_loading", "exp_hot_pages", "exp_sfx_workaround", "exp_camera_easing", "exp_sharp_ui" };
+            { "exp_vram_cleanup", "exp_frame_pacing", VramBudget.LauncherKey, "exp_thread_priority", "exp_sleep_spin", "exp_async_pipelines", "exp_occlusion", "exp_fast_draws", "exp_compile_skip", "exp_fast_loading", "exp_hot_pages", "exp_sfx_workaround", "exp_camera_easing", "exp_sharp_ui" };
 
         private static readonly TimeSpan Limit = TimeSpan.FromSeconds(20);
 
@@ -29,7 +29,7 @@ namespace BloodborneLauncher.Core
                 ("home", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)),
             };
             foreach (var key in Experimental)
-                fields.Add(("experimental", $"{key} {(s.Bool(key) ? "1" : "0")}"));
+                fields.Add(("experimental", $"{key} {((key == VramBudget.LauncherKey ? VramBudget.On(ini) : s.Bool(key)) ? "1" : "0")}"));
             var log = GameRunner.SessionLog;
             return new Context(code, Path.Combine(Paths.BinariesDir, Paths.Program("bb-probe")), log, Path.GetDirectoryName(log)!, fields);
         }

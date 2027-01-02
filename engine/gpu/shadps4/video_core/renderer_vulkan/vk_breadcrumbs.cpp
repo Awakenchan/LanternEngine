@@ -17,6 +17,8 @@
 #include <thread>
 #include <unistd.h>
 #include "bbport_toggles.h"
+#include "engine/free_trace.h"
+#include "engine/image_bounds.h"
 #include "common/path_util.h"
 #include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include <vector>
@@ -313,6 +315,43 @@ void DescribeFaultAddress(u64 address) {
         std::printf("      the address is %#llx before its start\n",
                     static_cast<unsigned long long>(it->second.base - address));
     }
+}
+
+BbEngine::FreeTrace::Resolved ResolveHandle(u64 handle) {
+    for (const auto* map : {&bound_resources, &bound_memory}) {
+        for (const auto& [base, b] : *map) {
+            if (b.handle == handle) {
+                return {b.base, b.size, true};
+            }
+        }
+    }
+    for (const FreedRing* ring : {&freed_others, &freed_images}) {
+        if (!ring->entries) {
+            continue;
+        }
+        const u64 count = std::min(ring->next, ring->capacity);
+        for (u64 i = 0; i < count; ++i) {
+            const auto& freed = ring->entries[(ring->next - 1 - i) % ring->capacity];
+            if (freed.handle == handle) {
+                return {freed.base, freed.size, true};
+            }
+        }
+    }
+    return {};
+}
+
+void ReportFreeTrace(u64 address) {
+    const auto& trace = BbEngine::FreeTrace::Global();
+    if (!trace.On()) {
+        return;
+    }
+    std::scoped_lock lock{address_mutex};
+    const u64 marked = BbEngine::FreeTrace::Report(
+        trace, address, BbStats::frame_number.load(std::memory_order_relaxed),
+        [](const BbEngine::FreeTrace::Entry& e) { return ResolveHandle(e.handle); },
+        [](const char* line) { std::printf("%s\n", line); });
+    std::printf("  free trace (BB_FREE_TRACE=1): %llu entries cover or touch %#llx\n",
+                static_cast<unsigned long long>(marked), static_cast<unsigned long long>(address));
 }
 
 const char* ResourceState(const DrawResource& r, long long& freed_ms) {
@@ -768,7 +807,20 @@ vk::UniqueDebugUtilsMessengerEXT CreateAddressReport(vk::Instance instance) {
     return std::move(messenger);
 }
 
+static void PrintBoundsClamps() {
+    namespace Bounds = BbEngine::ImageBounds;
+    const auto& counters = Bounds::Get();
+    std::printf("  image bounds clamps before the loss:");
+    for (u32 site = 0; site < u32(Bounds::Site::Count); ++site) {
+        std::printf(" %s %llu%s", Bounds::SiteName(Bounds::Site(site)),
+                    static_cast<unsigned long long>(counters.Clamped(Bounds::Site(site))),
+                    site + 1 < u32(Bounds::Site::Count) ? "," : "\n");
+    }
+    std::fflush(stdout);
+}
+
 void ReportDeviceFault() {
+    PrintBoundsClamps();
     const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceFaultInfoEXT;
     if (!fault_device || !get) {
         return;
@@ -808,6 +860,7 @@ void ReportDeviceFault() {
             a.addressType == VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT) {
             DescribeFaultAddress(a.reportedAddress);
             MatchStuckDraws(a.reportedAddress);
+            ReportFreeTrace(a.reportedAddress);
         }
     }
     if (counts.vendorBinarySize && !vendor_binary.empty()) {

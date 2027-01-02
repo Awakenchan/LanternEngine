@@ -27,6 +27,7 @@
 #include "video_core/renderer_vulkan/vk_hdr_native.h"
 #include "video_core/renderer_vulkan/vk_xess.h"
 #include "video_core/texture_cache/image.h"
+#include "engine/image_holders.h"
 
 struct FfxVkPortableUpscaleContext;
 
@@ -261,6 +262,7 @@ private:
     std::atomic<bool> dispatch_failed{false};
     u64 trigger_hash = 0x9a9cf8a9;
     VideoCore::ImageId scene_color{};
+    u64 scene_color_uid = 0;
     bool done_this_frame = false;
     u32 preset_file_frames = 0; ///< BB_PRESET_FILE polling
     u32 reset_frames = 0, reset_window_frames = 0;
@@ -288,6 +290,8 @@ private:
     u32 target_width = 1920, target_height = 1080; ///< output size of scaled presets
     u64 ui_trigger_vs = 0x34e8a281;
     VideoCore::ImageId ldr_target{};
+    u64 ldr_target_uid = 0;
+    VideoCore::Image* Live(VideoCore::ImageId id, u64 uid) const;
     VideoCore::ImageId ui_color{}, ui_depth{};
     bool ui_phase = false;         ///< from the upscale to the next display pass
     bool display_redirect = false; ///< the display pass of an upscaled frame
@@ -390,6 +394,10 @@ private:
     vk::UniqueImageView extra_sharpen_view;
     u32 extra_sharpen_width = 0, extra_sharpen_height = 0;
     vk::UniqueImageView ui_storage_view;
+    bool ViewCacheHolds(const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) const;
+    bool FrameIdsHold(const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) const;
+    BbEngine::ImageHolders::Registration view_cache_holder;
+    BbEngine::ImageHolders::Registration frame_ids_holder;
 };
 
 } // namespace Vulkan

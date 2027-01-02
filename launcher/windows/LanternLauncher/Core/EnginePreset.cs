@@ -14,7 +14,6 @@ namespace BloodborneLauncher.Core
         {
             ("exp_fast_draws", true),
             ("exp_compile_skip", true),
-            ("exp_vram_budget", true),
         };
 
         public static readonly Choice[] Choices =
@@ -24,18 +23,20 @@ namespace BloodborneLauncher.Core
             new(L.T("Custom"), Custom, L.T("Features below changed one by one")),
         };
 
-        public static string Current(LauncherSettings s)
+        public static string Current(LauncherSettings s, IniFile ini)
         {
-            if (Features.All(f => s.Bool(f.Key) == f.New)) return New;
-            if (Features.All(f => s.Bool(f.Key) != f.New)) return Legacy;
+            var vramOn = VramBudget.On(ini);
+            if (vramOn && Features.All(f => s.Bool(f.Key) == f.New)) return New;
+            if (!vramOn && Features.All(f => s.Bool(f.Key) != f.New)) return Legacy;
             return Custom;
         }
 
-        public static void Apply(LauncherSettings s, string preset)
+        public static void Apply(LauncherSettings s, IniFile ini, string preset)
         {
             if (preset is not (New or Legacy)) return;
             foreach (var (key, value) in Features)
                 s.Set(key, preset == New ? value : !value);
+            VramBudget.Set(ini, preset == New);
         }
     }
 }

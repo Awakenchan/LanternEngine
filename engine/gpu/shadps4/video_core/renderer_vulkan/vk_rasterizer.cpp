@@ -8,6 +8,8 @@
 #include "lantern_meter.h"
 #include "video_core/renderer_vulkan/vk_gpu_busy.h"
 #include "engine/gx_trace.h"
+#include "engine/image_bounds.h"
+#include "engine/scissor_area.h"
 #include "engine/gx_records.h"
 #include "engine/gx_whole_route.h"
 #include "engine/proof_capture.h"
@@ -382,6 +384,43 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });
+    if (Lantern::Switches::Get().image_holders) {
+        namespace IH = BbEngine::ImageHolders;
+        image_holders.emplace_back(true, "render targets", [this](const IH::Freed& f, char* d, std::size_t n) {
+            return TargetsHold(f, d, n);
+        });
+        image_holders.emplace_back(true, "camera motion", [this](const IH::Freed& f, char* d, std::size_t n) {
+            return camera_motion && camera_motion->HoldsImage(f, d, n);
+        });
+        image_holders.emplace_back(true, "scene targets", [this](const IH::Freed& f, char* d, std::size_t n) {
+            return scene_targets && scene_targets->HoldsImage(f, d, n);
+        });
+        image_holders.emplace_back(true, "volumetric light", [this](const IH::Freed& f, char* d, std::size_t n) {
+            return volumetric_light && volumetric_light->HoldsImage(f, d, n);
+        });
+        image_holders.emplace_back(true, "point shadow", [this](const IH::Freed& f, char* d, std::size_t n) {
+            return point_shadow && point_shadow->HoldsImage(f, d, n);
+        });
+        std::printf("Image holders: on (LANTERN_IMAGE_HOLDERS=1), %zu holders asked before a freed image is "
+                    "destroyed\n",
+                    BbEngine::ImageHolders::Global().Count());
+    }
+}
+
+bool Rasterizer::TargetsHold(const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) const {
+    for (u32 cb = 0; cb < cb_descs.size(); ++cb) {
+        const auto id = cb_descs[cb].first;
+        if (id && freed.IsSlot(id.index, cb == 0 ? cb0_uid : 0)) {
+            std::snprintf(detail, size, "colour slot %u holds image slot %u%s", cb, id.index,
+                          cb == 0 ? ", the one NotifyUiDraw may reuse" : "");
+            return true;
+        }
+    }
+    if (db_desc.first && freed.IsSlot(db_desc.first.index, 0)) {
+        std::snprintf(detail, size, "depth slot holds image slot %u", db_desc.first.index);
+        return true;
+    }
+    return false;
 }
 
 Rasterizer::~Rasterizer() {
@@ -1028,6 +1067,9 @@ void Rasterizer::LookUpTargets(const GraphicsPipeline* pipeline) {
         const u32 target_mask = target_masks.GetMask(cb);
         if (skip_cb_binding || !col_buf || !target_mask || (key.mrt_mask & (1 << cb)) == 0) {
             image_id = {};
+            if (cb == 0) {
+                cb0_uid = 0;
+            }
             continue;
         }
         const auto& hint = CbExtent(cb);
@@ -1038,6 +1080,9 @@ void Rasterizer::LookUpTargets(const GraphicsPipeline* pipeline) {
         auto& image = texture_cache.GetImage(image_id);
         BbEngine::GxTextureViews::Moved(image.view_entry);
         image.binding.is_target = 1u;
+        if (cb == 0) {
+            cb0_uid = image.image_uid;
+        }
     }
 
     if ((depth.depth_enable && regs.depth_buffer.DepthValid()) ||
@@ -1130,10 +1175,12 @@ void Rasterizer::NotifyUiDraw(const GraphicsPipeline* pipeline) {
     auto color = cb_descs[0].first;
     // A stencil-only pipeline does not resolve colour bindings. Reuse a previous
     // colour only if it is still the engine's bound target, never another pass's.
-    if (key.mrt_mask == 0 && color &&
-        (!regs.color_buffers[0] || texture_cache.GetImage(color).info.guest_address !=
-                                      regs.color_buffers[0].Address())) {
-        color = {};
+    if (key.mrt_mask == 0 && color) {
+        const auto* image = cb0_uid ? texture_cache.TryGetImage(color, cb0_uid) : nullptr;
+        if (!image || False(image->flags & VideoCore::ImageFlagBits::Registered) || !regs.color_buffers[0] ||
+            image->info.guest_address != regs.color_buffers[0].Address()) {
+            color = {};
+        }
     }
     const auto& viewport = fields ? fields->viewports0 : regs.viewports[0];
     upscaler->OnDraw(vs_hash, color, db_desc.first,
@@ -4828,7 +4875,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         (regs.num_indices > 6 || regs.num_instances.NumInstances() > 1)) {
         dc.draw_jitter = upscaler->Jitter();
     }
-    UpdateDynamicState(pipeline, is_indexed);
+    UpdateDynamicState(pipeline, is_indexed, state);
     MarkPass(pipeline, state);
     if (!home_queue.empty() && scheduler.WillBeginRendering(state)) {
         FlushHomes();
@@ -5063,7 +5110,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     if (upscaler->Enabled() && db_desc.first && db_desc.first == camera_motion->Depth()) {
         dc.draw_jitter = upscaler->Jitter();
     }
-    UpdateDynamicState(pipeline, is_indexed);
+    UpdateDynamicState(pipeline, is_indexed, state);
     MarkPass(pipeline, state);
     if (!home_queue.empty() && scheduler.WillBeginRendering(state)) {
         FlushHomes();
@@ -9658,6 +9705,12 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     state.height = instance.GetMaxFramebufferHeight();
     state.num_layers = std::numeric_limits<u16>::max();
     state.num_color_attachments = std::bit_width(key.mrt_mask);
+    std::array<BbEngine::ImageBounds::Extent, AmdGpu::NUM_COLOR_BUFFERS + 1> real_extent;
+    real_extent.fill({~0u, ~0u, 1});
+    const auto backing_extent = [](const VideoCore::Image& image, u32 mip) {
+        const auto& e = image.backing->image.image_ci.extent;
+        return BbEngine::ImageBounds::MipExtent({e.width, e.height, 1}, mip);
+    };
     for (auto cb = 0u; cb < state.num_color_attachments; ++cb) {
         auto& [image_id, desc] = cb_descs[cb];
         if (!image_id) {
@@ -9671,6 +9724,9 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             BbEngine::TargetRun::Drop(target_run_saved, BbEngine::TargetRun::Rebound);
             image_id = dc.bound_images.emplace_back(texture_cache.FindImage(desc));
             image = &texture_cache.GetImage(image_id);
+            if (cb == 0) {
+                cb0_uid = image->image_uid;
+            }
         }
         texture_cache.UpdateImage(image_id);
         runtime.SetBackingSamples(image, key.color_samples[cb]);
@@ -9708,6 +9764,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         state.width = std::min<u32>(state.width, std::max(image->info.size.width >> mip, 1u));
         state.height = std::min<u32>(state.height, std::max(image->info.size.height >> mip, 1u));
         state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
+        real_extent[cb] = backing_extent(*image, mip);
 
         const auto clear_value =
             is_clear ? LiverpoolToVK::ColorBufferClearValue(col_buf) : vk::ClearValue{};
@@ -9721,6 +9778,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             const auto target = scene_targets->Attachment(image_id, desc.view_info);
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
+            real_extent[cb] = {target.extent.width, target.extent.height, 1};
         }
         image->usage.render_target = 1u;
         if (cb == 0 && upscaler->Enabled()) {
@@ -9775,6 +9833,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         state.width = std::min<u32>(state.width, image.info.size.width);
         state.height = std::min<u32>(state.height, image.info.size.height);
         state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
+        real_extent[AmdGpu::NUM_COLOR_BUFFERS] = backing_extent(image, 0);
 
         auto& attachment = state.depth_stencil_attachment;
         attachment.image_view = *image_view.image_view;
@@ -9797,6 +9856,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             const auto target = scene_targets->Attachment(image_id, desc.view_info);
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
+            real_extent[AmdGpu::NUM_COLOR_BUFFERS] = {target.extent.width, target.extent.height, 1};
         }
         image.usage.depth_target = true;
         if (upscaler->Enabled()) {
@@ -9857,6 +9917,12 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         } else {
             state.width = redirect.width;
             state.height = redirect.height;
+            if (color_redirected) {
+                real_extent[0] = {redirect.width, redirect.height, 1};
+            }
+            if (depth_redirected) {
+                real_extent[AmdGpu::NUM_COLOR_BUFFERS] = {redirect.width, redirect.height, 1};
+            }
             // Viewports and scissors follow each draw's viewport (UpdateUiTransform).
             ui_pass = {true, redirect.native_ui, {guest_extent.first, guest_extent.second},
                        {redirect.width, redirect.height}};
@@ -9877,6 +9943,24 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         const auto native = SceneResolution::Native();
         target_scale = {float(size.width) / float(native.width), float(size.height) / float(native.height)};
         ui_pass.active = false; // the memo keeps this scale for the pass
+    }
+    {
+        namespace Bounds = BbEngine::ImageBounds;
+        Bounds::Extent area{state.width, state.height, 1};
+        for (const auto& e : real_extent) {
+            area = Bounds::AreaOf(area, e);
+        }
+        if (area.width != state.width || area.height != state.height) {
+            if (Bounds::Get().ShouldReport(Bounds::Site::RenderArea)) {
+                std::printf("Bounds: %s %ux%u over attachments as small as %ux%u (reduced %d, redirected %d/%d); "
+                            "clamped\n",
+                            Bounds::SiteName(Bounds::Site::RenderArea), u32(state.width), u32(state.height),
+                            area.width, area.height, int(reduced), int(color_redirected), int(depth_redirected));
+                std::fflush(stdout);
+            }
+            state.width = u16(area.width);
+            state.height = u16(area.height);
+        }
     }
     if (FrameCapture::Active()) {
         std::array<const VideoCore::ImageInfo*, AmdGpu::NUM_COLOR_BUFFERS> colors{};
@@ -10257,7 +10341,7 @@ constexpr std::array kDssRanges{
 #undef BB_DSS_FIELD
 static_assert(Dss::TotalWords(kDssRanges) <= Dss::kMaxRegWords);
 
-constexpr u32 kDssExtraWords = 10 + AmdGpu::NUM_COLOR_BUFFERS;
+constexpr u32 kDssExtraWords = 12 + AmdGpu::NUM_COLOR_BUFFERS;
 static_assert(kDssExtraWords <= Dss::kMaxExtraWords);
 static_assert(sizeof(vk::ColorComponentFlags) == sizeof(u32));
 
@@ -10428,11 +10512,12 @@ void DssReport(u64 frame) {
 }
 }
 
-void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
+void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed,
+                                    const RenderState& state) const {
     BB_SECTION(UpdateDynamicState);
     auto& dynamic_state = scheduler.GetDynamicState();
     const auto compute = [&] {
-        UpdateViewportScissorState();
+        UpdateViewportScissorState(state.width, state.height);
         UpdateDepthStencilState();
         UpdatePrimitiveState(is_indexed);
         UpdateRasterizationState();
@@ -10449,9 +10534,10 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
             std::bit_cast<u32>(target_offset[0]),  std::bit_cast<u32>(target_offset[1]),
             std::bit_cast<u32>(dc.draw_jitter[0]), std::bit_cast<u32>(dc.draw_jitter[1]),
             ui_full_scissor[0],                    ui_full_scissor[1],
-            u32(attachment_feedback_loop),         u32(is_indexed)};
+            u32(attachment_feedback_loop),         u32(is_indexed),
+            u32(state.width),                      u32(state.height)};
         for (u32 i = 0; i < AmdGpu::NUM_COLOR_BUFFERS; ++i) {
-            extras[10 + i] = std::bit_cast<u32>(masks[i]);
+            extras[12 + i] = std::bit_cast<u32>(masks[i]);
         }
         const auto& regs = Regs();
         const Dss::Facts facts =
@@ -10538,7 +10624,7 @@ vk::Rect2D Rasterizer::DrawScissor(u32 i) const {
             .extent = {scsr.GetWidth(), scsr.GetHeight()}};
 }
 
-void Rasterizer::UpdateViewportScissorState() const {
+void Rasterizer::UpdateViewportScissorState(u32 area_width, u32 area_height) const {
     auto& dc = Dc();
     const auto& regs = Regs();
     const auto* fields = DrawFields(BbEngine::GxDrawState::Reader::UpdateViewportScissorState);
@@ -10610,7 +10696,11 @@ void Rasterizer::UpdateViewportScissorState() const {
 
         viewports.push_back(viewport);
 
-        scissors.push_back(DrawScissor(i));
+        const vk::Rect2D drawn = DrawScissor(i);
+        const auto inside = BbEngine::ScissorArea::Clamp(
+            {drawn.offset.x, drawn.offset.y, drawn.extent.width, drawn.extent.height}, area_width,
+            area_height);
+        scissors.push_back({.offset = {inside.x, inside.y}, .extent = {inside.width, inside.height}});
     }
 
     if (viewports.empty()) {

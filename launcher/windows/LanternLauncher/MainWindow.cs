@@ -689,7 +689,7 @@ namespace BloodborneLauncher
                     "You can change it any time under Graphics > Engine preset."),
                 L.T("Stay on Legacy"), L.T("Use New (recommended)"));
             if (choice < 0) return;
-            EnginePreset.Apply(ws.Settings, choice == 1 ? EnginePreset.New : EnginePreset.Legacy);
+            EnginePreset.Apply(ws.Settings, ws.Ini, choice == 1 ? EnginePreset.New : EnginePreset.Legacy);
             ws.Settings.Set("engine_preset_asked", true);
             ws.SaveSoon();
             ws.Log(choice == 1 ? L.T("Engine preset: New") : L.T("Engine preset: Legacy (0.9.33)"), LogLevel.Good);

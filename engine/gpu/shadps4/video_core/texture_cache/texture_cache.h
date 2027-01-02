@@ -9,6 +9,8 @@
 #include "bbport_toggles.h"
 #include "engine/vram_release.h"
 #include "engine/vram_target.h"
+#include "engine/image_holders.h"
+#include "engine/held_image.h"
 
 #include <condition_variable>
 #include <mutex>
@@ -313,6 +315,17 @@ public:
         auto& image = slot_images[id];
         return !uid || image.image_uid == uid ? &image : nullptr;
     }
+    Image* TryGetLiveImage(ImageId id, u64 uid) {
+        if (!id || !slot_images.is_allocated(id)) return nullptr;
+        auto& image = slot_images[id];
+        return BbEngine::HeldImage::Usable(true, image.image_uid, True(image.flags & ImageFlagBits::Registered), uid)
+                   ? &image
+                   : nullptr;
+    }
+    [[nodiscard]] u64 UidOf(ImageId id) {
+        const Image* image = id ? TryGetImage(id, 0) : nullptr;
+        return image ? image->image_uid : 0;
+    }
     [[nodiscard]] Image& GetImage(ImageId id) {
         auto& image = slot_images[id];
         TouchImage(image);
@@ -565,6 +578,7 @@ private:
     /// bbport (GPU hang guard): destroys the image and its views once the GPU is past the
     /// current tick (DeleteImage, directly or after BB_IMAGE_FREE_DELAY_FRAMES).
     void ReclaimImage(ImageId image_id);
+    void CheckImageHolders(ImageId image_id, const Image& image);
 
     /// bbport (GPU hang guard): hands images unregistered at least BB_IMAGE_FREE_DELAY_FRAMES
     /// frames ago to ReclaimImage (RunGarbageCollector, once a frame).
@@ -631,6 +645,8 @@ private:
     u64 static_pressure_gc_memory = 0;
     u64 static_critical_gc_memory = 0;
     u64 gc_budget_second = ~0ull;
+    u64 gc_pressure_percent = 0;
+    u64 gc_pressure_idle_seconds = 0;
     u64 gc_non_image_memory = 0;
     u32 gc_report_id = 1;
     bool gc_hysteresis = false;
@@ -654,6 +670,7 @@ private:
     };
     std::deque<GraveImage> image_graveyard;
     std::mutex graveyard_mutex;
+    BbEngine::ImageHolders::Registration graveyard_holder;
     u64 gc_recent_kept = 0; ///< bbport: images kept because used in the last frames
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;

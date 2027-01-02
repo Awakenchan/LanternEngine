@@ -213,6 +213,53 @@ static void RestartRowsNamed(const char* path) {
     assert(BbSettings::RestartRows(true) == 0);
 }
 
+static void VramBudgetAndCameraRows(const char* path) {
+    auto& s = BbSettings::Get();
+    { std::ofstream file(path); file << "upscaler=fsr3\nmenu_language=en\n"; }
+    BbSettings::Load();
+    assert(s.vram_budget && s.startup_vram_budget);
+    assert(BbSettings::RestartRows(true) == 0);
+    SaveAndWait();
+    assert(Read(path).find("vram_budget=1\n") != std::string::npos);
+
+    { std::ofstream file(path); file << "vram_budget=0\ncamera_controls=0\nmenu_language=en\n"; }
+    BbSettings::Load();
+    assert(!s.vram_budget && !s.startup_vram_budget && !s.camera_controls && !s.startup_camera_controls);
+    s.vram_budget = true;
+    assert(BbSettings::RestartRows(true) == BbSettings::RestartBit(BbSettings::RestartVramBudget));
+    assert(BbSettings::RestartRowList(BbSettings::RestartRows(true)) == "Use more VRAM for textures");
+    s.camera_controls = true;
+    const std::uint64_t both = BbSettings::RestartRows(true);
+    assert(both == (BbSettings::RestartBit(BbSettings::RestartVramBudget) | BbSettings::RestartBit(BbSettings::RestartCameraTuning)));
+    assert(BbSettings::RestartRowList(both) == "Use more VRAM for textures, Camera tuning");
+    SaveAndWait();
+    const std::string saved = Read(path);
+    assert(saved.find("vram_budget=1\n") != std::string::npos && saved.find("vram_budget=0") == std::string::npos);
+    assert(saved.find("camera_controls=1\n") != std::string::npos);
+    BbSettings::Load();
+    assert(s.vram_budget && s.startup_vram_budget && s.camera_controls && s.startup_camera_controls);
+    assert(BbSettings::RestartRows(true) == 0);
+
+    { std::ofstream file(path); file << "graphics_shadow_resolution=0\ngraphics_local_shadow_resolution=0\ngraphics_motion_blur_quality=0\n"; }
+    BbSettings::Load();
+    s.graphics_shadow_resolution = 2;
+    s.graphics_local_shadow_resolution = 1;
+    s.graphics_motion_blur_quality = 1;
+    assert(BbSettings::RestartRows(true) == (BbSettings::RestartBit(BbSettings::RestartSunShadowResolution) |
+                                             BbSettings::RestartBit(BbSettings::RestartLampShadowResolution) |
+                                             BbSettings::RestartBit(BbSettings::RestartMotionBlurQuality)));
+    SaveAndWait();
+    const std::string levels = Read(path);
+    assert(levels.find("graphics_shadow_resolution=2\n") != std::string::npos &&
+           levels.find("graphics_local_shadow_resolution=1\n") != std::string::npos &&
+           levels.find("graphics_motion_blur_quality=1\n") != std::string::npos);
+    s.graphics_shadow_resolution = 0;
+    s.graphics_local_shadow_resolution = 0;
+    s.graphics_motion_blur_quality = 0;
+    s.camera_controls = false;
+    s.startup_camera_controls = false;
+}
+
 static void PathQualitySettings(const char* path) {
     auto& s = BbSettings::Get();
     SetEnv("LANTERN_RT_PATH_QUALITY", nullptr);
@@ -372,6 +419,155 @@ static void MenuKeySettings(const char* path) {
         assert(std::strstr(BbSettings::MenuText("Bloodborne - Graphics  (Insert / L3+R3)###bbport_settings"), "Insert"));
     }
     s.menu_language = language;
+}
+
+static void ControllerRows(const char* path) {
+    auto& s = BbSettings::Get();
+    {
+        std::ofstream file(path);
+        file << "# launcher\npad_swap_sticks=1\npad_deadzone=80\npad_trackpad_left=camera\npad_trackpad_right=bogus\n"
+                "pad_gyro_sensitivity=5\njump_key=1\n";
+    }
+    BbSettings::Load();
+    assert(s.pad_swap_sticks && !s.pad_invert_look_x && !s.pad_invert_look_y && !s.pad_gyro_camera);
+    assert(s.pad_deadzone == BbSettings::PadDeadzoneMax && s.pad_trackpad_sensitivity == 100);
+    assert(s.pad_trackpad_left == BbSettings::TrackpadCamera && s.pad_trackpad_right == BbSettings::TrackpadAuto);
+    assert(s.pad_gyro_sensitivity == BbSettings::PadSpeedMin && s.jump_key);
+    assert(BbSettings::RestartRows(true) == 0);
+    s.pad_trackpad_right = BbSettings::TrackpadOff;
+    assert(BbSettings::RestartRows(true) == BbSettings::RestartBit(BbSettings::RestartController));
+    s.jump_key = false;
+    assert(BbSettings::RestartRows(true) == (BbSettings::RestartBit(BbSettings::RestartJumpKey) |
+                                            BbSettings::RestartBit(BbSettings::RestartController)));
+    assert(BbSettings::RestartRowList(BbSettings::RestartRows(true)) == "Jump on its own key, Controller");
+    SaveAndWait();
+    const std::string ini = Read(path);
+    for (const char* line : {"pad_swap_sticks=1", "pad_invert_look_x=0", "pad_deadzone=50", "pad_trackpad_left=camera",
+                             "pad_trackpad_right=off", "pad_trackpad_sensitivity=100", "pad_gyro_camera=0",
+                             "pad_gyro_sensitivity=10", "jump_key=0"}) {
+        assert(Has(ini, line));
+    }
+    BbSettings::Load();
+    assert(s.pad_trackpad_right == BbSettings::TrackpadOff && !s.jump_key && BbSettings::RestartRows(true) == 0);
+    s.pad_gyro_camera = true;
+    assert(BbSettings::RestartRows(true) == BbSettings::RestartBit(BbSettings::RestartController));
+    s.pad_gyro_camera = false;
+    { std::ofstream file(path); file << "# launcher\n"; }
+    BbSettings::Load();
+    assert(!s.pad_swap_sticks && s.pad_deadzone == 0 && s.pad_trackpad_left == BbSettings::TrackpadAuto);
+    assert(s.pad_gyro_sensitivity == 100 && !s.jump_key);
+}
+
+static void LauncherRows(const char* path) {
+    auto& s = BbSettings::Get();
+    const std::string json = std::string(path) + ".json";
+    const std::string before =
+        "{\n  \"ui_theme\": \"default\",\n  \"exp_occlusion\": false,\n  \"env:BB_GPU_ID\": \"1\",\n"
+        "  \"nested\": {\"a\": [1, 2.5e3, \"x\\\"y\", null, true]},\n  \"env:BB_GAMEPAD\": \"Dual\\u0053ense\",\n"
+        "  \"env:BB_PIPELINE_THREADS\": \"5\"\n}";
+    { std::ofstream file(json, std::ios::binary); file << before; }
+    { std::ofstream file(path); file << "ui_2k=1\ncamera_tuning=FPS++\nmenu_language=en\n"; }
+    SetEnv("LANTERN_LAUNCHER_SETTINGS", json.c_str());
+    SetEnv("BB_SHARP_UI", "1");
+    SetEnv("BB_EXCLUSIVE_FULLSCREEN", nullptr);
+    BbSettings::Load();
+    assert(s.ui_4k && s.ui_2k && s.follow_camera_fps_plus);
+    assert(BbSettings::EngineRowValue(BbSettings::EngineRowSharpUi) == "1");
+    assert(BbSettings::EngineRowValue(BbSettings::EngineRowBorderless) == "0");
+    assert(BbSettings::EngineRowFallback(BbSettings::EngineRows[BbSettings::EngineRowSharpUi]) == "1");
+    assert(BbSettings::EngineRowFallback(BbSettings::EngineRows[BbSettings::EngineRowPageCount - 1]) ==
+           BbSettings::EngineRows[BbSettings::EngineRowPageCount - 1].fallback);
+    assert(BbSettings::LauncherSettingsKnown());
+    const int occlusion = BbSettings::EngineRowIndex("exp_occlusion");
+    const int gpu = BbSettings::EngineRowIndex("env:BB_GPU_ID");
+    const int pad = BbSettings::EngineRowIndex("env:BB_GAMEPAD");
+    const int threads = BbSettings::EngineRowIndex("env:BB_PIPELINE_THREADS");
+    const int audio = BbSettings::EngineRowIndex("env:BB_AUDIO");
+    assert(occlusion >= 0 && gpu >= 0 && pad >= 0 && threads >= 0 && audio >= 0);
+    assert(BbSettings::EngineRowValue(occlusion) == "0");
+    assert(BbSettings::EngineRowValue(BbSettings::EngineRowFastDraws) == "1");
+    assert(BbSettings::EngineRowValue(gpu) == "1");
+    assert(BbSettings::EngineRowValue(pad) == "DualSense");
+    assert(BbSettings::EngineRowValue(threads).empty());
+    assert(BbSettings::EngineRowValue(audio).empty());
+    assert(BbSettings::RestartRows(true) == 0);
+    assert(BbSettings::EnginePresetNow() == BbSettings::EnginePresetNew);
+
+    s.ui_4k = false;
+    BbSettings::SetEngineRowValue(occlusion, "1");
+    BbSettings::SetEngineRowValue(gpu, "");
+    BbSettings::SetEngineRowValue(audio, "none");
+    BbSettings::SetEngineRowValue(threads, "7");
+    BbSettings::SetEngineRowValue(occlusion, "");
+    assert(BbSettings::EngineRowValue(occlusion) == "1" && BbSettings::EngineRowValue(threads).empty());
+    assert(BbSettings::RestartRows(true) == (BbSettings::RestartBit(BbSettings::RestartUi4k) |
+                                            BbSettings::RestartBit(BbSettings::RestartEngineSwitches)));
+    assert(BbSettings::RestartRowList(BbSettings::RestartRows(true)) == "4K menus, Engine switches");
+    SaveAndWait();
+    const std::string after = Read(json.c_str());
+    assert(after.find("\"exp_occlusion\": true") != std::string::npos);
+    assert(after.find("\"env:BB_GPU_ID\": \"\"") != std::string::npos);
+    assert(after.find(",\n  \"env:BB_AUDIO\": \"none\"\n}") != std::string::npos);
+    assert(after.find("\"nested\": {\"a\": [1, 2.5e3, \"x\\\"y\", null, true]}") != std::string::npos);
+    assert(after.find("\"ui_theme\": \"default\"") != std::string::npos);
+    assert(Read((json + ".bak").c_str()) == before);
+    const std::string ini = Read(path);
+    assert(ini.find("ui_4k=0\n") != std::string::npos && ini.find("ui_2k=1\n") != std::string::npos);
+    assert(ini.find("camera_tuning=") != std::string::npos);
+
+    BbSettings::Load();
+    assert(!s.ui_4k && BbSettings::EngineRowValue(occlusion) == "1" && BbSettings::EngineRowValue(audio) == "none");
+    assert(BbSettings::EngineRowValue(gpu).empty() && BbSettings::RestartRows(true) == 0);
+    BbSettings::SetEnginePreset(BbSettings::EnginePresetLegacy);
+    assert(BbSettings::EnginePresetNow() == BbSettings::EnginePresetLegacy && !s.vram_budget);
+    assert(BbSettings::RestartRows(true) == (BbSettings::RestartBit(BbSettings::RestartVramBudget) |
+                                            BbSettings::RestartBit(BbSettings::RestartEngineSwitches)));
+    BbSettings::SetEnginePreset(BbSettings::EnginePresetNew);
+    assert(BbSettings::RestartRows(true) == 0);
+    BbSettings::SetEngineRowValue(BbSettings::EngineRowBorderless, "1");
+    assert(BbSettings::RestartRows(true) == BbSettings::RestartBit(BbSettings::RestartBorderless));
+    BbSettings::SetEngineRowValue(BbSettings::EngineRowSharpUi, "0");
+    assert(BbSettings::RestartRows(true) == (BbSettings::RestartBit(BbSettings::RestartSharpUi) |
+                                            BbSettings::RestartBit(BbSettings::RestartBorderless)));
+    assert(BbSettings::RestartRowList(BbSettings::RestartRows(true)) == "Sharp UI, Borderless fullscreen");
+    SaveAndWait();
+    const std::string window = Read(json.c_str());
+    assert(window.find("\"borderless_fullscreen\": true") != std::string::npos);
+    assert(window.find("\"exp_sharp_ui\": false") != std::string::npos);
+    SetEnv("BB_SHARP_UI", nullptr);
+    BbSettings::Load();
+    assert(BbSettings::EngineRowValue(BbSettings::EngineRowBorderless) == "1");
+    assert(BbSettings::EngineRowValue(BbSettings::EngineRowSharpUi) == "0" && BbSettings::RestartRows(true) == 0);
+
+    std::filesystem::remove(json);
+    BbSettings::SetEngineRowValue(occlusion, "0");
+    assert(BbSettings::SaveLauncherValues() == BbSettings::LauncherSave::Done);
+    assert(!std::filesystem::exists(json) && BbSettings::LauncherSaveFailed());
+    s.widescreen = false;
+    assert(BbSettings::RestartRows(true) == BbSettings::RestartBit(BbSettings::RestartEngineSwitches));
+    s.widescreen = s.startup_widescreen;
+
+    { std::ofstream file(json, std::ios::binary); file << "{\"exp_occlusion\": tru"; }
+    BbSettings::Load();
+    assert(!BbSettings::LauncherSettingsKnown());
+    BbSettings::SetEngineRowValue(occlusion, "0");
+    assert(BbSettings::EngineRowValue(occlusion) == "0");
+    assert(BbSettings::SaveLauncherValues() == BbSettings::LauncherSave::Done);
+    assert(Read(json.c_str()) == "{\"exp_occlusion\": tru");
+    assert(BbSettings::RestartRows(true) == 0);
+
+    const BbSettings::EngineRow& audio_row = BbSettings::EngineRows[audio];
+    assert(BbSettings::EngineRowRead(audio_row, "\"bogus\"", true).empty());
+    assert(BbSettings::EngineRowRead(audio_row, "\"none\"", true) == "none");
+    assert(BbSettings::EngineRowRead(BbSettings::EngineRows[occlusion], "true", true) == "1");
+    assert(BbSettings::EngineRowRead(BbSettings::EngineRows[occlusion], "\"true\"", true) == "0");
+
+    SetEnv("LANTERN_LAUNCHER_SETTINGS", nullptr);
+    BbSettings::Load();
+    assert(!BbSettings::LauncherSettingsKnown());
+    std::filesystem::remove(json);
+    std::filesystem::remove(json + ".bak");
+    std::filesystem::remove(json + ".lock");
 }
 
 int main() {
@@ -766,9 +962,12 @@ int main() {
     assert(!BbSettings::HdrNeedsRestart(true, true, true) && !BbSettings::HdrNeedsRestart(false, false, true));
     UpscaleBeforePostRestart(path);
     RestartRowsNamed(path);
+    VramBudgetAndCameraRows(path);
     RtReflectionsSettings(path);
     MenuKeySettings(path);
     PathQualitySettings(path);
+    ControllerRows(path);
+    LauncherRows(path);
     RayEffectsLive();
     std::filesystem::remove(temporary);
     std::puts("PASS: settings save keeps other keys, menu position, live engine switches, menu key");

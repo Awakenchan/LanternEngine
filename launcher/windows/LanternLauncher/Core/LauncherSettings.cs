@@ -92,7 +92,6 @@ namespace BloodborneLauncher.Core
             ["exp_occlusion"] = false,
             ["exp_fast_draws"] = true,
             ["exp_compile_skip"] = true,
-            ["exp_vram_budget"] = true,
             // Still being tested: on in beta builds only.
             ["exp_sharp_ui"] = Updater.CurrentBeta > 0,
             ["audio_priority"] = false,
@@ -139,7 +138,7 @@ namespace BloodborneLauncher.Core
                         _data["ui_navigation"] = "sidebar";
                     }
                     if (Updater.CurrentBeta > 0 && !saved.ContainsKey("vram_budget_beta_on"))
-                        _data["exp_vram_budget"] = true;
+                        _data[VramBudget.LauncherKey] = true;
                     // 0.9.37 beta 8: beta builds write the frame statistics into the log, switched
                     // on once. Ebrietas' device losses were told apart only in the one log that had
                     // them (the game's GPU range allocator nearly empty); most reports came without.

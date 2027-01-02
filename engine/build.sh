@@ -382,7 +382,7 @@ if [[ ${1:-} == --test ]]; then
     fi
     test_ninja=()
     if wanted server; then test_ninja+=(bbnet-registration-test thd-wire-test room-wire-test room-crypto-test room-link-test room-link-errors-test room-host-test room-announce-test room-status-test room-service-test sandbox-test sandbox-mutant-test); fi
-    if wanted gpu-hooks; then test_ninja+=(engine-hooks-test frame-rate-test widescreen-test engine-menu-memory-test native-local-shadows-test frame-rate-mutant-test cheats-code-test cheats-code-mutant-test boot-install-test gx-whole-hooks-test gx-whole-hooks-mutant-test discard-kind-test discard-kind-mutant-test); fi
+    if wanted gpu-hooks; then test_ninja+=(engine-hooks-test frame-rate-test widescreen-test engine-menu-memory-test native-local-shadows-test frame-rate-mutant-test cheats-code-test cheats-code-mutant-test boot-install-test gx-whole-hooks-test gx-whole-hooks-mutant-test discard-kind-test discard-kind-mutant-test fetch-parse-test); fi
     if (( ${#test_ninja[@]} )); then ninja -C out/gpu ${BB_JOBS:+-j "$BB_JOBS"} "${test_ninja[@]}"; fi
     test_group_runtime_core() {
     "$CC" "${no_dialog[@]}" "${cstd[@]}" -O2 -g -Wall -Wextra -Werror "${threads[@]}" "${includes[@]}" -I. -Isrc -DLANTERN_SWITCH_C_STUB tests/test_pad.c "${sys_plain[@]}" out/libatrac9.a -lm "${libraries[@]}" "${test_link[@]}" -o out/pad-test
@@ -521,6 +521,12 @@ if [[ ${1:-} == --test ]]; then
     test_group_fog_scale() {
     for mutants in "" -DLANTERN_FOG_SCALE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_fog_scale.cpp -o out/fog-scale-test && timeout 60 out/fog-scale-test || exit 1; done
     }
+    test_group_fetch_shape() {
+    for mutants in "" -DLANTERN_FETCH_SHAPE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_fetch_shape.cpp -o out/fetch-shape-test && timeout 60 out/fetch-shape-test || exit 1; done
+    }
+    test_group_scissor_area() {
+    for mutants in "" -DLANTERN_SCISSOR_AREA_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_scissor_area.cpp -o out/scissor-area-test && timeout 60 out/scissor-area-test || exit 1; done
+    }
     test_group_fps_box() {
     for mutants in "" -DLANTERN_FPS_BOX_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_fps_box.cpp -o out/fps-box-test && timeout 60 out/fps-box-test || exit 1; done
     }
@@ -576,6 +582,18 @@ if [[ ${1:-} == --test ]]; then
     test_group_vram_staging() {
     for mutants in "" -DLANTERN_VRAM_STAGING_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vram_staging.cpp -o out/vram-staging-test && timeout 300 out/vram-staging-test || exit 1; done
     }
+    test_group_free_trace() {
+    for mutants in "" -DLANTERN_FREE_TRACE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_free_trace.cpp -o out/free-trace-test && timeout 300 out/free-trace-test || exit 1; done
+    }
+    test_group_image_bounds() {
+    for mutants in "" -DLANTERN_IMAGE_BOUNDS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_image_bounds.cpp -o out/image-bounds-test && timeout 300 out/image-bounds-test || exit 1; done
+    }
+    test_group_image_holders() {
+    for mutants in "" -DLANTERN_IMAGE_HOLDERS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_image_holders.cpp -o out/image-holders-test && timeout 300 out/image-holders-test || exit 1; done
+    }
+    test_group_held_image() {
+    for mutants in "" -DLANTERN_HELD_IMAGE_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_held_image.cpp -o out/held-image-test && timeout 300 out/held-image-test || exit 1; done
+    }
     test_group_ram_census() {
     "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror -I. tests/test_ram_census.cpp -o out/ram-census-test && timeout 300 out/ram-census-test || exit 1
     }
@@ -590,6 +608,9 @@ if [[ ${1:-} == --test ]]; then
     }
     test_group_gc_marks() {
     for mutants in "" -DLANTERN_GC_MARKS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_gc_marks.cpp -o out/gc-marks-test && timeout 300 out/gc-marks-test || exit 1; done
+    }
+    test_group_vram_budget() {
+    for mutants in "" -DLANTERN_VRAM_BUDGET_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_vram_budget.cpp -o out/vram-budget-test && timeout 300 out/vram-budget-test || exit 1; done
     }
     test_group_catalog_keys() {
     for mutants in "" -DLANTERN_CATALOG_KEYS_MUTANTS; do "${CXX:-clang++}" "${no_dialog[@]}" -std=c++20 -O1 -Wall -Wextra -Werror $mutants -I. tests/test_catalog_keys.cpp -o out/catalog-keys-test && timeout 60 out/catalog-keys-test $([[ -n $mutants ]] && echo --mutants) || exit 1; done
@@ -1039,6 +1060,7 @@ if [[ ${1:-} == --test ]]; then
     out/gpu/engine-hooks-test
     timeout 300 out/gpu/discard-kind-test || exit 1
     timeout 300 out/gpu/discard-kind-mutant-test --mutants || exit 1
+    timeout 300 out/gpu/fetch-parse-test || exit 1
     timeout 300 out/gpu/gx-whole-hooks-test || exit 1
     timeout 300 out/gpu/gx-whole-hooks-mutant-test > out/gx-whole-hooks-mutant.log 2>&1 || { cat out/gx-whole-hooks-mutant.log; echo "gx-whole-hooks-mutant-test: FAILED"; exit 1; }
     tail -1 out/gx-whole-hooks-mutant.log
@@ -1120,7 +1142,7 @@ if [[ ${1:-} == --test ]]; then
     out/gpu/engine-menu-memory-test
     out/gpu/native-local-shadows-test
     }
-    test_all=(runtime-core runtime-sys toml-patch game-heaps gx-records gx-fill-runs gx-whole cache-settings gx-shader-store pipeline-manifest saved-meta-memo pipeline-library creation-lift bottleneck-meter gpu-stamps gx-whole-stageb gx-whole-proof proof-box dispatch-census gx-dispatch-bind proof-capture gx-whole-owed-blocks gx-whole-targets main-jobs-barrier dcx-inflate gx-stream-plan utf8-wide ui-composition upscaler-skips shader-container dlss-rules fog-scale fps-box overlay-hold vram-line clock-line frame-rate-rules camera-timing-rules loading-rules low-latency lamp-fog-lights frame-gen-pacing vblank-watch fsr-framegen-rules low-vram vram-owners vram-area vram-targets vram-heap ram-census vram-arena vram-compact vram-staging vram-target vram-release gc-marks catalog-keys motion-history p2p-split room-bundle room-calls path-trace-rules gcn-float-rules frame-probe-rules rt-region-rules pt-replace-rules rt-reflect-rules rt-live-rules path-light-rules rt-scene-rules const-skip texset-light range-by-object target-run pipeline-ids presolve const-submit gx-texture-bind gx-index-handle gx-buffer-handles gx-constant-homes net-counts rt-memory rt-lamps light-feed pc-input menu-key party-death trophy-rules ingame-jobs kept-travel world-copy insight-sync torn-vsharps gx-whole-binds gx-owed-registers gx-whole-stage-a draw-tokens const-census ring-constants batch frame-gen-cap present-policy pacing-stats gx-sealed vram-evict texset-static vertex-census pipe-census reg-window decoder-walk gx-whole-census gx-decode-skip gx-body gx-tokens gx-dispatch-tokens gx-copy-tokens gx-skip gx-draw-state gx-readers gx-flush-census pipeline-memo server breadcrumbs-ring crash-markers gpu-cache-stamp gpu-cache-builds gpu-cache-inputs driver-cache-save scene-proxy-release submit-failures settings launcher package-switches switches inactive-switches steps scrub diag-gates gate-tools later stageb-counts packet-walk gx-texture-views draw-diag sealed-holds dynamic-state-skip main-jobs gpu-hooks)
+    test_all=(runtime-core runtime-sys toml-patch game-heaps gx-records gx-fill-runs gx-whole cache-settings gx-shader-store pipeline-manifest saved-meta-memo pipeline-library creation-lift bottleneck-meter gpu-stamps gx-whole-stageb gx-whole-proof proof-box dispatch-census gx-dispatch-bind proof-capture gx-whole-owed-blocks gx-whole-targets main-jobs-barrier dcx-inflate gx-stream-plan utf8-wide ui-composition upscaler-skips shader-container dlss-rules fog-scale fetch-shape scissor-area fps-box overlay-hold vram-line clock-line frame-rate-rules camera-timing-rules loading-rules low-latency lamp-fog-lights frame-gen-pacing vblank-watch fsr-framegen-rules low-vram vram-owners vram-area vram-targets vram-heap ram-census vram-arena vram-compact vram-staging free-trace image-bounds image-holders held-image vram-target vram-release gc-marks vram-budget catalog-keys motion-history p2p-split room-bundle room-calls path-trace-rules gcn-float-rules frame-probe-rules rt-region-rules pt-replace-rules rt-reflect-rules rt-live-rules path-light-rules rt-scene-rules const-skip texset-light range-by-object target-run pipeline-ids presolve const-submit gx-texture-bind gx-index-handle gx-buffer-handles gx-constant-homes net-counts rt-memory rt-lamps light-feed pc-input menu-key party-death trophy-rules ingame-jobs kept-travel world-copy insight-sync torn-vsharps gx-whole-binds gx-owed-registers gx-whole-stage-a draw-tokens const-census ring-constants batch frame-gen-cap present-policy pacing-stats gx-sealed vram-evict texset-static vertex-census pipe-census reg-window decoder-walk gx-whole-census gx-decode-skip gx-body gx-tokens gx-dispatch-tokens gx-copy-tokens gx-skip gx-draw-state gx-readers gx-flush-census pipeline-memo server breadcrumbs-ring crash-markers gpu-cache-stamp gpu-cache-builds gpu-cache-inputs driver-cache-save scene-proxy-release submit-failures settings launcher package-switches switches inactive-switches steps scrub diag-gates gate-tools later stageb-counts packet-walk gx-texture-views draw-diag sealed-holds dynamic-state-skip main-jobs gpu-hooks)
     gate_skipped=()
     test_order=()
     for group in "${test_all[@]}"; do

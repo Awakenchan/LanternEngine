@@ -11,6 +11,7 @@
 #include <thread>
 #include "common/recursive_lock.h"
 #include "engine/ring_constants.h"
+#include "engine/image_holders.h"
 #include "engine/const_skip.h"
 #include "engine/texset_light.h"
 #include "engine/gx_texture_bind.h"
@@ -437,8 +438,9 @@ private:
     void DepthStencilCopy(bool is_depth, bool is_stencil);
     void EliminateFastClear();
 
-    void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed) const;
-    void UpdateViewportScissorState() const;
+    void UpdateDynamicState(const GraphicsPipeline* pipeline, bool is_indexed,
+                            const RenderState& state) const;
+    void UpdateViewportScissorState(u32 area_width, u32 area_height) const;
     vk::Rect2D DrawScissor(u32 viewport) const;
     void EffectsOnFrameEnd();
     void FollowRayScene();
@@ -1393,6 +1395,9 @@ private:
     void SubmitForSignalsNow();
     /// steady_clock nanoseconds of the last submission (written by both pipeline stages).
     std::atomic<s64> last_flush_ns{0};
+    u64 cb0_uid = 0;
+    bool TargetsHold(const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) const;
+    std::vector<BbEngine::ImageHolders::Registration> image_holders;
 };
 
 } // namespace Vulkan

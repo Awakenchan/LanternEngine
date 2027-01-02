@@ -621,6 +621,10 @@ public:
         return total_memory_budget;
     }
 
+    [[nodiscard]] u64 GetLargestDeviceLocalHeap() const {
+        return largest_device_local_heap;
+    }
+
     /// Determines if a format is supported for a set of feature flags.
     [[nodiscard]] bool IsFormatSupported(vk::Format format, vk::FormatFeatureFlags2 flags) const;
 
@@ -726,6 +730,7 @@ private:
     bool supports_memory_budget{};
     bool supports_block_texel_view{};
     u64 total_memory_budget{};
+    u64 largest_device_local_heap{};
     std::vector<size_t> valid_heaps;
 };
 

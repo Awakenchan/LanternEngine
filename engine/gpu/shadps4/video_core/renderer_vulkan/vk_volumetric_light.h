@@ -13,6 +13,10 @@
 #include "video_core/renderer_vulkan/vk_contact_shadow.h"
 #include "video_core/renderer_vulkan/vk_point_shadow.h"
 
+namespace BbEngine::ImageHolders {
+struct Freed;
+}
+
 namespace Vulkan {
 class SceneTargets;
 
@@ -36,6 +40,7 @@ public:
         traced_generation = generation;
     }
     void Composite(VideoCore::ImageId fallback = {}, const char* where = "HDR post");
+    bool HoldsImage(const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) const;
 
 private:
     struct Pass {

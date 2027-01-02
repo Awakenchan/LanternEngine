@@ -16,6 +16,8 @@
 #include "video_core/texture_cache/rt_region_rules.h"
 #include "engine/loading.h"
 #include "engine/vram_return.h"
+#include "engine/free_trace.h"
+#include "engine/image_holders.h"
 #include "engine/vram_release.h"
 #include "engine/vram_targets.h"
 #include "engine/game_status.h"
@@ -23,6 +25,8 @@
 #include "engine/key_prompts.h"
 #include "engine/hud_clean.h"
 #include "engine/gc_marks.h"
+#include "engine/vram_budget.h"
+#include "bbport_settings.h"
 #include <zlib.h>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +52,7 @@
 #include "video_core/texture_cache/overlap_diagnostics.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/texture_cache/tile_manager.h"
+#include <vk_mem_alloc.h>
 #include "video_core/renderer_vulkan/vk_vram_owners.h"
 
 namespace VideoCore {
@@ -143,6 +148,23 @@ std::string_view ReuseRejection(const ImageInfo& requested, const ImageInfo& cac
     return ReusableFormat(requested, cached, binding, exact)
                ? std::string_view{} : "format or binding requires another backing image";
 }
+BbEngine::VramBudget::Pressure StartPressure(const Vulkan::Instance& instance) {
+    const bool budget_on = BbSettings::Get().startup_vram_budget;
+    const u64 vram = instance.GetLargestDeviceLocalHeap();
+    const auto& switches = Lantern::Switches::Load();
+    const auto pressure = BbEngine::VramBudget::Resolve(
+        BbEngine::VramBudget::FromBudget(budget_on, vram, instance.IsIntegrated()), switches.bb_gc_pressure_percent,
+        switches.bb_gc_pressure_seconds);
+    std::printf("Textures: vram_budget=%d, %llu MiB VRAM%s: pressure mark %llu%% of the budget, idle %llu s%s\n",
+                budget_on ? 1 : 0, static_cast<unsigned long long>(vram >> 20),
+                instance.IsIntegrated() ? " (integrated)" : "", static_cast<unsigned long long>(pressure.percent),
+                static_cast<unsigned long long>(pressure.idle_seconds),
+                BbEngine::VramBudget::Given(switches.bb_gc_pressure_percent) ||
+                        BbEngine::VramBudget::Given(switches.bb_gc_pressure_seconds)
+                    ? " (BB_GC_PRESSURE_PERCENT or BB_GC_PRESSURE_SECONDS set)"
+                    : "");
+    return pressure;
+}
 } // namespace
 
 TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
@@ -157,6 +179,27 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
     trigger_gc_samplers = max_samplers * 3 / 4;
     pressure_gc_samplers = max_samplers * 7 / 8;
     critical_gc_samplers = max_samplers * 15 / 16;
+    graveyard_holder = BbEngine::ImageHolders::Registration{
+        Lantern::Switches::Get().image_holders, "image graveyard",
+        [this](const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) {
+            std::unique_lock lk{graveyard_mutex, std::try_to_lock};
+            if (!lk.owns_lock()) {
+                return false;
+            }
+            for (const GraveImage& grave : image_graveyard) {
+                if (freed.IsSlot(grave.image_id.index, 0)) {
+                    std::snprintf(detail, size, "slot %u queued again at gc tick %llu, now %llu", grave.image_id.index,
+                                  static_cast<unsigned long long>(grave.gc_tick),
+                                  static_cast<unsigned long long>(gc_tick));
+                    return true;
+                }
+            }
+            return false;
+        }};
+
+    const auto pressure = StartPressure(instance);
+    gc_pressure_percent = pressure.percent;
+    gc_pressure_idle_seconds = pressure.idle_seconds;
 
     // Set up garbage collection parameters.
     if (!instance.CanReportMemoryUsage()) {
@@ -175,29 +218,6 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
 }
 
 namespace {
-/// bbport: discrete GPUs: the pressure mark as a share of the driver's current budget
-/// (BB_GC_PRESSURE_PERCENT, default 80; the critical mark 10 points higher). 0: shadPS4's
-/// marks only. Those keep 60% of an up to 8 GB budget vacant: on an 8 GB card the pressure
-/// mark is ~2.5 GB while the game's VRAM sits at 3.4-4.3 GB (RTX 5060, Central Yharnam), so
-/// the collector stayed in pressure mode, evicted hundreds of textures still in use (age 80
-/// submissions, about one frame), uploaded them again and waited for the GPU to write tiled
-/// render targets back. The marks never go below shadPS4's.
-u64 DiscretePressurePercent() {
-    static const u64 percent = [] {
-        const char* env = std::getenv("BB_GC_PRESSURE_PERCENT");
-        return env && env[0] ? std::min<u64>(std::strtoull(env, nullptr, 10), 85) : 80;
-    }();
-    return percent;
-}
-/// bbport: under pressure (below the critical mark) an image goes only once unused for this
-/// many seconds (BB_GC_PRESSURE_SECONDS, default 1; 0: 80 submissions as before).
-u64 PressureIdleSeconds() {
-    static const u64 seconds = [] {
-        const char* env = std::getenv("BB_GC_PRESSURE_SECONDS");
-        return std::min<u64>(env && env[0] ? std::strtoull(env, nullptr, 10) : 1, 10);
-    }();
-    return seconds;
-}
 /// bbport (GPU hang guard): the collector never frees, nor writes back, an image used in the
 /// last this many collector passes, one per guest submission and several a frame
 /// (BB_GC_RECENT_FRAMES, default 48; 0: off). The memo hits that bind most
@@ -976,6 +996,16 @@ void TextureCache::ReportTextureLookups() {
     std::fflush(stdout);
 }
 
+static void TraceRegionFree(const Image& image, u64 tick) {
+    if (!BbEngine::FreeTrace::On()) {
+        return;
+    }
+    BbEngine::FreeTrace::Note(BbEngine::FreeTrace::Path::TextureRegions, BbEngine::FreeTrace::Kind::Free,
+                              BbStats::frame_number.load(std::memory_order_relaxed), 0, image.GetHostImageSize(),
+                              image.info.guest_address,
+                              u64(reinterpret_cast<std::uintptr_t>(static_cast<VkImage>(image.GetImage()))), tick);
+}
+
 Image* TextureCache::RegionReplacement(ImageId image_id, const ImageDesc& desc) {
     ReportTextureLookups();
     if (!image_id || desc.type != BindingType::Texture) {
@@ -1048,6 +1078,7 @@ Image* TextureCache::RegionReplacement(ImageId image_id, const ImageDesc& desc) 
     const auto map_key = std::make_tuple(key.base, key.width, key.height, key.format);
     auto it = rt_regions.find(map_key);
     if (it != rt_regions.end() && !RtRegionRules::KeepRegion(it->second.source_uid, source.image_uid)) {
+        TraceRegionFree(*it->second.image, scheduler.CurrentTick());
         ReclaimUiImage(std::move(it->second.image));
         rt_regions.erase(it);
         it = rt_regions.end();
@@ -1055,6 +1086,7 @@ Image* TextureCache::RegionReplacement(ImageId image_id, const ImageDesc& desc) 
     if (it == rt_regions.end()) {
         if (rt_regions.size() >= RtRegionRules::MaxRegions) {
             for (auto& [k, region] : rt_regions) {
+                TraceRegionFree(*region.image, scheduler.CurrentTick());
                 ReclaimUiImage(std::move(region.image));
             }
             rt_regions.clear();
@@ -2536,7 +2568,7 @@ void TextureCache::GarbageCollectImages() {
         inputs.start_budget = instance.GetTotalMemoryBudget();
         inputs.used = total_used_memory;
         inputs.image_bytes = BbStats::vk_image_bytes.load(std::memory_order_relaxed);
-        inputs.percent = DiscretePressurePercent();
+        inputs.percent = gc_pressure_percent;
         inputs.forced_budget = forced_budget;
         inputs.integrated = instance.IsIntegrated();
         inputs.low_vram = low_vram_gc;
@@ -2624,8 +2656,8 @@ void TextureCache::GarbageCollectImages() {
         below_tick = gc_tick - ticks_to_destroy;
         if (!pressured && !aggresive) {
             below_tick = std::min(below_tick, idle_tick);
-        } else if (!aggresive && PressureIdleSeconds() != 0) {
-            below_tick = std::min(below_tick, gc_tick_at_second[(second - PressureIdleSeconds()) %
+        } else if (!aggresive && gc_pressure_idle_seconds != 0) {
+            below_tick = std::min(below_tick, gc_tick_at_second[(second - gc_pressure_idle_seconds) %
                                                                 gc_tick_at_second.size()]);
         }
         num_deletions = aggresive ? 40 : pressured ? 20 : 10;
@@ -2903,8 +2935,58 @@ void TextureCache::TouchImage(const Image& image) {
     lru_cache.Touch(image.lru_id, gc_tick);
 }
 
+static void TraceImageFree(const Image& image, BbEngine::FreeTrace::Kind kind, u64 tick) {
+    if (!BbEngine::FreeTrace::On()) {
+        return;
+    }
+    const u32 frame = BbStats::frame_number.load(std::memory_order_relaxed);
+    for (const auto& backing : image.backing_images) {
+        const auto& unique = backing.image;
+        if (!unique.image) {
+            continue;
+        }
+        VmaAllocationInfo info{};
+        if (unique.allocator && unique.allocation) {
+            vmaGetAllocationInfo(unique.allocator, unique.allocation, &info);
+        }
+        BbEngine::FreeTrace::Note(BbEngine::FreeTrace::Path::ImageFree, kind, frame, 0, unique.size_bytes,
+                                  image.info.guest_address,
+                                  u64(reinterpret_cast<std::uintptr_t>(static_cast<VkImage>(unique.image))), tick,
+                                  image.image_uid, u64(reinterpret_cast<std::uintptr_t>(info.deviceMemory)),
+                                  info.offset);
+    }
+}
+
+void TextureCache::CheckImageHolders(ImageId image_id, const Image& image) {
+    namespace IH = BbEngine::ImageHolders;
+    IH::Freed freed;
+    freed.uid = image.image_uid;
+    freed.slot = image_id.index;
+    freed.width = image.info.size.width;
+    freed.height = image.info.size.height;
+    const std::string format = vk::to_string(image.info.pixel_format);
+    freed.format = format.c_str();
+    freed.guest = image.info.guest_address;
+    for (const auto& backing : image.backing_images) {
+        freed.AddImage(u64(reinterpret_cast<std::uintptr_t>(static_cast<VkImage>(backing.image.image))));
+        for (const ImageViewId view_id : backing.image_view_ids) {
+            freed.AddView(u64(reinterpret_cast<std::uintptr_t>(
+                static_cast<VkImageView>(*slot_image_views[view_id].image_view))));
+        }
+    }
+    const auto print = [](const char* line) { std::printf("%s\n", line); };
+    const u32 found = IH::Global().Check(freed, print);
+    static const auto start = std::chrono::steady_clock::now();
+    const u64 now_ms = u64(std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - start).count());
+    if (IH::Global().Report(now_ms, print) || found) {
+        std::fflush(stdout);
+    }
+}
+
 void TextureCache::DeleteImage(ImageId image_id) {
     Image& image = slot_images[image_id];
+    TraceImageFree(image, BbEngine::FreeTrace::Kind::Unregister, gc_tick);
     ASSERT_MSG(!image.IsTracked(), "Image was not untracked");
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered), "Image was not unregistered");
 
@@ -2944,6 +3026,11 @@ void TextureCache::ReclaimImage(ImageId image_id) {
     // Reclaim image and any image views it references.
     scheduler.DeferOperation([this, image_id] {
         Image& image = slot_images[image_id];
+        TraceImageFree(image, BbEngine::FreeTrace::Kind::Reclaim, gc_tick);
+        static const bool holders = Lantern::Switches::Get().image_holders;
+        if (holders) {
+            CheckImageHolders(image_id, image);
+        }
         for (auto& backing : image.backing_images) {
             for (const ImageViewId image_view_id : backing.image_view_ids) {
                 slot_image_views.erase(image_view_id);

@@ -1,11 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
 #include "bbport_toggles.h"
 #include "common/assert.h"
+#include "engine/fetch_shape.h"
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 
@@ -41,6 +45,30 @@ static bool IsTypedBufferLoad(const Gcn::GcnInst& inst) {
            inst.opcode == Opcode::TBUFFER_LOAD_FORMAT_XY ||
            inst.opcode == Opcode::TBUFFER_LOAD_FORMAT_XYZ ||
            inst.opcode == Opcode::TBUFFER_LOAD_FORMAT_XYZW;
+}
+
+namespace {
+constexpr u32 kRefusedReports = 8;
+std::atomic<u32> refused_reports{0};
+
+constexpr u32 kReportedWords = 4;
+
+std::nullopt_t Refuse(const u32* code, const u32* read_end, const char* what, u32 value) {
+    if (refused_reports.fetch_add(1, std::memory_order_relaxed) < kRefusedReports) {
+        char words[kReportedWords * 9 + 1] = {};
+        const u32 shown = std::min<u32>(kReportedWords, u32(read_end - code));
+        for (u32 i = 0; i < shown; ++i) {
+            std::snprintf(words + i * 9, sizeof(words) - i * 9, " %08x", code[i]);
+        }
+        std::printf("Fetch shader at %p refused on the %s: %s %u; first words%s\n",
+                    static_cast<const void*>(code),
+                    bb_fault_recovers_only ? "thread ahead of the GPU thread (draw preparation or object motion)"
+                                           : "GPU command thread",
+                    what, value, words);
+        std::fflush(stdout);
+    }
+    return std::nullopt;
+}
 }
 
 const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base) {
@@ -91,6 +119,9 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
         }
 
         if (inst.inst_class == InstClass::ScalarMemRd) {
+            if (!BbEngine::FetchShape::LoadFits(inst.dst[0].code)) {
+                return Refuse(code, code_slice.position(), "a record load into s", inst.dst[0].code);
+            }
             loads[inst.dst[0].code] = VsharpLoad{inst.control.smrd.offset, inst.src[0].code * 2};
             continue;
         }
@@ -98,19 +129,22 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
         if (inst.opcode == Opcode::V_ADD_I32) {
             const auto vgpr = inst.dst[0].code;
             const auto sgpr = s8(inst.src[0].code);
-            switch (vgpr) {
-            case 0: // V0 is always the vertex offset
+            switch (BbEngine::FetchShape::OffsetOf(vgpr)) {
+            case BbEngine::FetchShape::Offset::Vertex:
                 data.vertex_offset_sgpr = sgpr;
                 break;
-            case 3: // V3 is always the instance offset
+            case BbEngine::FetchShape::Offset::Instance:
                 data.instance_offset_sgpr = sgpr;
                 break;
-            default:
-                UNREACHABLE();
+            case BbEngine::FetchShape::Offset::Unknown:
+                return Refuse(code, code_slice.position(), "v_add_i32 into v", vgpr);
             }
         }
 
         if (inst.inst_class == InstClass::VectorMemBufFmt) {
+            if (!BbEngine::FetchShape::RecordFits(inst.src[2].code)) {
+                return Refuse(code, code_slice.position(), "an element load from record s", inst.src[2].code * 4);
+            }
             // SRSRC is in units of 4 SPGRs while SBASE is in pairs of SGPRs
             const u32 base_sgpr = inst.src[2].code * 4;
             auto& attrib = data.attributes.emplace_back();

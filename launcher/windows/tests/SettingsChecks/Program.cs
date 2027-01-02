@@ -230,21 +230,23 @@ try
         Require(SavesFolder.Same(packageA.ToUpperInvariant(), packageA), "Windows paths compare without case");
 
     var engine = new LauncherSettings();
+    var engineIni = new IniFile(Path.Combine(Path.GetTempPath(), "lantern-engine-features-" + Guid.NewGuid().ToString("N") + ".ini"));
+    engineIni.Load();
     foreach (var key in EngineFeatures.Keys)
     {
         Require(LauncherSettings.Default(key) is JsonValue flag && flag.TryGetValue<bool>(out _), "Every engine feature has an on/off default: " + key);
         engine.Set(key, !EngineFeatures.Default(key));
     }
     Require(EngineFeatures.Keys.Any(EngineFeatures.Default) && EngineFeatures.Keys.Any(k => !EngineFeatures.Default(k)), "Engine features are on and off by default");
-    Require(EngineFeatures.Changed(engine).Count() == EngineFeatures.Keys.Length, "Every flipped engine feature counts as changed");
-    Require(EnginePreset.Current(engine) != EnginePreset.New, "Flipped features leave the New preset");
-    EngineFeatures.Reset(engine);
+    Require(EngineFeatures.Changed(engine, engineIni).Count() == EngineFeatures.Keys.Length, "Every flipped engine feature counts as changed");
+    Require(EnginePreset.Current(engine, engineIni) != EnginePreset.New, "Flipped features leave the New preset");
+    EngineFeatures.Reset(engine, engineIni);
     foreach (var key in EngineFeatures.Keys)
         Require(engine.Bool(key) == EngineFeatures.Default(key), "Reset brings the engine feature back to its default: " + key);
-    Require(!EngineFeatures.Changed(engine).Any(), "Nothing is changed after a reset");
-    Require(EnginePreset.Current(engine) == EnginePreset.New, "A reset puts the engine preset back to New");
-    EngineFeatures.Reset(engine);
-    Require(!EngineFeatures.Changed(engine).Any(), "A second reset changes nothing");
+    Require(!EngineFeatures.Changed(engine, engineIni).Any(), "Nothing is changed after a reset");
+    Require(EnginePreset.Current(engine, engineIni) == EnginePreset.New, "A reset puts the engine preset back to New");
+    EngineFeatures.Reset(engine, engineIni);
+    Require(!EngineFeatures.Changed(engine, engineIni).Any(), "A second reset changes nothing");
 
     var source = new DirectoryInfo(AppContext.BaseDirectory);
     while (source != null && !File.Exists(Path.Combine(source.FullName, "LanternLauncher", "Views", "EnginePage.cs")))

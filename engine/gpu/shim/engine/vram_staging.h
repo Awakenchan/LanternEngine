@@ -21,7 +21,7 @@ inline constexpr std::uint32_t kPaceSeconds = 2;
 #ifdef LANTERN_VRAM_STAGING_MUTANTS
 enum class Mutant : std::uint8_t { None, OnByDefault, BusyTaken, HeldTaken, RecentTaken, NewestFirst, KeepIgnored,
                                    NvidiaReturns, LargeCardReturns, ApuEverywhere, KeepAlwaysFloor, SettleIgnored,
-                                   NoPace, ApuFloorIgnored, SettledWithoutLoad, KeptTrimmedIdle, kCount };
+                                   NoPace, ApuFloorIgnored, SettledWithoutLoad, KeptTrimmedIdle, QuickTrimEverywhere, kCount };
 inline Mutant selected_mutant = Mutant::None;
 inline bool Mutated(Mutant mutant) {
     return selected_mutant == mutant;
@@ -34,6 +34,12 @@ inline bool Mutated(Mutant mutant) {
 inline bool Enabled(const char* text) {
     if (LANTERN_VRAM_STAGING_MUTATED(OnByDefault)) return !text || text[0] != '0';
     return text && text[0] == '1';
+}
+
+inline bool QuickTrim(const char* text, bool low_vram_amd) {
+    if (text && text[0]) return text[0] != '0';
+    if (LANTERN_VRAM_STAGING_MUTATED(QuickTrimEverywhere)) return true;
+    return low_vram_amd;
 }
 
 inline bool IdleTrim(bool keep_on, bool device_local) {

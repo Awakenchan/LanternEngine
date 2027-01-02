@@ -20,6 +20,7 @@
     <Compile Include="../../LanternLauncher/Core/OnlineStatus.cs" Link="OnlineStatus.cs" />
     <Compile Include="../../LanternLauncher/Core/EngineJobSettings.cs" Link="EngineJobSettings.cs" />
     <Compile Include="../../LanternLauncher/Core/EngineCrashSummary.cs" Link="EngineCrashSummary.cs" />
+    <Compile Include="../../LanternLauncher/Core/VramBudget.cs" Link="VramBudget.cs" />
     <Compile Include="../../LanternLauncher/Core/PngPixels.cs" Link="PngPixels.cs" />
     <Compile Include="../../LanternLauncher/Core/TrophyIcons.cs" Link="TrophyIcons.cs" />
     <Compile Include="../../LanternLauncher/Core/TrophySound.cs" Link="TrophySound.cs" />

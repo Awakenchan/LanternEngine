@@ -27,6 +27,11 @@ void TestSwitch() {
     Expect(Staging::Enabled("1"), "LANTERN_STAGING_VRAM_KEEP=1 turns it on");
     Expect(!Staging::IdleTrim(true, true), "with the keep on, idle VRAM staging is left to the keep (bbhost)");
     Expect(Staging::IdleTrim(false, true), "keep off: idle VRAM staging trimmed as before");
+    Expect(!Staging::QuickTrim(nullptr, false), "unset on a card that is not a low-VRAM AMD: VRAM staging keeps the 0.9.43 trim (3000 idle frames, 512 MiB kept)");
+    Expect(Staging::QuickTrim(nullptr, true), "unset on a low-VRAM AMD: the quick trim as in 0.9.43");
+    Expect(!Staging::QuickTrim("0", true), "BB_LOW_VRAM_STAGING=0 turns the quick trim off everywhere");
+    Expect(Staging::QuickTrim("1", false), "BB_LOW_VRAM_STAGING=1 turns the quick trim on everywhere (the 0.9.44 beta 1 default)");
+    Expect(!Staging::QuickTrim("", false), "an empty value is unset");
     Expect(Staging::IdleTrim(true, false), "keep on: host staging trimmed as before");
 }
 

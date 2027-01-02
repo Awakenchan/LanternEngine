@@ -2,6 +2,7 @@
 #include "bbport_overlay.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -32,6 +33,7 @@
 #include "engine/fog_scale.h"
 #include "engine/fps_box.h"
 #include "engine/vram_line.h"
+#include "engine/vram_budget.h"
 #include "engine/clock_line.h"
 #include "engine/graphics.h"
 #include "engine/online_fixes.h"
@@ -955,6 +957,76 @@ void PictureSection() {
     ImGui::EndDisabled();
 }
 
+void RestartNote(bool needed) {
+    if (needed) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", BbSettings::MenuText("Applied when the game restarts.",
+                                                       "Применяется после перезапуска игры."));
+    }
+}
+
+void RestartCheckbox(const char* english, std::atomic<bool>& value, bool at_start, const char* hint) {
+    if (const char* label = Item(english)) {
+        Checkbox(label, value);
+        Hint((std::string(BbSettings::MenuText(hint)) + ". " +
+              BbSettings::MenuText("Applied when the game restarts.", "Применяется после перезапуска игры."))
+                 .c_str());
+        RestartNote(value.load(std::memory_order_relaxed) != at_start);
+    }
+}
+
+void OnAtRestartCheckbox(const char* english, std::atomic<bool>& value, bool at_start, const char* hint) {
+    if (const char* label = Item(english)) {
+        Checkbox(label, value);
+        Hint((std::string(BbSettings::MenuText(hint)) + ". " +
+              BbSettings::MenuText("Turning it off applies at once; turning it on is applied when the game restarts."))
+                 .c_str());
+        RestartNote(value.load(std::memory_order_relaxed) && !at_start);
+    }
+}
+
+void RestartSlider(const char* english, std::atomic<int>& value, int at_start, int lo, int hi, const char* format,
+                   const char* hint) {
+    if (const char* label = Item(english)) {
+        int v = value.load(std::memory_order_relaxed);
+        if (ImGui::SliderInt(label, &v, lo, hi, format, ImGuiSliderFlags_AlwaysClamp)) {
+            Store(value, std::clamp(v, lo, hi), true);
+        }
+        Hint(((hint ? std::string(BbSettings::MenuText(hint)) + ". " : std::string()) +
+              BbSettings::MenuText("Applied when the game restarts.", "Применяется после перезапуска игры."))
+                 .c_str());
+        RestartNote(value.load(std::memory_order_relaxed) != at_start);
+    }
+}
+
+void RestartChoice(const char* english, std::atomic<int>& value, int at_start, std::span<const int> values,
+                   std::span<const char* const> names, const char* hint) {
+    if (const char* label = Item(english)) {
+        Choice(label, value, values, names);
+        Hint((std::string(BbSettings::MenuText(hint)) + ". " +
+              BbSettings::MenuText("Applied when the game restarts.", "Применяется после перезапуска игры."))
+                 .c_str());
+        RestartNote(value.load(std::memory_order_relaxed) != at_start);
+    }
+}
+
+void StartLevelItem(const char* english, const char* russian, std::atomic<int>& value, int at_start,
+                    std::span<const char* const> names, bool memory_note) {
+    const char* label = Item(english, russian);
+    if (!label) {
+        return;
+    }
+    const int last = int(names.size()) - 1;
+    int level = std::clamp(value.load(std::memory_order_relaxed), 0, last);
+    if (ImGui::Combo(label, &level, names.data(), int(names.size()))) {
+        Store(value, std::clamp(level, 0, last), true);
+    }
+    const std::string restart = BbSettings::MenuText("Applied when the game restarts.", "Применяется после перезапуска игры.");
+    Hint(memory_note ? (std::string(BbSettings::MenuText("Needs more video memory", "Нужно больше видеопамяти")) + ". " + restart).c_str()
+                     : restart.c_str());
+    RestartNote(value.load(std::memory_order_relaxed) != at_start);
+}
+
 void EffectsSection() {
     auto& s = BbSettings::Get();
     Section("Game effects (restart required)", "Эффекты игры (после перезапуска)");
@@ -977,6 +1049,35 @@ void EffectsSection() {
             ImGui::EndCombo();
         }
     }
+    if (const char* label = Item("Follow camera")) {
+        const char* names[] = {BbSettings::MenuText("Original (the game's camera)"), "FPS++"};
+        const bool plus = s.follow_camera_fps_plus.load(std::memory_order_relaxed);
+        if (ImGui::BeginCombo(label, names[plus ? 1 : 0])) {
+            if (ImGui::Selectable(names[0], !plus)) {
+                Store(s.follow_camera_fps_plus, false, true);
+            }
+            if (plus) {
+                ImGui::Selectable(names[1], true);
+            }
+            ImGui::EndCombo();
+        }
+        Hint((std::string(BbSettings::MenuText(
+                  "Original keeps the game's camera distance, angle and follow speed at 60 FPS and above")) +
+              ". " + BbSettings::MenuText("Applied when the game restarts.", "Применяется после перезапуска игры."))
+                 .c_str());
+        RestartNote(plus != s.startup_follow_camera_fps_plus);
+    }
+    const char* own = BbSettings::MenuText("Game's own", "Как в игре");
+    const char* sun_levels[] = {own, "4096", "8192"};
+    StartLevelItem("Sun shadow resolution", "Разрешение теней солнца", s.graphics_shadow_resolution,
+                   s.startup_shadow_resolution, sun_levels, true);
+    const char* lamp_levels[] = {own, BbSettings::MenuText("High", "Высокое"),
+                                 BbSettings::MenuText("Very high", "Очень высокое")};
+    StartLevelItem("Lamp shadow resolution", "Разрешение теней ламп", s.graphics_local_shadow_resolution,
+                   s.startup_local_shadow_resolution, lamp_levels, true);
+    const char* blur_levels[] = {own, BbSettings::MenuText("High", "Высокое")};
+    StartLevelItem("Motion blur quality", "Качество размытия в движении", s.graphics_motion_blur_quality,
+                   s.startup_motion_blur_quality, blur_levels, false);
     for (int e = 0; e < BbSettings::EffectFirstLighting; ++e) {
         const auto& effect = BbSettings::Effects[e];
         const char* label = Item(effect.label, effect.label_ru);
@@ -1819,11 +1920,60 @@ void OutputSection() {
     }
 }
 
+void EngineRowItem(int r);
+
+void WindowSection() {
+    auto& s = BbSettings::Get();
+    Section("Window (restart required)");
+    if (BbSettings::LauncherSettingsKnown()) {
+        EngineRowItem(BbSettings::EngineRowSharpUi);
+    }
+    RestartCheckbox("Fullscreen", s.fullscreen, s.startup_fullscreen, "The game covers the whole screen");
+    if (BbSettings::LauncherSettingsKnown()) {
+        EngineRowItem(BbSettings::EngineRowBorderless);
+    }
+    OnAtRestartCheckbox("Widescreen", s.widescreen, s.startup_widescreen,
+                        "Outputs that are not 16:9 (21:9, 32:9, 16:10, 5:4) with the right field of view and the UI "
+                        "kept in shape");
+}
+
+void MenusSection() {
+    auto& s = BbSettings::Get();
+    Section("Menus (restart required)");
+    RestartCheckbox("4K menus", s.ui_4k, s.startup_ui_4k,
+                    "Menus, icons and item pictures upscaled 4x on your PC from your own game files. Build them on "
+                    "the launcher's Graphics page first");
+    RestartCheckbox("2K menu detail", s.ui_2k, s.startup_ui_2k,
+                    "Draws the upscaled menus at half their built size. They use a quarter of the video memory and "
+                    "stay as sharp as a 1440p or smaller screen can show. Needs 4K menus");
+}
+
+void LanternFeaturesSection() {
+    auto& s = BbSettings::Get();
+    Section("Lantern features (restart required)");
+    RestartCheckbox("Lantern menus in the game", s.pc_menus, s.startup_pc_menus,
+                    "The PC menus Lantern Engine adds to the game: the extra pages in System (PC graphics, controls, "
+                    "camera), the title screen's entries and the Altar of Despair's rebirth. Off: only the game's own "
+                    "menus, as on PS4");
+    RestartCheckbox("Hunter's Dream Mirror", s.change_appearance, s.startup_change_appearance,
+                    "The Dream's mirror opens the appearance editor (the unused \"Put on Disguise\")");
+    RestartCheckbox("Rebirth at the Altar", s.rebirth, s.startup_rebirth,
+                    "The Altar of Despair offers Rebirth: your stats go back to your origin's, the Blood Echoes are "
+                    "refunded, and it can be undone");
+}
+
 void CameraSection() {
     auto& s = BbSettings::Get();
     Section("PC Camera");
     if (WholeSection() && Shown("PC Camera")) {
         ImGui::TextDisabled("%s", BbSettings::MenuText("Enable PC Camera in the launcher before starting; changes here are live."));
+    }
+    if (const char* label = Item("Camera tuning", "Настройка камеры")) {
+        Checkbox(label, s.camera_controls);
+        Hint((std::string(BbSettings::MenuText("Turns the three settings below on", "Включает три настройки ниже")) + ". " +
+              BbSettings::MenuText("Applied when the game restarts.", "Применяется после перезапуска игры."))
+                 .c_str());
+        RestartNote(s.camera_controls.load(std::memory_order_relaxed) != s.startup_camera_controls);
     }
     if (const char* label = Item("Camera FOV scale")) {
         Slider(label, s.camera_fov_scale, 1.0f, 1.5f);
@@ -2064,11 +2214,100 @@ void FpsSection() {
 void MouseSection() {
     auto& s = BbSettings::Get();
     Section("Mouse", "Мышь");
+    OnAtRestartCheckbox("PC controls", s.pc_controls, s.startup_pc_controls,
+                        "The keyboard and mouse layout; off keeps the gamepad-style keys");
+    RestartCheckbox("Jump on its own key", s.jump_key, s.startup_jump_key,
+                    "The Jump key (left stick click, L3; Left Ctrl by default) jumps at once, sprinting or not, and the "
+                    "dodge button always dodges. Off: a second press of the dodge button while sprinting jumps, as on "
+                    "PS4. Needs the game's own action script");
+    if (const char* label = Item("Mouse camera")) {
+        Checkbox(label, s.mouse_camera);
+        Hint(BbSettings::MenuText("The mouse turns the game's own camera by raw counts, at any frame rate"));
+    }
+    if (const char* label = Item("Mouse in menus")) {
+        Checkbox(label, s.mouse_menu);
+        Hint(BbSettings::MenuText("The mouse becomes a pointer in the game's menus: hover and click items"));
+    }
+    if (const char* label = Item("Move and look in menus")) {
+        Checkbox(label, s.menu_move);
+        Hint(BbSettings::MenuText(
+            "With a menu open in the world, the movement and look keys stay your character's and the arrow keys move "
+            "through the menu. The mouse turns the camera while Mouse in menus is off"));
+    }
+    if (const char* label = Item("Mouse sensitivity")) {
+        int sensitivity = s.mouse_sensitivity.load(std::memory_order_relaxed);
+        if (ImGui::SliderInt(label, &sensitivity, -10, 20, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+            Store(s.mouse_sensitivity, sensitivity, true);
+        }
+        Hint(BbSettings::MenuText("5 is the default; below 0 for high-DPI mice (each step 20% slower)"));
+    }
+    if (const char* label = Item("Invert horizontal")) {
+        Checkbox(label, s.mouse_invert_x);
+    }
+    if (const char* label = Item("Invert vertical")) {
+        Checkbox(label, s.mouse_invert_y);
+    }
+    if (const char* label = Item("Camera auto-rotation")) {
+        Checkbox(label, s.mouse_auto_rotation);
+        Hint(BbSettings::MenuText("Let the camera turn by itself with movement, as with a gamepad"));
+    }
+    if (const char* label = Item("Button prompts")) {
+        static constexpr int values[] = {BbSettings::PromptsAuto, BbSettings::PromptsKeyboard,
+                                         BbSettings::PromptsController};
+        const char* names[] = {BbSettings::MenuText("Automatic (default)"), BbSettings::MenuText("Keyboard"),
+                               BbSettings::MenuText("Controller")};
+        static_assert(std::size(names) == std::size(values));
+        Choice(label, s.button_prompts, values, names);
+        Hint(BbSettings::MenuText(
+            "The button icons in the game's menus and prompts. Automatic shows your keys while the keyboard or mouse "
+            "is in use, and the controller's buttons with a controller"));
+    }
+    if (const char* label = Item("Controller icons")) {
+        static constexpr int values[] = {BbSettings::PadIconsAuto, BbSettings::PadIconsPlayStation,
+                                         BbSettings::PadIconsXbox};
+        const char* names[] = {BbSettings::MenuText("Automatic (default)"), "PlayStation", "Xbox"};
+        static_assert(std::size(names) == std::size(values));
+        Choice(label, s.pad_icons, values, names);
+        Hint(BbSettings::MenuText(
+            "The controller's buttons in the game's menus and prompts. Automatic shows PlayStation buttons with a "
+            "PlayStation controller and Xbox buttons with any other"));
+    }
     if (const char* label = Item("Hide mouse cursor", "Скрывать курсор мыши")) {
         Checkbox(label, s.hide_cursor);
         Hint(BbSettings::MenuText("Hidden 2 seconds after the mouse stops moving; moving it brings it back.",
                                   "Скрывается через 2 секунды после остановки мыши; движение возвращает его."));
     }
+}
+
+void ControllerSection() {
+    auto& s = BbSettings::Get();
+    Section("Controller (restart required)");
+    RestartCheckbox("Swap sticks", s.pad_swap_sticks, s.startup_pad_swap_sticks,
+                    "Move with the right stick and look with the left");
+    RestartCheckbox("Invert camera left / right", s.pad_invert_look_x, s.startup_pad_invert_look_x,
+                    "The camera stick's horizontal direction");
+    RestartCheckbox("Invert camera up / down", s.pad_invert_look_y, s.startup_pad_invert_look_y,
+                    "The camera stick's vertical direction");
+    RestartSlider("Stick dead zone", s.pad_deadzone, s.startup_pad_deadzone, 0, 30, "%d%%",
+                  "Ignores small stick movement, for sticks that drift. 0 = off (the game's own)");
+    static constexpr int modes[] = {BbSettings::TrackpadAuto, BbSettings::TrackpadCamera, BbSettings::TrackpadMove,
+                                    BbSettings::TrackpadTouch, BbSettings::TrackpadOff};
+    const char* left_names[] = {BbSettings::MenuText("Automatic (touch surface)"), BbSettings::MenuText("Camera"),
+                                BbSettings::MenuText("Movement"), BbSettings::MenuText("PS4 touch surface"),
+                                BbSettings::MenuText("Off")};
+    const char* right_names[] = {BbSettings::MenuText("Automatic (camera)"), left_names[1], left_names[2],
+                                 left_names[3], left_names[4]};
+    static_assert(std::size(left_names) == std::size(modes) && std::size(right_names) == std::size(modes));
+    RestartChoice("Left trackpad", s.pad_trackpad_left, s.startup_pad_trackpad_left, modes, left_names,
+                  "Steam Deck and Steam Controller. Its click and its four directions can also be bound to any action");
+    RestartChoice("Right trackpad", s.pad_trackpad_right, s.startup_pad_trackpad_right, modes, right_names,
+                  "Camera turns while your finger moves, like a mouse");
+    RestartSlider("Trackpad camera speed", s.pad_trackpad_sensitivity, s.startup_pad_trackpad_sensitivity,
+                  BbSettings::PadSpeedMin, BbSettings::PadSpeedMax, "%d%%", nullptr);
+    RestartCheckbox("Gyro camera", s.pad_gyro_camera, s.startup_pad_gyro_camera,
+                    "Turn the camera by moving the controller (Steam, DualSense, DualShock 4, Switch Pro)");
+    RestartSlider("Gyro camera speed", s.pad_gyro_sensitivity, s.startup_pad_gyro_sensitivity,
+                  BbSettings::PadSpeedMin, BbSettings::PadSpeedMax, "%d%%", nullptr);
 }
 
 void MenuKeySection() {
@@ -2407,7 +2646,127 @@ void StepsSection() {
     for (int i = 0; i < Lantern::kStepCount; ++i) StepRow(Lantern::StepId(i));
 }
 
-enum Tab : int { TabUpscaling, TabDisplay, TabPicture, TabGameplay, TabInterface, TabCoop, TabSteps, TabCount };
+void EngineRowItem(int r) {
+    const BbSettings::EngineRow& row = BbSettings::EngineRows[r];
+    const char* label = Item(row.title);
+    if (!label) {
+        return;
+    }
+    ImGui::PushID(r);
+    const std::string now = BbSettings::EngineRowValue(r);
+    std::string chosen = now;
+    bool changed = false;
+    switch (row.kind) {
+    case BbSettings::EngineRowKind::Feature:
+    case BbSettings::EngineRowKind::Toggle: {
+        bool on = now == row.on;
+        if (ImGui::Checkbox(label, &on)) {
+            chosen = on ? row.on : row.off;
+            changed = true;
+        }
+        break;
+    }
+    case BbSettings::EngineRowKind::Choice: {
+        int index = -1;
+        for (std::size_t i = 0; i < row.options.size(); ++i) {
+            if (now == row.options[i].value) index = int(i);
+        }
+        const char* shown = index >= 0 ? BbSettings::MenuText(row.options[std::size_t(index)].label) : now.c_str();
+        if (ImGui::BeginCombo(label, shown)) {
+            for (std::size_t i = 0; i < row.options.size(); ++i) {
+                if (ImGui::Selectable(BbSettings::MenuText(row.options[i].label), int(i) == index)) {
+                    chosen = row.options[i].value;
+                    changed = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        break;
+    }
+    case BbSettings::EngineRowKind::Text: {
+        static int editing = -1;
+        static std::array<std::array<char, BbSettings::EngineRowTextMax + 1>, BbSettings::EngineRowCount> buffers{};
+        auto& buffer = buffers[std::size_t(r)];
+        if (editing != r) {
+            const std::size_t length = std::min(now.size(), BbSettings::EngineRowTextMax);
+            std::memcpy(buffer.data(), now.data(), length);
+            buffer[length] = '\0';
+        }
+        ImGui::InputText(label, buffer.data(), buffer.size());
+        if (ImGui::IsItemActive()) {
+            editing = r;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            std::string_view typed(buffer.data());
+            while (!typed.empty() && (typed.front() == ' ' || typed.front() == '\t')) typed.remove_prefix(1);
+            while (!typed.empty() && (typed.back() == ' ' || typed.back() == '\t')) typed.remove_suffix(1);
+            chosen = std::string(typed);
+            changed = true;
+        }
+        if (editing == r && !ImGui::IsItemActive()) {
+            editing = -1;
+        }
+        break;
+    }
+    }
+    if (changed && chosen != now) {
+        BbSettings::SetEngineRowValue(r, std::move(chosen));
+        dirty = true;
+    }
+    Hint((std::string(BbSettings::MenuText(row.hint)) + ". " +
+          BbSettings::MenuText("Applied when the game restarts.", "Применяется после перезапуска игры."))
+             .c_str());
+    RestartNote(BbSettings::EngineRowValue(r) != BbSettings::EngineRowStartValue(r));
+    ImGui::PopID();
+}
+
+void EngineSection() {
+    auto& s = BbSettings::Get();
+    Section("Engine page (restart required)");
+    if (!BbSettings::LauncherSettingsKnown()) {
+        if (WholeSection() && Shown("Engine page (restart required)")) {
+            ImGui::TextDisabled("%s", BbSettings::MenuText(
+                                          "Start the game from the launcher to change these here: they are saved in "
+                                          "the launcher's settings."));
+        }
+        return;
+    }
+    if (const char* label = Item("Engine preset")) {
+        const char* names[] = {BbSettings::MenuText("New (recommended)"), BbSettings::MenuText("Legacy (0.9.33)"),
+                               BbSettings::MenuText("Custom")};
+        static_assert(std::size(names) == BbSettings::EnginePresetCount);
+        const int preset = BbSettings::EnginePresetNow();
+        if (ImGui::BeginCombo(label, names[preset])) {
+            for (int p = 0; p < BbSettings::EnginePresetCustom; ++p) {
+                if (ImGui::Selectable(names[p], p == preset)) {
+                    BbSettings::SetEnginePreset(p);
+                    dirty = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        Hint((std::string(BbSettings::MenuText(
+                  "New is the current engine. Legacy runs it the way 0.9.33 did: try it if the game crashes or draws "
+                  "something wrong. Sets Faster draw thread, No shader freezes and Use more VRAM for textures")) +
+              ". " + BbSettings::MenuText("Applied when the game restarts.", "Применяется после перезапуска игры."))
+                 .c_str());
+        RestartNote(BbSettings::EngineRowValue(BbSettings::EngineRowFastDraws) !=
+                        BbSettings::EngineRowStartValue(BbSettings::EngineRowFastDraws) ||
+                    BbSettings::EngineRowValue(BbSettings::EngineRowCompileSkip) !=
+                        BbSettings::EngineRowStartValue(BbSettings::EngineRowCompileSkip) ||
+                    s.vram_budget.load(std::memory_order_relaxed) != s.startup_vram_budget);
+    }
+    if (BbSettings::LauncherSaveFailed() && WholeSection()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s",
+                           BbSettings::MenuText("The launcher's settings could not be written; the next change tries "
+                                                "again."));
+    }
+    for (int r = 0; r < BbSettings::EngineRowPageCount; ++r) {
+        EngineRowItem(r);
+    }
+}
+
+enum Tab : int { TabUpscaling, TabDisplay, TabPicture, TabGameplay, TabInterface, TabCoop, TabEngine, TabSteps, TabCount };
 
 int VisibleTabs() {
     return Lantern::Switches::Get().steps_menu ? TabCount : TabSteps;
@@ -2420,6 +2779,7 @@ const char* TabTitle(int tab) {
     case TabPicture: return BbSettings::MenuText("Picture", "Изображение");
     case TabGameplay: return BbSettings::MenuText("Gameplay", "Игра");
     case TabCoop: return BbSettings::MenuText("Co-op", "Совместная игра");
+    case TabEngine: return BbSettings::MenuText("Engine", "Движок");
     case TabSteps: return BbSettings::MenuText("Steps");
     default: return BbSettings::MenuText("Interface", "Интерфейс");
     }
@@ -2500,6 +2860,24 @@ void EngineDisplaySection() {
             "Как готовые кадры попадают на экран. Цепочка показа окна создаётся заново на следующем кадре, как после "
             "изменения размера; режим, которого нет у дисплея, заменяется доступным.")).c_str());
     }
+    if (const char* label = Item("Use more VRAM for textures", "Больше VRAM для текстур")) {
+        Checkbox(label, s.vram_budget);
+        Hint((std::string(BbSettings::MenuText(
+                  "Keeps textures in video memory up to 80% of the card instead of about 40%, so they aren't thrown out "
+                  "and loaded again (the cause of most stutters on 8 GB cards)",
+                  "Хранит текстуры в видеопамяти до 80% объёма карты вместо примерно 40%, чтобы они не выгружались и не "
+                  "загружались снова (главная причина подтормаживаний на картах с 8 ГБ)")) +
+              ". " + BbSettings::MenuText("Applied when the game restarts.", "Применяется после перезапуска игры."))
+                 .c_str());
+        RestartNote(s.vram_budget.load(std::memory_order_relaxed) != s.startup_vram_budget);
+        const auto& switches = Lantern::Switches::Get();
+        if (BbEngine::VramBudget::Given(switches.bb_gc_pressure_percent) ||
+            BbEngine::VramBudget::Given(switches.bb_gc_pressure_seconds)) {
+            ImGui::TextDisabled("%s", BbSettings::MenuText(
+                                          "BB_GC_PRESSURE_PERCENT or BB_GC_PRESSURE_SECONDS is set for this run and wins over this setting.",
+                                          "Для этого запуска задана BB_GC_PRESSURE_PERCENT или BB_GC_PRESSURE_SECONDS, и она важнее этой настройки."));
+        }
+    }
     if (const char* label = Item("Low latency", "Низкая задержка")) {
         Checkbox(label, s.low_latency);
         Hint(WithSavedNote(BbSettings::MenuText(
@@ -2573,6 +2951,7 @@ void DrawTab(int tab) {
         break;
     case TabDisplay:
         OutputSection();
+        WindowSection();
         HdrSection();
         EngineDisplaySection();
         break;
@@ -2580,9 +2959,11 @@ void DrawTab(int tab) {
         PictureSection();
         EngineLookSection();
         EffectsSection();
+        MenusSection();
         break;
     case TabGameplay:
         CameraSection();
+        LanternFeaturesSection();
         CheatsSection();
         break;
     case TabCoop:
@@ -2590,12 +2971,16 @@ void DrawTab(int tab) {
         CoopOptionsSection();
         VoiceSection();
         break;
+    case TabEngine:
+        EngineSection();
+        break;
     case TabSteps:
         StepsSection();
         RtTuningSection();
         break;
     default:
         FpsSection();
+        ControllerSection();
         MenuKeySection();
         break;
     }

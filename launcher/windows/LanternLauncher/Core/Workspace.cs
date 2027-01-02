@@ -176,6 +176,8 @@ namespace BloodborneLauncher.Core
             EngineSwitches.Ini = Ini;
             if (Paths.IsPortDir(Paths.PortDir) && EngineSwitches.MoveLiveSettings(Settings, Ini, SaveIniNow))
                 SaveSoon();
+            if (Paths.IsPortDir(Paths.PortDir) && VramBudget.Move(Settings, Ini, SaveIniNow))
+                SaveSoon();
             if (Paths.IsPortDir(Paths.PortDir) && Ini.Raw("dlss_preset")?.ToLowerInvariant() is "e" or "f")
             {
                 Ini.Set("dlss_preset", "auto");

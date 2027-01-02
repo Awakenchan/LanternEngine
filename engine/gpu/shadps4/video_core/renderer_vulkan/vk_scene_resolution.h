@@ -11,6 +11,9 @@
 #include "video_core/texture_cache/image.h"
 
 namespace VideoCore { class TextureCache; }
+namespace BbEngine::ImageHolders {
+struct Freed;
+}
 namespace Vulkan {
 class Instance;
 class Runtime;
@@ -39,6 +42,7 @@ public:
         vk::ImageView view;
         vk::ImageLayout layout;
         vk::ImageUsageFlags usage;
+        vk::Extent3D extent{};
     };
     Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&);
     Target Read(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
@@ -75,6 +79,7 @@ public:
         return entries.size();
     }
     void DropForgotten();
+    bool HoldsImage(const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) const;
     bool debug = false; ///< BB_SCENE_DEBUG frame: print resolves and fills
 private:
     struct Entry {

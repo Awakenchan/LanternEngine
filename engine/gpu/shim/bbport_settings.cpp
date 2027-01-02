@@ -12,6 +12,7 @@
 #include "input/menu_key.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -334,8 +335,43 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.pad_icons = mode < 0 ? PadIconsAuto : mode;
     } else if (key == "mouse_sensitivity") {
         v.mouse_sensitivity=std::clamp(i,-10,20);
+    } else if (key == "jump_key") {
+        v.jump_key = value == "1";
+    } else if (key == "pad_swap_sticks") {
+        v.pad_swap_sticks = i != 0;
+    } else if (key == "pad_invert_look_x") {
+        v.pad_invert_look_x = i != 0;
+    } else if (key == "pad_invert_look_y") {
+        v.pad_invert_look_y = i != 0;
+    } else if (key == "pad_gyro_camera") {
+        v.pad_gyro_camera = i != 0;
+    } else if (key == "pad_deadzone") {
+        v.pad_deadzone = std::clamp(i, 0, PadDeadzoneMax);
+    } else if (key == "pad_trackpad_sensitivity") {
+        v.pad_trackpad_sensitivity = std::clamp(i, PadSpeedMin, PadSpeedMax);
+    } else if (key == "pad_gyro_sensitivity") {
+        v.pad_gyro_sensitivity = std::clamp(i, PadSpeedMin, PadSpeedMax);
+    } else if (key == "pad_trackpad_left" || key == "pad_trackpad_right") {
+        int mode = TrackpadAuto;
+        for (int m = 0; m < TrackpadCount; ++m) {
+            if (value.rfind(TrackpadNames[m], 0) == 0) {
+                mode = m;
+            }
+        }
+        (key == "pad_trackpad_left" ? v.pad_trackpad_left : v.pad_trackpad_right) = mode;
     } else if (key == "camera_controls") {
         v.camera_controls = i != 0;
+    } else if (key == "ui_4k") {
+        v.ui_4k = value != "0";
+    } else if (key == "ui_2k") {
+        v.ui_2k = value == "1";
+    } else if (key == "camera_tuning") {
+        std::string lower(value);
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return char(std::tolower(c)); });
+        v.follow_camera_fps_plus = lower == "fps++";
+    } else if (key == "vram_budget") {
+        v.vram_budget = value != "0";
     } else if (key == "change_appearance") {
         v.change_appearance = i != 0;
     } else if (key == "rebirth") {
@@ -590,7 +626,8 @@ SaveStore& g_save_store = *new SaveStore;
 SaveQueue& g_save_queue = *new SaveQueue;
 std::atomic<bool> g_settings_write_failed{false};
 std::atomic<std::uint32_t> g_settings_load_failures{0};
-std::atomic<std::uint32_t> g_settings_dropped{0};
+std::atomic<std::uint32_t> g_settings_overdue{0};
+std::atomic<std::uint32_t> g_settings_given_up{0};
 std::atomic<std::uint32_t> g_settings_read_failures{0};
 std::atomic<std::uint32_t> g_settings_replace_failures{0};
 std::atomic<std::uint32_t> g_settings_lock_failures{0};
@@ -938,6 +975,26 @@ SaveResult SaveKeys(const KeyList& keys) {
     return same ? SaveResult::Unchanged : SaveResult::Written;
 }
 
+std::chrono::milliseconds SaveRetryDelay(int attempt) {
+    return SaveRetryFirstDelay * (1 << std::min(attempt, SaveRetryAttempts - 1));
+}
+
+void NoteSaveOverdue() {
+    if (g_settings_overdue.fetch_add(1, std::memory_order_relaxed) == 0) {
+        std::printf("Settings: lantern.ini still could not be saved after %d tries; the save is kept and tried again "
+                    "every %lld ms until it is written\n",
+                    SaveRetryAttempts + 1, static_cast<long long>(SaveRetryDelay(SaveRetryAttempts).count()));
+    }
+}
+
+void NoteSaveGivenUp(SaveResult result) {
+    if (g_settings_given_up.fetch_add(1, std::memory_order_relaxed) == 0) {
+        std::printf("Settings: lantern.ini could not be %s after %d tries; this change is not saved and the menu says so; "
+                    "the next change tries again\n",
+                    result == SaveResult::Unreadable ? "read" : "replaced", SaveRetryAttempts + 1);
+    }
+}
+
 void SaveWorker() {
     auto& queue = g_save_queue;
     std::unique_lock lock{queue.mutex};
@@ -953,20 +1010,26 @@ void SaveWorker() {
         queue.pending = false;
         queue.busy = true;
         lock.unlock();
-        const SaveResult result = SaveKeys(keys);
+        SaveResult result = SaveKeys(keys);
+        if (SaveLauncherValues() == LauncherSave::Retry && !Retryable(result)) {
+            result = SaveResult::NotLocked;
+        }
         lock.lock();
-        if (Retryable(result) && attempt < SaveRetryAttempts) {
-            const auto delay = SaveRetryFirstDelay * (1 << attempt);
-            ++attempt;
+        const bool lock_busy = result == SaveResult::NotLocked;
+        if (Retryable(result) && !lock_busy && attempt >= SaveRetryAttempts) {
+            NoteSaveGivenUp(result);
+        } else if (Retryable(result)) {
+            if (attempt == SaveRetryAttempts) {
+                NoteSaveOverdue();
+            }
+            const auto delay = SaveRetryDelay(attempt);
+            attempt = std::min(attempt + 1, SaveRetryAttempts + 1);
             queue.wake.wait_for(lock, delay, [&] { return queue.fresh; });
             if (!queue.fresh) {
                 queue.keys = std::move(keys);
             }
             queue.pending = true;
             continue;
-        }
-        if (Retryable(result)) {
-            g_settings_dropped.fetch_add(1, std::memory_order_relaxed);
         }
         attempt = 0;
         queue.busy = false;
@@ -1126,10 +1189,470 @@ void ApplyEngineSwitchEnv(Values& v) {
 
 }
 
+namespace {
+
+struct JsonMember {
+    std::string key;
+    std::size_t begin = 0;
+    std::size_t end = 0;
+};
+
+struct JsonTop {
+    std::vector<JsonMember> members;
+    std::size_t close = 0;
+};
+
+constexpr int JsonDepthMax = 64;
+
+void AppendUtf8(std::string& out, std::uint32_t code) {
+    if (code < 0x80) {
+        out += char(code);
+    } else if (code < 0x800) {
+        out += char(0xC0 | (code >> 6));
+        out += char(0x80 | (code & 0x3F));
+    } else if (code < 0x10000) {
+        out += char(0xE0 | (code >> 12));
+        out += char(0x80 | ((code >> 6) & 0x3F));
+        out += char(0x80 | (code & 0x3F));
+    } else {
+        out += char(0xF0 | (code >> 18));
+        out += char(0x80 | ((code >> 12) & 0x3F));
+        out += char(0x80 | ((code >> 6) & 0x3F));
+        out += char(0x80 | (code & 0x3F));
+    }
+}
+
+class JsonScan {
+public:
+    explicit JsonScan(std::string_view text) : text_(text) {}
+
+    std::optional<JsonTop> Top() {
+        pos_ = text_.substr(0, Utf8Bom.size()) == Utf8Bom ? Utf8Bom.size() : 0;
+        Space();
+        if (!Eat('{')) return std::nullopt;
+        JsonTop top;
+        Space();
+        if (Peek() == '}') {
+            top.close = pos_++;
+        } else {
+            while (true) {
+                Space();
+                std::string key;
+                if (!String(&key)) return std::nullopt;
+                Space();
+                if (!Eat(':')) return std::nullopt;
+                Space();
+                const std::size_t begin = pos_;
+                if (!Value(1)) return std::nullopt;
+                top.members.push_back({std::move(key), begin, pos_});
+                Space();
+                if (Eat(',')) continue;
+                if (Peek() != '}') return std::nullopt;
+                top.close = pos_++;
+                break;
+            }
+        }
+        Space();
+        if (pos_ != text_.size()) return std::nullopt;
+        return top;
+    }
+
+    std::optional<std::string> Text() {
+        pos_ = 0;
+        std::string out;
+        if (!String(&out) || pos_ != text_.size()) return std::nullopt;
+        return out;
+    }
+
+private:
+    char Peek() const { return pos_ < text_.size() ? text_[pos_] : '\0'; }
+
+    bool Eat(char c) {
+        if (pos_ < text_.size() && text_[pos_] == c) {
+            ++pos_;
+            return true;
+        }
+        return false;
+    }
+
+    void Space() {
+        while (pos_ < text_.size() &&
+               (text_[pos_] == ' ' || text_[pos_] == '\t' || text_[pos_] == '\n' || text_[pos_] == '\r')) {
+            ++pos_;
+        }
+    }
+
+    bool Word(std::string_view word) {
+        if (text_.substr(pos_, word.size()) != word) return false;
+        pos_ += word.size();
+        return true;
+    }
+
+    bool Digits() {
+        const std::size_t start = pos_;
+        while (pos_ < text_.size() && text_[pos_] >= '0' && text_[pos_] <= '9') ++pos_;
+        return pos_ > start;
+    }
+
+    bool Number() {
+        Eat('-');
+        if (!Digits()) return false;
+        if (Eat('.') && !Digits()) return false;
+        if (Peek() == 'e' || Peek() == 'E') {
+            ++pos_;
+            if (Peek() == '+' || Peek() == '-') ++pos_;
+            if (!Digits()) return false;
+        }
+        return true;
+    }
+
+    bool Hex4(std::uint32_t& code) {
+        if (pos_ + 4 > text_.size()) return false;
+        code = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char c = text_[pos_++];
+            const int digit = c >= '0' && c <= '9'   ? c - '0'
+                              : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                              : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                                     : -1;
+            if (digit < 0) return false;
+            code = code * 16 + std::uint32_t(digit);
+        }
+        return true;
+    }
+
+    bool String(std::string* out) {
+        if (!Eat('"')) return false;
+        while (pos_ < text_.size()) {
+            const char c = text_[pos_++];
+            if (c == '"') return true;
+            if (static_cast<unsigned char>(c) < 0x20) return false;
+            if (c != '\\') {
+                if (out) *out += c;
+                continue;
+            }
+            if (pos_ >= text_.size()) return false;
+            const char escape = text_[pos_++];
+            char plain = 0;
+            switch (escape) {
+            case '"': plain = '"'; break;
+            case '\\': plain = '\\'; break;
+            case '/': plain = '/'; break;
+            case 'b': plain = '\b'; break;
+            case 'f': plain = '\f'; break;
+            case 'n': plain = '\n'; break;
+            case 'r': plain = '\r'; break;
+            case 't': plain = '\t'; break;
+            case 'u': {
+                std::uint32_t code = 0;
+                if (!Hex4(code)) return false;
+                if (code >= 0xD800 && code < 0xDC00) {
+                    std::uint32_t low = 0;
+                    if (!Word("\\u") || !Hex4(low) || low < 0xDC00 || low >= 0xE000) return false;
+                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                } else if (code >= 0xDC00 && code < 0xE000) {
+                    return false;
+                }
+                if (out) AppendUtf8(*out, code);
+                continue;
+            }
+            default: return false;
+            }
+            if (out) *out += plain;
+        }
+        return false;
+    }
+
+    bool Value(int depth) {
+        if (depth > JsonDepthMax) return false;
+        switch (Peek()) {
+        case '{':
+            ++pos_;
+            Space();
+            if (Eat('}')) return true;
+            while (true) {
+                Space();
+                if (!String(nullptr)) return false;
+                Space();
+                if (!Eat(':')) return false;
+                Space();
+                if (!Value(depth + 1)) return false;
+                Space();
+                if (Eat(',')) continue;
+                return Eat('}');
+            }
+        case '[':
+            ++pos_;
+            Space();
+            if (Eat(']')) return true;
+            while (true) {
+                Space();
+                if (!Value(depth + 1)) return false;
+                Space();
+                if (Eat(',')) continue;
+                return Eat(']');
+            }
+        case '"': return String(nullptr);
+        case 't': return Word("true");
+        case 'f': return Word("false");
+        case 'n': return Word("null");
+        default: return Number();
+        }
+    }
+
+    std::string_view text_;
+    std::size_t pos_ = 0;
+};
+
+std::string JsonQuoted(std::string_view value) {
+    std::string out = "\"";
+    for (const char c : value) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += c;
+        } else if (static_cast<unsigned char>(c) < 0x20) {
+            char escape[8];
+            std::snprintf(escape, sizeof escape, "\\u%04x", unsigned(static_cast<unsigned char>(c)));
+            out += escape;
+        } else {
+            out += c;
+        }
+    }
+    out += '"';
+    return out;
+}
+
+std::optional<std::string> JsonWithValues(std::string_view text, const std::map<std::string, std::string, std::less<>>& values) {
+    std::string out(text);
+    for (const auto& [key, literal] : values) {
+        const std::optional<JsonTop> top = JsonScan(out).Top();
+        if (!top) return std::nullopt;
+        const auto found = std::find_if(top->members.begin(), top->members.end(),
+                                        [&](const JsonMember& m) { return m.key == key; });
+        if (found != top->members.end()) {
+            out.replace(found->begin, found->end - found->begin, literal);
+        } else if (top->members.empty()) {
+            out.insert(top->close, "\n  " + JsonQuoted(key) + ": " + literal + "\n");
+        } else {
+            out.insert(top->members.back().end, ",\n  " + JsonQuoted(key) + ": " + literal);
+        }
+    }
+    return out;
+}
+
+struct LauncherStore {
+    std::mutex mutex;
+    std::string path;
+    bool known = false;
+    bool failed = false;
+    std::array<std::string, EngineRowCount> now;
+    std::array<std::string, EngineRowCount> start;
+    std::map<std::string, std::string, std::less<>> pending;
+};
+
+LauncherStore& g_launcher_store = *new LauncherStore;
+std::atomic<std::uint32_t> g_launcher_save_failures{0};
+
+std::string EngineRowLiteral(const EngineRow& row, const std::string& value) {
+    if (row.kind == EngineRowKind::Feature) return value == "1" ? "true" : "false";
+    return JsonQuoted(value);
+}
+
+void LoadLauncherValues() {
+    LauncherStore& store = g_launcher_store;
+    const std::scoped_lock lock{store.mutex};
+    store.known = false;
+    store.failed = false;
+    store.pending.clear();
+    const char* path = EnvText("LANTERN_LAUNCHER_SETTINGS");
+    store.path = path ? path : "";
+    for (int r = 0; r < EngineRowCount; ++r) {
+        store.now[std::size_t(r)] = EngineRowFallback(EngineRows[r]);
+    }
+    if (!path) return;
+    const SettingsFileText file = ReadSettingsFile(path);
+    if (file.state != SettingsFileState::Read) {
+        std::printf("Settings: the launcher's settings (%s) could not be read; the Engine rows of the menu are off\n",
+                    path);
+        return;
+    }
+    const std::optional<JsonTop> top = JsonScan(file.text).Top();
+    if (!top) {
+        std::printf("Settings: the launcher's settings (%s) are not a JSON object; the Engine rows of the menu are off\n",
+                    path);
+        return;
+    }
+    for (const JsonMember& member : top->members) {
+        const int r = EngineRowIndex(member.key);
+        if (r >= 0) {
+            store.now[std::size_t(r)] =
+                EngineRowRead(EngineRows[r], std::string_view(file.text).substr(member.begin, member.end - member.begin), true);
+        }
+    }
+    store.start = store.now;
+    store.known = true;
+}
+
+}
+
+bool EngineRowText(const EngineRow& row, std::string_view value) {
+    switch (row.kind) {
+    case EngineRowKind::Feature: return value == "1" || value == "0";
+    case EngineRowKind::Toggle: return !value.empty() && (value == row.on || value == row.off);
+    case EngineRowKind::Choice:
+        return !value.empty() && std::any_of(row.options.begin(), row.options.end(),
+                                             [&](const EngineRowOption& o) { return value == o.value; });
+    case EngineRowKind::Text:
+        return !value.empty() && value.size() <= EngineRowTextMax &&
+               std::none_of(value.begin(), value.end(), [](char c) { return static_cast<unsigned char>(c) < 0x20; });
+    }
+    return false;
+}
+
+std::string EngineRowRead(const EngineRow& row, std::string_view json_value, bool present) {
+    if (!present) return row.fallback;
+    if (row.kind == EngineRowKind::Feature) {
+        return json_value == "true" ? "1" : json_value == "false" ? "0" : row.fallback;
+    }
+    const std::optional<std::string> text = JsonScan(json_value).Text();
+    return text && EngineRowText(row, *text) ? *text : std::string(row.fallback);
+}
+
+std::string EngineRowFallback(const EngineRow& row) {
+    if (!row.run_env) return row.fallback;
+    const char* value = std::getenv(row.run_env);
+    return value && row.run_on && std::strcmp(value, row.run_on) == 0 ? row.on : row.off;
+}
+
+bool LauncherSettingsKnown() {
+    const std::scoped_lock lock{g_launcher_store.mutex};
+    return g_launcher_store.known;
+}
+
+bool LauncherSaveFailed() {
+    const std::scoped_lock lock{g_launcher_store.mutex};
+    return g_launcher_store.failed;
+}
+
+std::string EngineRowValue(int row) {
+    if (row < 0 || row >= EngineRowCount) return {};
+    const std::scoped_lock lock{g_launcher_store.mutex};
+    return g_launcher_store.now[std::size_t(row)];
+}
+
+std::string EngineRowStartValue(int row) {
+    if (row < 0 || row >= EngineRowCount) return {};
+    const std::scoped_lock lock{g_launcher_store.mutex};
+    return g_launcher_store.start[std::size_t(row)];
+}
+
+void SetEngineRowValue(int row, std::string value) {
+    if (row < 0 || row >= EngineRowCount) return;
+    const EngineRow& info = EngineRows[row];
+    if (!value.empty() && !EngineRowText(info, value)) return;
+    if (value.empty() && info.kind == EngineRowKind::Feature) return;
+    LauncherStore& store = g_launcher_store;
+    const std::scoped_lock lock{store.mutex};
+    if (!store.known || store.now[std::size_t(row)] == value) return;
+    store.pending.insert_or_assign(info.key, EngineRowLiteral(info, value));
+    store.now[std::size_t(row)] = std::move(value);
+}
+
+bool EngineRowsChanged() {
+    const std::scoped_lock lock{g_launcher_store.mutex};
+    if (!g_launcher_store.known) return false;
+    for (int r = 0; r < EngineRowPageCount; ++r) {
+        if (g_launcher_store.now[std::size_t(r)] != g_launcher_store.start[std::size_t(r)]) return true;
+    }
+    return false;
+}
+
+bool EngineRowChanged(int row) {
+    if (row < 0 || row >= EngineRowCount) return false;
+    const std::scoped_lock lock{g_launcher_store.mutex};
+    return g_launcher_store.known && g_launcher_store.now[std::size_t(row)] != g_launcher_store.start[std::size_t(row)];
+}
+
+int EnginePresetNow() {
+    const bool fast = EngineRowValue(EngineRowFastDraws) == "1";
+    const bool skip = EngineRowValue(EngineRowCompileSkip) == "1";
+    const bool vram = Get().vram_budget.load(std::memory_order_relaxed);
+    if (fast && skip && vram) return EnginePresetNew;
+    if (!fast && !skip && !vram) return EnginePresetLegacy;
+    return EnginePresetCustom;
+}
+
+void SetEnginePreset(int preset) {
+    if (preset != EnginePresetNew && preset != EnginePresetLegacy) return;
+    const std::string value = preset == EnginePresetNew ? "1" : "0";
+    SetEngineRowValue(EngineRowFastDraws, value);
+    SetEngineRowValue(EngineRowCompileSkip, value);
+    Get().vram_budget = preset == EnginePresetNew;
+}
+
+LauncherSave SaveLauncherValues() {
+    LauncherStore& store = g_launcher_store;
+    std::map<std::string, std::string, std::less<>> pending;
+    std::string path;
+    {
+        const std::scoped_lock lock{store.mutex};
+        if (!store.known || store.pending.empty()) return LauncherSave::Done;
+        pending = store.pending;
+        path = store.path;
+    }
+    bool written = false;
+    bool retry = false;
+    const SettingsFileLock file_lock{path + ".lock"};
+    if (!file_lock.held()) {
+        retry = true;
+    } else {
+        const SettingsFileText before = ReadSettingsFile(path.c_str());
+        if (before.state == SettingsFileState::Unreadable) {
+            retry = true;
+        } else if (before.state == SettingsFileState::Read) {
+            const std::optional<std::string> text = JsonWithValues(before.text, pending);
+            if (text && *text == before.text) {
+                written = true;
+            } else if (text) {
+                written = WriteReplace((path + ".bak").c_str(), before.text) && WriteReplace(path.c_str(), *text);
+                retry = !written;
+            }
+        }
+    }
+    const std::scoped_lock lock{store.mutex};
+    if (written || !retry) {
+        for (const auto& [key, literal] : pending) {
+            const auto now = store.pending.find(key);
+            if (now != store.pending.end() && now->second == literal) store.pending.erase(now);
+        }
+    }
+    store.failed = !written;
+    if (!written && !retry && g_launcher_save_failures.fetch_add(1, std::memory_order_relaxed) == 0) {
+        std::printf("Settings: the launcher's settings (%s) are missing or not a JSON object; the Engine rows are not "
+                    "saved\n",
+                    path.c_str());
+    }
+    return retry ? LauncherSave::Retry : LauncherSave::Done;
+}
+
 void Load() {
     auto& v = Get();
     ResetEngineSwitches(v);
     SetMenuKeyName(BbMenuKey::kDefaultName);
+    v.vram_budget = true;
+    v.ui_4k = true;
+    v.ui_2k = false;
+    v.follow_camera_fps_plus = false;
+    v.jump_key = false;
+    v.pad_swap_sticks = false;
+    v.pad_invert_look_x = false;
+    v.pad_invert_look_y = false;
+    v.pad_gyro_camera = false;
+    v.pad_deadzone = 0;
+    v.pad_trackpad_left = TrackpadAuto;
+    v.pad_trackpad_right = TrackpadAuto;
+    v.pad_trackpad_sensitivity = 100;
+    v.pad_gyro_sensitivity = 100;
     for (int e = 0; e < EffectCount; ++e) {
         v.effects[e] = Effects[e].default_on;
     }
@@ -1192,6 +1715,8 @@ void Load() {
     v.startup_ao_quality = v.graphics_ao_quality;
     v.startup_shadow_resolution = v.graphics_shadow_resolution;
     v.startup_local_shadow_resolution = v.graphics_local_shadow_resolution;
+    v.startup_vram_budget = v.vram_budget;
+    v.startup_camera_controls = v.camera_controls;
     v.startup_object_motion = v.object_motion;
     v.startup_rt_reflections = v.rt_reflections;
     for (int e = 0; e < EffectCount; ++e) {
@@ -1203,6 +1728,26 @@ void Load() {
         std::printf("Path tracing: off for this run (BB_PATH_TRACING=0)\n");
     }
     v.startup_model_lod = v.model_lod;
+    v.startup_ui_4k = v.ui_4k;
+    v.startup_ui_2k = v.ui_2k;
+    v.startup_follow_camera_fps_plus = v.follow_camera_fps_plus;
+    v.startup_fullscreen = v.fullscreen;
+    v.startup_widescreen = v.widescreen;
+    v.startup_pc_controls = v.pc_controls;
+    v.startup_pc_menus = v.pc_menus;
+    v.startup_rebirth = v.rebirth;
+    v.startup_change_appearance = v.change_appearance;
+    v.startup_jump_key = v.jump_key;
+    v.startup_pad_swap_sticks = v.pad_swap_sticks;
+    v.startup_pad_invert_look_x = v.pad_invert_look_x;
+    v.startup_pad_invert_look_y = v.pad_invert_look_y;
+    v.startup_pad_gyro_camera = v.pad_gyro_camera;
+    v.startup_pad_deadzone = v.pad_deadzone;
+    v.startup_pad_trackpad_left = v.pad_trackpad_left;
+    v.startup_pad_trackpad_right = v.pad_trackpad_right;
+    v.startup_pad_trackpad_sensitivity = v.pad_trackpad_sensitivity;
+    v.startup_pad_gyro_sensitivity = v.pad_gyro_sensitivity;
+    LoadLauncherValues();
     v.startup_output_res = v.output_res;
     v.startup_live_resolution = v.live_resolution;
     v.startup_hdr = v.hdr;
@@ -1285,6 +1830,28 @@ std::uint64_t RestartRows(bool optiscaler_loaded) {
     mark(RestartAoQuality, v.graphics_ao_quality != v.startup_ao_quality);
     mark(RestartSunShadowResolution, v.graphics_shadow_resolution != v.startup_shadow_resolution);
     mark(RestartLampShadowResolution, v.graphics_local_shadow_resolution != v.startup_local_shadow_resolution);
+    mark(RestartVramBudget, v.vram_budget != v.startup_vram_budget);
+    mark(RestartCameraTuning, v.camera_controls != v.startup_camera_controls);
+    mark(RestartUi4k, v.ui_4k != v.startup_ui_4k);
+    mark(RestartUi2k, v.ui_2k != v.startup_ui_2k);
+    mark(RestartFollowCamera, v.follow_camera_fps_plus != v.startup_follow_camera_fps_plus);
+    mark(RestartFullscreen, v.fullscreen != v.startup_fullscreen);
+    mark(RestartWidescreen, v.widescreen && !v.startup_widescreen);
+    mark(RestartPcControls, v.pc_controls && !v.startup_pc_controls);
+    mark(RestartPcMenus, v.pc_menus != v.startup_pc_menus);
+    mark(RestartRebirth, v.rebirth != v.startup_rebirth);
+    mark(RestartMirror, v.change_appearance != v.startup_change_appearance);
+    mark(RestartJumpKey, v.jump_key != v.startup_jump_key);
+    mark(RestartController,
+         v.pad_swap_sticks != v.startup_pad_swap_sticks || v.pad_invert_look_x != v.startup_pad_invert_look_x ||
+             v.pad_invert_look_y != v.startup_pad_invert_look_y || v.pad_gyro_camera != v.startup_pad_gyro_camera ||
+             v.pad_deadzone != v.startup_pad_deadzone || v.pad_trackpad_left != v.startup_pad_trackpad_left ||
+             v.pad_trackpad_right != v.startup_pad_trackpad_right ||
+             v.pad_trackpad_sensitivity != v.startup_pad_trackpad_sensitivity ||
+             v.pad_gyro_sensitivity != v.startup_pad_gyro_sensitivity);
+    mark(RestartSharpUi, EngineRowChanged(EngineRowSharpUi));
+    mark(RestartBorderless, EngineRowChanged(EngineRowBorderless));
+    mark(RestartEngineSwitches, EngineRowsChanged());
     mark(RestartFrameGen, FrameGenNeedsRestart(v.frame_gen, v.startup_frame_gen, v.fsr_fg_running));
     mark(RestartResolution, ResolutionNeedsRestart());
     mark(RestartOptiScaler, optiscaler_loaded && (v.optiscaler_compat != v.startup_optiscaler.compat ||
@@ -1448,6 +2015,10 @@ KeyList CurrentKeys() {
     put("graphics_contrast",fixed(v.graphics_contrast,2));
     put("graphics_hue",fixed(v.graphics_hue,0));
     put("camera_controls", flag(v.camera_controls));
+    put("ui_4k", flag(v.ui_4k));
+    put("ui_2k", flag(v.ui_2k));
+    put("camera_tuning", v.follow_camera_fps_plus ? "fps++" : "original");
+    put("vram_budget", flag(v.vram_budget));
     put("widescreen",flag(v.widescreen));
     put("pc_controls",flag(v.pc_controls));
     put("mouse_camera",flag(v.mouse_camera));
@@ -1460,6 +2031,16 @@ KeyList CurrentKeys() {
     put("mouse_sensitivity",std::to_string(v.mouse_sensitivity.load()));
     put("button_prompts", ButtonPromptsNames[std::clamp(v.button_prompts.load(), 0, PromptsCount - 1)]);
     put("pad_icons", PadIconsNames[std::clamp(v.pad_icons.load(), 0, PadIconsCount - 1)]);
+    put("jump_key", flag(v.jump_key));
+    put("pad_swap_sticks", flag(v.pad_swap_sticks));
+    put("pad_invert_look_x", flag(v.pad_invert_look_x));
+    put("pad_invert_look_y", flag(v.pad_invert_look_y));
+    put("pad_deadzone", std::to_string(std::clamp(v.pad_deadzone.load(), 0, PadDeadzoneMax)));
+    put("pad_trackpad_left", TrackpadNames[std::clamp(v.pad_trackpad_left.load(), 0, TrackpadCount - 1)]);
+    put("pad_trackpad_right", TrackpadNames[std::clamp(v.pad_trackpad_right.load(), 0, TrackpadCount - 1)]);
+    put("pad_trackpad_sensitivity", std::to_string(std::clamp(v.pad_trackpad_sensitivity.load(), PadSpeedMin, PadSpeedMax)));
+    put("pad_gyro_camera", flag(v.pad_gyro_camera));
+    put("pad_gyro_sensitivity", std::to_string(std::clamp(v.pad_gyro_sensitivity.load(), PadSpeedMin, PadSpeedMax)));
     put("change_appearance", flag(v.change_appearance));
     put("rebirth", flag(v.rebirth));
     put("camera_fov_scale", fixed(v.camera_fov_scale, 2));
@@ -1536,7 +2117,8 @@ SaveFailures SaveFailureCounts() {
             g_settings_replace_failures.load(std::memory_order_relaxed),
             g_settings_lock_failures.load(std::memory_order_relaxed),
             g_settings_load_failures.load(std::memory_order_relaxed),
-            g_settings_dropped.load(std::memory_order_relaxed)};
+            g_settings_overdue.load(std::memory_order_relaxed),
+            g_settings_given_up.load(std::memory_order_relaxed)};
 }
 
 float PresetScale(int preset) {

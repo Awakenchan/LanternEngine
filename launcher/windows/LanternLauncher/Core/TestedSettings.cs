@@ -19,7 +19,7 @@ namespace BloodborneLauncher.Core
             new("dlss_auto_exposure", L.T("DLSS auto exposure"), "1", "0"),
             new("exp_vram_cleanup", L.T("VRAM cleanup"), "1", "1", true),
             new("exp_frame_pacing", L.T("Precise frame pacing"), "1", "1", true),
-            new("exp_vram_budget", L.T("Use more VRAM for textures"), "1", "1", true),
+            new(VramBudget.IniKey, L.T("Use more VRAM for textures"), "1", "1"),
             new("exp_thread_priority", L.T("Graphics threads first"), "1", "1", true),
             new("exp_sleep_spin", L.T("Shorter sleep spin"), "1", "1", true),
             new("exp_async_pipelines", L.T("Background shader compiling"), "1", "1", true),

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "video_core/renderer_vulkan/vk_volumetric_light.h"
+#include "engine/image_holders.h"
 
 #include <algorithm>
 #include <utility>
@@ -661,4 +662,18 @@ void VolumetricLight::Composite(VideoCore::ImageId fallback, const char* where) 
             After(cmd);
         });
 }
+}
+
+namespace Vulkan {
+
+bool VolumetricLight::HoldsImage(const BbEngine::ImageHolders::Freed& freed, char* detail,
+                                 std::size_t size) const {
+    if (scene && freed.IsSlot(scene.index, scene_uid)) {
+        std::snprintf(detail, size, "HDR scene slot %u uid %llu", scene.index,
+                      static_cast<unsigned long long>(scene_uid));
+        return true;
+    }
+    return false;
+}
+
 }

@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/logging/log.h"
+#include "engine/image_bounds.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/image_view.h"
+
+#include <cstdio>
 
 #include <magic_enum/magic_enum.hpp>
 
@@ -117,18 +120,47 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         aspect = vk::ImageAspectFlagBits::eStencil;
     }
 
+    namespace Bounds = BbEngine::ImageBounds;
+    const auto& backing_ci = image.backing->image.image_ci;
+    const auto view_type = ConvertImageViewType(info.type);
+    const Bounds::Range levels =
+        Bounds::ClampRange(info.range.base.level, info.range.extent.levels, backing_ci.mipLevels);
+    const u32 total_layers =
+        backing_ci.imageType == vk::ImageType::e3D && view_type != vk::ImageViewType::e3D
+            ? Bounds::MipExtent({backing_ci.extent.width, backing_ci.extent.height, backing_ci.extent.depth},
+                                levels.base)
+                  .depth
+            : backing_ci.arrayLayers;
+    const Bounds::Range layers =
+        Bounds::ClampRange(info.range.base.layer, info.range.extent.layers, total_layers);
+    if (!Bounds::Same(levels, {info.range.base.level, info.range.extent.levels}) ||
+        !Bounds::Same(layers, {info.range.base.layer, info.range.extent.layers})) {
+        if (Bounds::Get().ShouldReport(Bounds::Site::View)) {
+            std::printf("Bounds: %s of image %ux%u %s guest %#llx asked levels %u+%u layers %u+%u, the image "
+                        "holds %u levels %u layers; clamped to levels %u+%u layers %u+%u\n",
+                        Bounds::SiteName(Bounds::Site::View), backing_ci.extent.width, backing_ci.extent.height,
+                        vk::to_string(backing_ci.format).c_str(),
+                        static_cast<unsigned long long>(image.info.guest_address), info.range.base.level,
+                        info.range.extent.levels, info.range.base.layer, info.range.extent.layers,
+                        backing_ci.mipLevels, total_layers, levels.base, levels.count, layers.base, layers.count);
+            std::fflush(stdout);
+        }
+    }
+
+    min_lod_ci.minLod = std::min(min_lod_ci.minLod, static_cast<float>(levels.base + levels.count - 1));
+
     const vk::ImageViewCreateInfo image_view_ci = {
         .pNext = &usage_ci,
         .image = image.GetImage(),
-        .viewType = ConvertImageViewType(info.type),
+        .viewType = view_type,
         .format = instance.GetSupportedFormat(format, image.format_features),
         .components = info.mapping,
         .subresourceRange{
             .aspectMask = aspect,
-            .baseMipLevel = info.range.base.level,
-            .levelCount = info.range.extent.levels,
-            .baseArrayLayer = info.range.base.layer,
-            .layerCount = info.range.extent.layers,
+            .baseMipLevel = levels.base,
+            .levelCount = levels.count,
+            .baseArrayLayer = layers.base,
+            .layerCount = layers.count,
         },
     };
     if (!IsViewTypeCompatible(info.type, image.info.type)) {

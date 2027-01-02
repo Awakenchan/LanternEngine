@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -176,6 +177,10 @@ static_assert(sizeof(ButtonPromptsNames) / sizeof(ButtonPromptsNames[0]) == Prom
 enum PadIcons : int { PadIconsAuto = 0, PadIconsPlayStation = 1, PadIconsXbox = 2, PadIconsCount };
 inline constexpr const char* PadIconsNames[] = {"auto", "playstation", "xbox"};
 static_assert(sizeof(PadIconsNames) / sizeof(PadIconsNames[0]) == PadIconsCount);
+enum Trackpad : int { TrackpadAuto = 0, TrackpadCamera, TrackpadMove, TrackpadTouch, TrackpadOff, TrackpadCount };
+inline constexpr const char* TrackpadNames[] = {"auto", "camera", "move", "touch", "off"};
+static_assert(sizeof(TrackpadNames) / sizeof(TrackpadNames[0]) == TrackpadCount);
+inline constexpr int PadDeadzoneMax = 50, PadSpeedMin = 10, PadSpeedMax = 400;
 
 inline constexpr int AnisoDefault = 16;
 inline constexpr int AnisoChoices[] = {16, 8, 4, 2, 0};
@@ -286,13 +291,19 @@ struct Values {
     std::atomic<bool> motion_blur_held{false};
     std::atomic<bool> effects[EffectCount]{};
     std::atomic<bool> camera_controls{false};
+    std::atomic<bool> vram_budget{true};
     std::atomic<bool> widescreen{true},pc_controls{true},mouse_camera{true},mouse_menu{true};
     std::atomic<bool> menu_move{false};
     std::atomic<bool> mouse_invert_x{false},mouse_invert_y{false},mouse_auto_rotation{false};
     std::atomic<bool> pc_menus{true};
+    std::atomic<bool> ui_4k{true}, ui_2k{false}, follow_camera_fps_plus{false};
     std::atomic<int> mouse_sensitivity{5};
     std::atomic<int> button_prompts{PromptsAuto};
     std::atomic<int> pad_icons{PadIconsAuto};
+    std::atomic<bool> jump_key{false}, pad_swap_sticks{false}, pad_invert_look_x{false}, pad_invert_look_y{false},
+        pad_gyro_camera{false};
+    std::atomic<int> pad_deadzone{0}, pad_trackpad_left{TrackpadAuto}, pad_trackpad_right{TrackpadAuto},
+        pad_trackpad_sensitivity{100}, pad_gyro_sensitivity{100};
     std::atomic<bool> change_appearance{false}, rebirth{false};
     std::atomic<bool> graphics_controls{false}, graphics_vignette{true};
     std::atomic<float> graphics_ao_strength{1},graphics_shadow_scale{1},graphics_bloom{1},graphics_saturation{1};
@@ -361,11 +372,20 @@ struct Values {
     int startup_ao_quality = 0;
     int startup_shadow_resolution = 0;
     int startup_local_shadow_resolution = 0;
+    bool startup_vram_budget = true;
+    bool startup_camera_controls = false;
     bool startup_effects[EffectCount]{};
     bool path_tracing_blocked = false;
     std::atomic<unsigned> path_parts{0};
     std::atomic<int> ray_unavailable{RayAvailable};
     int startup_model_lod = 0;
+    bool startup_ui_4k = true, startup_ui_2k = false, startup_follow_camera_fps_plus = false;
+    bool startup_fullscreen = false, startup_widescreen = true, startup_pc_controls = true, startup_pc_menus = true,
+         startup_rebirth = false, startup_change_appearance = false, startup_jump_key = false;
+    bool startup_pad_swap_sticks = false, startup_pad_invert_look_x = false, startup_pad_invert_look_y = false,
+         startup_pad_gyro_camera = false;
+    int startup_pad_deadzone = 0, startup_pad_trackpad_left = TrackpadAuto, startup_pad_trackpad_right = TrackpadAuto,
+        startup_pad_trackpad_sensitivity = 100, startup_pad_gyro_sensitivity = 100;
     int startup_output_res = OutputDefault;
     int startup_live_resolution = 0;
     bool startup_hdr = false;
@@ -373,6 +393,241 @@ struct Values {
 };
 
 Values& Get();
+
+enum class EngineRowKind { Feature, Toggle, Choice, Text };
+struct EngineRowOption {
+    const char* label;
+    const char* value;
+};
+struct EngineRow {
+    const char* key;
+    const char* title;
+    const char* hint;
+    EngineRowKind kind;
+    const char* fallback;
+    const char* on = "1";
+    const char* off = "0";
+    std::span<const EngineRowOption> options{};
+    const char* run_env = nullptr;
+    const char* run_on = nullptr;
+};
+inline constexpr EngineRowOption GpuIdOptions[] = {{"Auto", ""}, {"First", "0"}, {"Second", "1"}};
+inline constexpr EngineRowOption PipelineThreadOptions[] = {{"Auto", ""}, {"1", "1"}, {"2", "2"}, {"3", "3"},
+                                                            {"4", "4"}, {"6", "6"}, {"8", "8"}};
+inline constexpr EngineRowOption AutoOnOffOptions[] = {{"Auto", ""}, {"On", "1"}, {"Off", "0"}};
+inline constexpr std::size_t EngineRowTextMax = 260;
+inline constexpr EngineRow EngineRows[] = {
+    {"legacy_shaders", "Legacy shader compiler",
+     "Off by default: the native compiler reads constant data through the GPU's constant cache. On compiles the game's "
+     "shaders the way 0.9.33 did: try it if something draws wrong. Switching recompiles every shader once",
+     EngineRowKind::Feature, "0"},
+    {"exp_vram_cleanup", "VRAM cleanup",
+     "Frees video memory held by textures the GPU drew, so long sessions don't fill up VRAM and slow down. Recommended: on",
+     EngineRowKind::Feature, "1"},
+    {"exp_frame_pacing", "Precise frame pacing",
+     "A high-resolution timer and even spacing between frames: steadier frame times and less VRR flicker. Uses a little "
+     "CPU. On by default",
+     EngineRowKind::Feature, "1"},
+    {"exp_thread_priority", "Graphics threads first",
+     "Runs the engine's graphics threads at a higher CPU priority than the game's other threads, so a frame isn't held "
+     "up behind them. On by default",
+     EngineRowKind::Feature, "1"},
+    {"exp_sleep_spin", "Shorter sleep spin",
+     "The game's many short sleeps busy-wait only as long as the timer needs (about 0.2-0.4 ms instead of 0.6 ms), "
+     "leaving that CPU time to the graphics threads. On by default",
+     EngineRowKind::Feature, "1"},
+    {"exp_async_pipelines", "Background shader compiling",
+     "New shaders compile on helper threads instead of freezing the frame: much shorter hitches when you reach a new "
+     "area. On by default",
+     EngineRowKind::Feature, "1"},
+    {"exp_occlusion", "Occlusion culling",
+     "Off by default. The game skips objects hidden behind walls: higher FPS in dense areas, but objects and floors can "
+     "appear late or flicker",
+     EngineRowKind::Feature, "0"},
+    {"exp_fast_draws", "Faster draw thread",
+     "Remembers texture and sampler lookups and hands the end of each frame to the draw thread: higher FPS in busy "
+     "areas. New: turn it off if the game hangs or crashes",
+     EngineRowKind::Feature, "1"},
+    {"exp_compile_skip", "No shader freezes",
+     "While a new shader compiles, the objects that need it appear a moment later instead of the game freezing. New: "
+     "turn it off if something stays missing",
+     EngineRowKind::Feature, "1"},
+    {"exp_fast_loading", "Fast loading",
+     "Loading screens run at 30 FPS: fewer frames leave the CPU to the loading work itself. Not before cutscenes. On by "
+     "default",
+     EngineRowKind::Feature, "1"},
+    {"exp_hot_pages", "Fewer memory write checks",
+     "Memory the game rewrites before almost every use is no longer watched for changes, saving up to about 2 ms a "
+     "frame in busy areas. On by default",
+     EngineRowKind::Feature, "1"},
+    {"exp_guest_in_place", "PC memory model",
+     "The GPU reads the game's memory where it is instead of copies, so far less memory is watched and copied: more of "
+     "the CPU and GPU used. On by default; turn it off if textures look wrong or the game stutters",
+     EngineRowKind::Feature, "1"},
+    {"exp_native_calls", "Native draw calls",
+     "The game's draw calls reach the engine directly instead of as console GPU commands it decodes again. On by "
+     "default; turn it off if something stops drawing",
+     EngineRowKind::Feature, "1"},
+    {"exp_sfx_workaround", "Effect trail crash fix",
+     "For crashes while drawing effect trails on newer Intel CPUs (Witch of Hemwick, for example): stops the crash, and "
+     "that kind of trail is not drawn. Off by default",
+     EngineRowKind::Feature, "0"},
+    {"exp_camera_easing", "Camera easing for high FPS",
+     "With the FPS++ follow camera only: its eases converted for 60 FPS and above. Off by default",
+     EngineRowKind::Feature, "0"},
+    {"fsr4_balanced", "Sharper motion (FSR 4)",
+     "Uses FSR 4's balanced model at Performance and Ultra Performance: fewer trails behind moving characters, a little "
+     "more GPU time",
+     EngineRowKind::Feature, "0"},
+    {"env:LANTERN_GX_DRAWS", "Native renderer: binds",
+     "Lantern's own resource binds. Off by default while the native renderer is rebuilt: today it adds work to every "
+     "draw",
+     EngineRowKind::Toggle, "0"},
+    {"env:LANTERN_GX_TEXTURES", "Native renderer: textures",
+     "Images and depth targets taken from the game's own texture objects. Off by default while the native renderer is "
+     "rebuilt: today it adds work to every draw",
+     EngineRowKind::Toggle, "0"},
+    {"env:LANTERN_GX_BUFFERS", "Native renderer: buffers",
+     "The game's upload memory stays in place. Off by default while the native renderer is rebuilt: today it adds work "
+     "to every draw",
+     EngineRowKind::Toggle, "0"},
+    {"env:LANTERN_GX_RECORDS", "Native renderer: pipelines",
+     "Each draw's pipeline chosen from the game's own state. Off by default while the native renderer is rebuilt: today "
+     "it adds work to every draw",
+     EngineRowKind::Toggle, "0"},
+    {"env:LANTERN_GX_NATIVE", "Native renderer: draws",
+     "Bindings, render state, vertex and index buffers taken from the game's own objects instead of its command "
+     "buffers. Needs Native renderer: pipelines. Off by default while the native renderer is rebuilt: today it adds "
+     "work to every draw",
+     EngineRowKind::Toggle, "0"},
+    {"env:LANTERN_READ_FILTER", "Native renderer: read tracking",
+     "Watches fewer memory reads. Turn off if something draws wrong or crashes", EngineRowKind::Toggle, "1"},
+    {"env:LANTERN_LIFTER", "Native shader compiler",
+     "Lantern's own shader compiler. Switching recompiles every shader once. Turn off if something draws wrong or "
+     "crashes",
+     EngineRowKind::Toggle, "1"},
+    {"env:BB_GPU_ID", "Graphics card",
+     "For laptops and PCs with two graphics cards where the game picks the wrong one. Auto takes the faster one",
+     EngineRowKind::Choice, "", "1", "0", GpuIdOptions},
+    {"env:BB_PIPELINE_THREADS", "Shader compile threads",
+     "How many threads compile new shaders in the background. More finish a new area's shaders sooner but take CPU "
+     "time from the game while they work. Auto: a third of the CPU threads, at most 4",
+     EngineRowKind::Choice, "", "1", "0", PipelineThreadOptions},
+    {"env:BB_FILE_PREFETCH", "Area prefetch (hard disks)",
+     "When the game starts loading a map area, a background thread reads that area's model files into the Windows file "
+     "cache in big sequential reads, so models and textures stop appearing late in front of you. Auto: on when the "
+     "game is installed on a hard disk (an SSD does not need it)",
+     EngineRowKind::Choice, "", "1", "0", AutoOnOffOptions},
+    {"env:LANTERN_FRAMERATE", "Native frame rate",
+     "Lantern Engine sets the game's frame rate itself: every per-frame step follows the time a frame really takes, so "
+     "physics, stamina and animations keep their real speed when a scene runs slower. Off: the older frame-rate "
+     "patches with fixed steps",
+     EngineRowKind::Toggle, "1"},
+    {"env:LANTERN_FRAMERATE_FOLLOW", "Steps follow the frame rate",
+     "With the native frame rate: the game's steps take the frame rate it actually holds. Off: they stay at the chosen "
+     "frame rate, and the game slows down when it runs below it",
+     EngineRowKind::Toggle, "1"},
+    {"env:LANTERN_FRAME_START_PACING", "Frame start pacing",
+     "With a fixed frame rate: each game frame starts on the same clock as the flips, so the game's steps match the "
+     "time each frame is shown, in whole refreshes when the flips follow the display. Off: the game's own limiter",
+     EngineRowKind::Toggle, "1"},
+    {"env:LANTERN_MEMORY_RETRY_LIMIT", "Memory retry limit",
+     "With the PC memory model: game data the processor keeps rewriting stays in system memory after three tries "
+     "instead of moving back and forth for ever, which slowed the game down the longer you played. Off: no limit",
+     EngineRowKind::Toggle, "1"},
+    {"env:BB_SEAMLESS_DEATHS", "Seamless co-op: spectate and party wipe",
+     "Experimental, never run with two hunters. In a boss fight a hunter who dies watches the others through a "
+     "spectator camera, and a party wipe brings everyone back at the lamp without a loading screen. Off: a fallen "
+     "hunter stays down until the boss dies, and a party wipe sends everyone back to the lamp through a loading screen",
+     EngineRowKind::Toggle, "0"},
+    {"env:LANTERN_CAMERA_TIMING", "Camera keeps 30 FPS feel at high frame rates",
+     "Above 30 FPS the game's camera turns, follows and eases once per frame, so with a controller it moves faster and "
+     "less evenly the higher the frame rate. On: those steps follow the frame time. Off: the game's own camera",
+     EngineRowKind::Toggle, "0"},
+    {"env:BB_GAMEPAD", "Preferred gamepad",
+     "Part of a controller's name (DualSense, Xbox, 8BitDo...) or its SDL GUID: that one is used when several are "
+     "connected. Empty: the pad you use takes over",
+     EngineRowKind::Text, ""},
+    {"env:BB_AUDIO", "Run without sound",
+     "Starts without any sound device (silent). Only for finding out whether a sound driver is what keeps the game "
+     "from starting or hangs it",
+     EngineRowKind::Toggle, "", "none", ""},
+    {"env:BB_RESPAWN_DELAY_FIX", "No minimum loading time after death",
+     "Skips the game's 12-second minimum loading screen after dying. Off: the original delay", EngineRowKind::Toggle,
+     "1"},
+    {"env:LANTERN_JOB_SLOTS", "Cutscene freeze fix",
+     "A physics job that boss cutscenes start (Rom, Ludwig, the Queen) gives its memory slot back when it has to try "
+     "again, so the game no longer waits for ever on a black screen. Off: the game's own behaviour",
+     EngineRowKind::Toggle, "1"},
+    {"env:LANTERN_GAME_STATUS", "Live Discord status",
+     "The game tells the launcher the area, the boss, your level, Blood Echoes and Insight, so the Discord status can "
+     "show them. Off: the status shows only its own lines",
+     EngineRowKind::Toggle, "1"},
+    {"env:BB_SOUND_HACK", "Weapon sound save fix",
+     "Sets the flag in the game's save that some weapon and player sounds need (without it they never play), before "
+     "the game reads the save. Off leaves saves untouched",
+     EngineRowKind::Toggle, "1"},
+    {"env:BB_OPTISCALER_COMPAT", "OptiScaler compatibility",
+     "Only when OptiScaler is installed: DLSS calls wait for the GPU queue, and one thread sends the GPU work while its "
+     "frame generation is on, so OptiScaler's hooks don't crash. Off: the engine runs as without OptiScaler",
+     EngineRowKind::Toggle, "1"},
+    {"env:BB_EFFECT_FIXES", "Ebrietas effect fix",
+     "Replaces Ebrietas' trail effect with the one Nexus mod 41 uses, made from your own game files: her rock attacks "
+     "no longer pile up thousands of rocks. Off: the game's own effect. A mod that changes these effect files wins",
+     EngineRowKind::Toggle, "1"},
+    {"env:BB_RED_ZONE_FUNCTIONS", "Intel effect crash fix (test)",
+     "For crashes in effects on Intel 12th-14th gen CPUs: the two effect ribbon writers keep their data where Windows "
+     "can't overwrite it. Every effect stays drawn. Turn off the Effect trail crash fix with it",
+     EngineRowKind::Toggle, "", "1", ""},
+    {"env:BB_INTEL_TONEMAP_FIX", "Intel black tonemap fix",
+     "Adds the Intel Black Tonemap Fix patch: for Intel CPUs where the picture turns black or far too dark (the DLC "
+     "areas most)",
+     EngineRowKind::Toggle, "", "1", ""},
+    {"env:BB_SKIP_GAME_CHECK", "Skip the game files check",
+     "Starts with game files that are not the supported version (base game plus the 1.09 update). Other editions may "
+     "crash, and the engine's patches and PC menus may not apply",
+     EngineRowKind::Toggle, "", "1", ""},
+    {"env:LANTERN_STEPS_OFF", "Engine steps to leave out",
+     "For finding which engine step causes a problem: a comma list of step names (vertex-memo), groups (group:gx), "
+     "all-new, or a half of the steps that are on (@1/2, then @2/2). Empty: every step as the engine sets it",
+     EngineRowKind::Text, ""},
+    {"exp_sharp_ui", "Sharp UI",
+     "Menus, HUD and text drawn at the output resolution instead of 1080p stretched up: much sharper at 1440p and 4K",
+     EngineRowKind::Feature, "0", "1", "0", {}, "BB_SHARP_UI", "1"},
+    {"borderless_fullscreen", "Borderless fullscreen",
+     "Keeps fullscreen a borderless window, so trophy notifications and other windows show on top. Off: the driver may "
+     "switch to exclusive fullscreen (lowest latency, G-SYNC fullscreen-only mode), which hides them",
+     EngineRowKind::Feature, "0", "1", "0", {}, "BB_EXCLUSIVE_FULLSCREEN", "0"},
+};
+inline constexpr int EngineRowCount = int(sizeof(EngineRows) / sizeof(EngineRows[0]));
+inline constexpr int EngineRowIndex(std::string_view key) {
+    for (int r = 0; r < EngineRowCount; ++r) {
+        if (key == EngineRows[r].key) return r;
+    }
+    return -1;
+}
+inline constexpr int EngineRowFastDraws = EngineRowIndex("exp_fast_draws");
+inline constexpr int EngineRowCompileSkip = EngineRowIndex("exp_compile_skip");
+static_assert(EngineRowFastDraws >= 0 && EngineRowCompileSkip >= 0);
+inline constexpr int EngineRowSharpUi = EngineRowIndex("exp_sharp_ui");
+inline constexpr int EngineRowBorderless = EngineRowIndex("borderless_fullscreen");
+inline constexpr int EngineRowPageCount = EngineRowSharpUi;
+static_assert(EngineRowSharpUi > 0 && EngineRowBorderless == EngineRowSharpUi + 1 && EngineRowBorderless + 1 == EngineRowCount);
+enum EnginePresetChoice : int { EnginePresetNew = 0, EnginePresetLegacy, EnginePresetCustom, EnginePresetCount };
+[[nodiscard]] bool EngineRowText(const EngineRow& row, std::string_view value);
+[[nodiscard]] std::string EngineRowRead(const EngineRow& row, std::string_view json_value, bool present);
+[[nodiscard]] std::string EngineRowFallback(const EngineRow& row);
+[[nodiscard]] bool LauncherSettingsKnown();
+[[nodiscard]] bool LauncherSaveFailed();
+[[nodiscard]] std::string EngineRowValue(int row);
+[[nodiscard]] std::string EngineRowStartValue(int row);
+void SetEngineRowValue(int row, std::string value);
+[[nodiscard]] bool EngineRowsChanged();
+[[nodiscard]] bool EngineRowChanged(int row);
+[[nodiscard]] int EnginePresetNow();
+void SetEnginePreset(int preset);
+enum class LauncherSave { Done, Retry };
+[[nodiscard]] LauncherSave SaveLauncherValues();
 
 inline bool LowLatency() {
     return Get().low_latency.load(std::memory_order_relaxed);
@@ -402,7 +657,9 @@ bool ResolutionNeedsRestart();
 enum RestartRow : int {
     RestartModelDetail, RestartCharacterMotion, RestartLiveResolution, RestartHdr, RestartMotionBlurQuality,
     RestartAoQuality, RestartSunShadowResolution, RestartLampShadowResolution, RestartFrameGen, RestartResolution,
-    RestartOptiScaler, RestartRtReflections, RestartRowCount
+    RestartOptiScaler, RestartRtReflections, RestartVramBudget, RestartCameraTuning, RestartUi4k, RestartUi2k,
+    RestartFollowCamera, RestartFullscreen, RestartWidescreen, RestartPcControls, RestartPcMenus, RestartRebirth, RestartMirror,
+    RestartJumpKey, RestartController, RestartSharpUi, RestartBorderless, RestartEngineSwitches, RestartRowCount
 };
 struct RestartRowName {
     const char* label;
@@ -421,6 +678,22 @@ inline constexpr RestartRowName RestartRowNames[] = {
     {"Resolution and upscaler", "Разрешение и апскейлер"},
     {"OptiScaler compatibility", "Совместимость с OptiScaler"},
     {"Ray traced reflections", "Трассированные отражения"},
+    {"Use more VRAM for textures", "Больше VRAM для текстур"},
+    {"Camera tuning", "Настройка камеры"},
+    {"4K menus", "4K-меню"},
+    {"2K menu detail", "Детализация меню 2K"},
+    {"Follow camera", "Камера следования"},
+    {"Fullscreen", "Полный экран"},
+    {"Widescreen", "Широкий экран"},
+    {"PC controls", "Управление для ПК"},
+    {"Lantern menus in the game", "Меню Lantern в игре"},
+    {"Rebirth at the Altar", "Перерождение у Алтаря"},
+    {"Hunter's Dream Mirror", "Зеркало Сна Охотника"},
+    {"Jump on its own key", "Прыжок отдельной клавишей"},
+    {"Controller", "Геймпад"},
+    {"Sharp UI", "Чёткий интерфейс"},
+    {"Borderless fullscreen", "Полный экран без рамки"},
+    {"Engine switches", "Переключатели движка"},
 };
 static_assert(sizeof(RestartRowNames) / sizeof(RestartRowNames[0]) == RestartRowCount);
 inline constexpr int RestartEffectBit = RestartRowCount;
@@ -441,7 +714,8 @@ struct SaveFailures {
     std::uint32_t not_replaced = 0;
     std::uint32_t not_locked = 0;
     std::uint32_t load_unreadable = 0;
-    std::uint32_t dropped = 0;
+    std::uint32_t overdue = 0;
+    std::uint32_t given_up = 0;
 };
 SaveFailures SaveFailureCounts();
 

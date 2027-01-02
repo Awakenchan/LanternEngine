@@ -31,6 +31,8 @@ upscaler-skips: tests/test_upscaler_skips.cpp
 dlss-rules: tests/test_dlss_rules.cpp
 shader-container: tests/test_shader_container.cpp gpu/shim/lifter/container.h gpu/shim/lifter/container_scan.h gpu/shim/lifter/container_scan.cpp gpu/shim/lifter/gcn_decode.cpp gpu/shim/lifter/gcn.h
 fog-scale: tests/test_fog_scale.cpp
+fetch-shape: tests/test_fetch_shape.cpp gpu/shim/engine/fetch_shape.h
+scissor-area: tests/test_scissor_area.cpp gpu/shim/engine/scissor_area.h
 fps-box: tests/test_fps_box.cpp gpu/shim/engine/fps_box.h
 overlay-hold: tests/test_overlay_hold.cpp gpu/shim/input/overlay_hold.h src/sys/pad.c gpu/shim/input/input.cpp
 vram-line: tests/test_vram_line.cpp gpu/shim/engine/vram_line.h
@@ -44,6 +46,7 @@ frame-gen-pacing: tests/test_frame_gen_pacing.cpp
 vblank-watch: tests/test_vblank_watch.cpp gpu/shim/lantern_vblank_watch.h
 fsr-framegen-rules: tests/test_fsr_framegen_rules.cpp
 gc-marks: tests/test_gc_marks.cpp
+vram-budget: tests/test_vram_budget.cpp tests/vram_budget_cases.txt gpu/shim/engine/vram_budget.h
 low-vram: tests/test_low_vram.cpp gpu/shim/engine/vram_census.h gpu/shim/engine/vram_return.h gpu/shim/engine/vram_release.h
 vram-target: tests/test_vram_target.cpp gpu/shim/engine/vram_target.h
 vram-owners: tests/test_vram_owners.cpp gpu/shim/engine/vram_owners.h
@@ -52,6 +55,10 @@ vram-targets: tests/test_vram_targets.cpp gpu/shim/engine/vram_targets.h
 vram-arena: tests/test_vram_arena.cpp gpu/shim/engine/vram_arena.h
 vram-compact: tests/test_vram_compact.cpp gpu/shim/engine/vram_compact.h
 vram-staging: tests/test_vram_staging.cpp gpu/shim/engine/vram_staging.h
+free-trace: tests/test_free_trace.cpp gpu/shim/engine/free_trace.h
+image-bounds: tests/test_image_bounds.cpp gpu/shim/engine/image_bounds.h
+image-holders: tests/test_image_holders.cpp gpu/shim/engine/image_holders.h
+held-image: tests/test_held_image.cpp gpu/shim/engine/held_image.h
 rt-memory: tests/test_rt_memory.cpp gpu/shim/engine/rt_memory.h
 vram-heap: tests/test_vram_heap.cpp gpu/shim/engine/vram_heap.h
 ram-census: tests/test_ram_census.cpp gpu/shim/engine/ram_census.h
@@ -119,7 +126,7 @@ driver-cache-save: tests/test_driver_cache_save.cpp gpu/shadps4/video_core/rende
 scene-proxy-release: tests/test_scene_proxy_release.cpp
 submit-failures: tests/test_submit_failures.cpp
 settings: tests/test_settings.cpp tests/test_settings_writes.cpp gpu/shim/bbport_settings.cpp gpu/shim/input/menu_key.h gpu/shim/bbport_menu_i18n.cpp gpu/shim/bbport_settings.h gpu/shim/lantern_switches.inc gpu/win_compat.h
-launcher: tests/test_settings_writes.cpp gpu/shim/bbport_settings.cpp gpu/shim/input/menu_key.h gpu/shim/bbport_menu_i18n.cpp gpu/shim/lantern_switches.inc gpu/win_compat.h /launcher/*
+launcher: tests/test_settings_writes.cpp tests/vram_budget_cases.txt gpu/shim/bbport_settings.cpp gpu/shim/input/menu_key.h gpu/shim/bbport_menu_i18n.cpp gpu/shim/lantern_switches.inc gpu/win_compat.h /launcher/*
 switches: @always tests/test_switches.cpp gpu/shim/engine/pipe_census.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp gpu/shim/lantern_shown_values.h
 inactive-switches: tests/test_inactive_switches.cpp gpu/shim/inactive_switches.h gpu/shim/lantern_switches.cpp gpu/shim/lantern_switches.h gpu/shim/lantern_switches.inc gpu/shim/lantern_scrub.cpp gpu/shim/engine/loading_rules.h
 package-switches: tests/test_package_switches.cpp start/package_switches.cpp start/package_switches.h start/main.cpp gpu/shim/lantern_shown_values.h gpu/shim/lantern_switches.inc
@@ -146,5 +153,5 @@ gx-index-handle: tests/test_gx_index_handle.cpp gpu/shim/engine/gx_index_handle.
 gx-buffer-handles: tests/test_gx_buffer_handles.cpp gpu/shim/engine/gx_buffer_handles.h gpu/shim/engine/gx_sealed.h
 gx-constant-homes: tests/test_gx_constant_homes.cpp gpu/shim/engine/gx_constant_homes.h gpu/shim/engine/gx_buffer_handles.h
 main-jobs: @solo tests/test_main_jobs.cpp tests/test_main_jobs_image.cpp tools/engine/sha256.cpp gpu/shim/engine/main_jobs.cpp gpu/shim/engine/engine_hooks.cpp gpu/shim/lantern_steps.cpp gpu/shim/lantern_switches.cpp gpu/shim/lantern_scrub.cpp
-gpu-hooks: gpu/* src/* tests/test_discard_kind.cpp tests/test_engine_hooks.cpp tests/test_frame_rate.cpp tests/test_widescreen.cpp tests/test_engine_menu_memory.cpp tests/test_native_local_shadows.cpp tests/test_cheats_code.cpp tests/test_gx_whole_hooks.cpp tests/test_boot_install.cpp tests/test_gpu_runtime_stubs.cpp tools/engine/* tests/golden/*
+gpu-hooks: gpu/* src/* tests/test_discard_kind.cpp tests/test_fetch_parse.cpp tests/test_engine_hooks.cpp tests/test_frame_rate.cpp tests/test_widescreen.cpp tests/test_engine_menu_memory.cpp tests/test_native_local_shadows.cpp tests/test_cheats_code.cpp tests/test_gx_whole_hooks.cpp tests/test_boot_install.cpp tests/test_gpu_runtime_stubs.cpp tools/engine/* tests/golden/*
 build-only: start/* src/lantern.rc tools/* packaging/* shell.nix pgo/* README* third_party/*

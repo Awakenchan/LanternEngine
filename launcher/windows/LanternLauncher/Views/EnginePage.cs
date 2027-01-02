@@ -16,6 +16,7 @@ namespace BloodborneLauncher.Views
         private readonly Control _enginePreset;
         private readonly Dictionary<string, ToggleSwitch> _features = new();
         private readonly Dictionary<string, (string Title, ToggleSwitch Toggle)> _toggles = new();
+        private readonly Dictionary<string, Func<bool>> _values = new();
         private bool _syncing;
 
         public EnginePage() : base(L.T("Engine"), L.T("The engine preset, its features and every engine switch, in one place."))
@@ -30,7 +31,7 @@ namespace BloodborneLauncher.Views
             Group(L.T("Engine features"));
             _enginePreset = ComboRow(SymbolRegular.Options24, L.T("Engine preset"),
                 L.T("New is the current engine. Legacy runs it the way 0.9.33 did: try it if the game crashes or draws something wrong"),
-                EnginePreset.Choices, () => EnginePreset.Current(S), v => EnginePreset.Apply(S, v), changed: SyncFeatures);
+                EnginePreset.Choices, () => EnginePreset.Current(S, Ini), v => EnginePreset.Apply(S, Ini, v), changed: SyncFeatures);
             var exp = Advanced(L.T("Experimental engine features"));
             Toggle(SymbolRegular.Code24, L.T("Legacy shader compiler"),
                 L.T("Off by default: the native compiler reads constant data through the GPU's constant cache. On compiles the game's shaders the way 0.9.33 did: try it if something draws wrong. Switching recompiles every shader once"),
@@ -41,9 +42,9 @@ namespace BloodborneLauncher.Views
             Toggle(SymbolRegular.Timer24, L.T("Precise frame pacing"),
                 L.T("A high-resolution timer and even spacing between frames: steadier frame times and less VRR flicker. Uses a little CPU. On by default"),
                 "exp_frame_pacing", exp);
-            Feature(SymbolRegular.Storage24, L.T("Use more VRAM for textures"),
+            VramFeature(SymbolRegular.Storage24, L.T("Use more VRAM for textures"),
                 L.T("Keeps textures in video memory up to 80% of the card instead of about 40%, so they aren't thrown out and loaded again (the cause of most stutters on 8 GB cards)"),
-                "exp_vram_budget", exp);
+                exp);
             Toggle(SymbolRegular.TopSpeed24, L.T("Graphics threads first"),
                 L.T("Runs the engine's graphics threads at a higher CPU priority than the game's other threads, so a frame isn't held up behind them. On by default"),
                 "exp_thread_priority", exp);
@@ -101,17 +102,26 @@ namespace BloodborneLauncher.Views
         private void Feature(SymbolRegular icon, string title, string hint, string key, Panel into) =>
             _features[key] = Toggle(icon, title, hint, key, into, SyncPreset);
 
+        private void VramFeature(SymbolRegular icon, string title, string hint, Panel into)
+        {
+            var toggle = ToggleRow(icon, title, hint, () => VramBudget.On(Ini), v => VramBudget.Set(Ini, v), into, SyncPreset);
+            _features[VramBudget.IniKey] = toggle;
+            _toggles[VramBudget.IniKey] = (title, toggle);
+            _values[VramBudget.IniKey] = () => VramBudget.On(Ini);
+        }
+
         private ToggleSwitch Toggle(SymbolRegular icon, string title, string hint, string key, Panel into, Action? changed = null)
         {
             var toggle = SettingToggle(icon, title, hint, key, into, changed);
             _toggles[key] = (title, toggle);
+            _values[key] = () => S.Bool(key);
             return toggle;
         }
 
         private void SyncFeatures()
         {
             foreach (var (key, toggle) in _features)
-                toggle.IsChecked = S.Bool(key);
+                toggle.IsChecked = _values[key]();
             SyncPreset();
         }
 
@@ -119,7 +129,7 @@ namespace BloodborneLauncher.Views
         {
             if (_syncing) return;
             _syncing = true;
-            var index = Choices.IndexOf(EnginePreset.Choices, EnginePreset.Current(S));
+            var index = Choices.IndexOf(EnginePreset.Choices, EnginePreset.Current(S, Ini));
             if (_enginePreset is Segmented segmented) segmented.Select(index, notify: false);
             else if (_enginePreset is ComboBox box) box.SelectedIndex = index;
             _syncing = false;
@@ -210,7 +220,7 @@ namespace BloodborneLauncher.Views
         private void ResetAll()
         {
             var switches = EngineSwitches.OnEnginePage.Where(x => EngineSwitches.Changed(S).Any(c => c.Name == x.Env)).Select(x => x.Title);
-            var features = EngineFeatures.Changed(S).Select(k => _toggles.TryGetValue(k, out var t) ? t.Title : k);
+            var features = EngineFeatures.Changed(S, Ini).Select(k => _toggles.TryGetValue(k, out var t) ? t.Title : k);
             var names = features.Concat(switches).ToList();
             if (names.Count == 0)
             {
@@ -221,9 +231,9 @@ namespace BloodborneLauncher.Views
             var list = string.Join("\n", names.Take(shown).Select(n => "• " + n));
             if (names.Count > shown) list += "\n" + L.F($"and {names.Count - shown} more");
             if (!Prompt.Confirm(L.T("Reset engine switches"), L.T("These go back to their defaults:") + "\n\n" + list, L.T("Reset all"))) return;
-            EngineFeatures.Reset(S);
+            EngineFeatures.Reset(S, Ini);
             foreach (var (key, (_, toggle)) in _toggles)
-                toggle.IsChecked = S.Bool(key);
+                toggle.IsChecked = _values[key]();
             SyncPreset();
             EngineSwitches.ResetAll(S);
             foreach (var reset in _resets)

@@ -16,6 +16,15 @@ struct Entry {
 };
 
 constexpr Entry kSpanish[] = {
+    {"Use more VRAM for textures", "Usar más VRAM para texturas"},
+    {"Keeps textures in video memory up to 80% of the card instead of about 40%, so they aren't thrown out and loaded again (the cause of most stutters on 8 GB cards)", "Mantiene las texturas en la memoria de vídeo hasta el 80 % de la tarjeta en lugar de un 40 % aproximadamente, para que no se descarten y se vuelvan a cargar (la causa de la mayoría de los tirones en tarjetas de 8 GB)"},
+    {"Camera tuning", "Ajuste de cámara"},
+    {"Turns the three settings below on", "Activa los tres ajustes de abajo"},
+    {"Game's own", "El del juego"},
+    {"High", "Alto"},
+    {"Very high", "Muy alta"},
+    {"Needs more video memory", "Necesita más memoria de vídeo"},
+    {"BB_GC_PRESSURE_PERCENT or BB_GC_PRESSURE_SECONDS is set for this run and wins over this setting.", "BB_GC_PRESSURE_PERCENT o BB_GC_PRESSURE_SECONDS está definida en esta ejecución y tiene prioridad sobre este ajuste."},
     {"Looks", "Estilos"},
     {"Original look", "Estilo original"},
     {"Better shadows", "Mejores sombras"},
@@ -355,6 +364,15 @@ constexpr Entry kSpanish[] = {
 };
 
 constexpr Entry kPortugueseBrazil[] = {
+    {"Use more VRAM for textures", "Usar mais VRAM para texturas"},
+    {"Keeps textures in video memory up to 80% of the card instead of about 40%, so they aren't thrown out and loaded again (the cause of most stutters on 8 GB cards)", "Mantém texturas na memória de vídeo até 80% da placa em vez de cerca de 40%, para que não sejam descartadas e carregadas de novo (a causa da maioria dos engasgos em placas de 8 GB)"},
+    {"Camera tuning", "Ajuste de câmera"},
+    {"Turns the three settings below on", "Ativa as três configurações abaixo"},
+    {"Game's own", "Do próprio jogo"},
+    {"High", "Alto"},
+    {"Very high", "Muito alta"},
+    {"Needs more video memory", "Precisa de mais memória de vídeo"},
+    {"BB_GC_PRESSURE_PERCENT or BB_GC_PRESSURE_SECONDS is set for this run and wins over this setting.", "BB_GC_PRESSURE_PERCENT ou BB_GC_PRESSURE_SECONDS está definida nesta execução e prevalece sobre esta configuração."},
     {"Looks", "Visuais"},
     {"Original look", "Visual original"},
     {"Better shadows", "Sombras melhores"},
@@ -693,6 +711,15 @@ constexpr Entry kPortugueseBrazil[] = {
 };
 
 constexpr Entry kFrench[] = {
+    {"Use more VRAM for textures", "Utiliser plus de VRAM pour les textures"},
+    {"Keeps textures in video memory up to 80% of the card instead of about 40%, so they aren't thrown out and loaded again (the cause of most stutters on 8 GB cards)", "Garde les textures en mémoire vidéo jusqu'à 80 % de la carte au lieu d'environ 40 %, pour qu'elles ne soient pas évincées puis rechargées (la cause de la plupart des saccades sur les cartes de 8 Go)"},
+    {"Camera tuning", "Réglage de la caméra"},
+    {"Turns the three settings below on", "Active les trois réglages ci-dessous"},
+    {"Game's own", "Celui du jeu"},
+    {"High", "Élevé"},
+    {"Very high", "Très élevée"},
+    {"Needs more video memory", "Nécessite plus de mémoire vidéo"},
+    {"BB_GC_PRESSURE_PERCENT or BB_GC_PRESSURE_SECONDS is set for this run and wins over this setting.", "BB_GC_PRESSURE_PERCENT ou BB_GC_PRESSURE_SECONDS est définie pour cette session et l'emporte sur ce réglage."},
     {"Looks", "Styles"},
     {"Original look", "Style d'origine"},
     {"Better shadows", "Ombres améliorées"},
@@ -1033,6 +1060,15 @@ constexpr Entry kFrench[] = {
 };
 
 constexpr Entry kGerman[] = {
+    {"Use more VRAM for textures", "Mehr VRAM für Texturen nutzen"},
+    {"Keeps textures in video memory up to 80% of the card instead of about 40%, so they aren't thrown out and loaded again (the cause of most stutters on 8 GB cards)", "Hält Texturen im Videospeicher bis zu 80 % der Karte statt etwa 40 %, damit sie nicht verworfen und neu geladen werden (die Ursache der meisten Ruckler bei 8-GB-Karten)"},
+    {"Camera tuning", "Kameraanpassung"},
+    {"Turns the three settings below on", "Schaltet die drei Einstellungen unten ein"},
+    {"Game's own", "Spieleigene"},
+    {"High", "Hoch"},
+    {"Very high", "Sehr hoch"},
+    {"Needs more video memory", "Braucht mehr Videospeicher"},
+    {"BB_GC_PRESSURE_PERCENT or BB_GC_PRESSURE_SECONDS is set for this run and wins over this setting.", "BB_GC_PRESSURE_PERCENT oder BB_GC_PRESSURE_SECONDS ist für diesen Start gesetzt und hat Vorrang vor dieser Einstellung."},
     {"Looks", "Looks"},
     {"Original look", "Originaler Look"},
     {"Better shadows", "Bessere Schatten"},
@@ -1373,6 +1409,15 @@ constexpr Entry kGerman[] = {
 };
 
 constexpr Entry kItalian[] = {
+    {"Use more VRAM for textures", "Più VRAM per le texture"},
+    {"Keeps textures in video memory up to 80% of the card instead of about 40%, so they aren't thrown out and loaded again (the cause of most stutters on 8 GB cards)", "Mantiene le texture nella memoria video fino all'80% della scheda invece di circa il 40%, così non vengono scartate e ricaricate (la causa della maggior parte degli scatti sulle schede da 8 GB)"},
+    {"Camera tuning", "Regolazione della telecamera"},
+    {"Turns the three settings below on", "Attiva le tre impostazioni qui sotto"},
+    {"Game's own", "Quello del gioco"},
+    {"High", "Alto"},
+    {"Very high", "Molto alta"},
+    {"Needs more video memory", "Richiede più memoria video"},
+    {"BB_GC_PRESSURE_PERCENT or BB_GC_PRESSURE_SECONDS is set for this run and wins over this setting.", "BB_GC_PRESSURE_PERCENT o BB_GC_PRESSURE_SECONDS è impostata per questa sessione e prevale su questa impostazione."},
     {"Looks", "Stili"},
     {"Original look", "Stile originale"},
     {"Better shadows", "Ombre migliori"},
@@ -1713,6 +1758,15 @@ constexpr Entry kItalian[] = {
 };
 
 constexpr Entry kPolish[] = {
+    {"Use more VRAM for textures", "Więcej VRAM na tekstury"},
+    {"Keeps textures in video memory up to 80% of the card instead of about 40%, so they aren't thrown out and loaded again (the cause of most stutters on 8 GB cards)", "Utrzymuje tekstury w pamięci wideo do 80% pojemności karty zamiast ok. 40%, więc nie są wyrzucane i wczytywane ponownie (przyczyna większości przycięć na kartach 8 GB)"},
+    {"Camera tuning", "Strojenie kamery"},
+    {"Turns the three settings below on", "Włącza trzy poniższe ustawienia"},
+    {"Game's own", "Ustawienie gry"},
+    {"High", "Wysokie"},
+    {"Very high", "Bardzo wysoka"},
+    {"Needs more video memory", "Wymaga więcej pamięci wideo"},
+    {"BB_GC_PRESSURE_PERCENT or BB_GC_PRESSURE_SECONDS is set for this run and wins over this setting.", "BB_GC_PRESSURE_PERCENT lub BB_GC_PRESSURE_SECONDS jest ustawiona dla tego uruchomienia i ma pierwszeństwo przed tym ustawieniem."},
     {"Looks", "Wyglądy"},
     {"Original look", "Oryginalny wygląd"},
     {"Better shadows", "Lepsze cienie"},
@@ -2050,6 +2104,15 @@ constexpr Entry kPolish[] = {
 };
 
 constexpr Entry kTurkish[] = {
+    {"Use more VRAM for textures", "Dokular için daha fazla VRAM kullan"},
+    {"Keeps textures in video memory up to 80% of the card instead of about 40%, so they aren't thrown out and loaded again (the cause of most stutters on 8 GB cards)", "Dokuları video belleğinde kartın yaklaşık %40'ı yerine %80'ine kadar tutar, böylece atılıp yeniden yüklenmezler (8 GB kartlardaki takılmaların çoğunun nedeni)"},
+    {"Camera tuning", "Kamera ayarı"},
+    {"Turns the three settings below on", "Aşağıdaki üç ayarı açar"},
+    {"Game's own", "Oyunun kendisi"},
+    {"High", "Yüksek"},
+    {"Very high", "Çok yüksek"},
+    {"Needs more video memory", "Daha fazla video belleği gerekir"},
+    {"BB_GC_PRESSURE_PERCENT or BB_GC_PRESSURE_SECONDS is set for this run and wins over this setting.", "Bu çalıştırma için BB_GC_PRESSURE_PERCENT veya BB_GC_PRESSURE_SECONDS ayarlı ve bu ayarın önüne geçer."},
     {"Looks", "Görünümler"},
     {"Original look", "Özgün görünüm"},
     {"Better shadows", "Daha iyi gölgeler"},
@@ -2387,6 +2450,15 @@ constexpr Entry kTurkish[] = {
 };
 
 constexpr Entry kChinese[] = {
+    {"Use more VRAM for textures", "为纹理使用更多显存"},
+    {"Keeps textures in video memory up to 80% of the card instead of about 40%, so they aren't thrown out and loaded again (the cause of most stutters on 8 GB cards)", "纹理最多可占用显卡 80% 的显存，而非约 40%，避免反复释放和加载（这是 8 GB 显卡大部分卡顿的原因）"},
+    {"Camera tuning", "镜头调校"},
+    {"Turns the three settings below on", "启用下方三项设置"},
+    {"Game's own", "游戏原设置"},
+    {"High", "高"},
+    {"Very high", "很高"},
+    {"Needs more video memory", "需要更多显存"},
+    {"BB_GC_PRESSURE_PERCENT or BB_GC_PRESSURE_SECONDS is set for this run and wins over this setting.", "本次运行设置了 BB_GC_PRESSURE_PERCENT 或 BB_GC_PRESSURE_SECONDS，其优先于此设置。"},
     {"Looks", "画面风格"},
     {"Original look", "原版风格"},
     {"Better shadows", "增强阴影"},

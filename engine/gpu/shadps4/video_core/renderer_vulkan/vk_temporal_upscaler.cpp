@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+#include "video_core/renderer_vulkan/vk_image_bounds.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
 #include "video_core/renderer_vulkan/ui_composition.h"
@@ -322,6 +323,52 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
                     BbSettings::Get().upscaler != BbSettings::UpscalerOff ? "on" : "off",
                     static_cast<unsigned long long>(trigger_hash));
     }
+    const bool holders = Lantern::Switches::Get().image_holders;
+    view_cache_holder = BbEngine::ImageHolders::Registration{
+        holders, "upscaler view cache",
+        [this](const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) {
+            return ViewCacheHolds(freed, detail, size);
+        }};
+    frame_ids_holder = BbEngine::ImageHolders::Registration{
+        holders, "upscaler frame ids",
+        [this](const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) {
+            return FrameIdsHold(freed, detail, size);
+        }};
+}
+
+bool TemporalUpscaler::ViewCacheHolds(const BbEngine::ImageHolders::Freed& freed, char* detail,
+                                      std::size_t size) const {
+    for (std::size_t i = 0; i < view_cache.size(); ++i) {
+        const auto& entry = view_cache[i];
+        if (!entry.view) continue;
+        const u64 image = u64(reinterpret_cast<std::uintptr_t>(static_cast<VkImage>(entry.image)));
+        const u64 view = u64(reinterpret_cast<std::uintptr_t>(static_cast<VkImageView>(entry.view)));
+        if (freed.IsUid(entry.uid) || freed.HasImage(image) || freed.HasView(view)) {
+            std::snprintf(detail, size,
+                          "view cache entry %zu: image %#llx uid %llu view %#llx %s, last use %llu of %llu", i,
+                          static_cast<unsigned long long>(image), static_cast<unsigned long long>(entry.uid),
+                          static_cast<unsigned long long>(view), vk::to_string(entry.format).c_str(),
+                          static_cast<unsigned long long>(entry.last_use),
+                          static_cast<unsigned long long>(view_uses));
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TemporalUpscaler::FrameIdsHold(const BbEngine::ImageHolders::Freed& freed, char* detail,
+                                    std::size_t size) const {
+    const std::array<std::pair<VideoCore::ImageId, const char*>, 2> ids{{
+        {scene_color, "scene colour"},
+        {ldr_target, "LDR target"},
+    }};
+    for (const auto& [id, name] : ids) {
+        if (id && freed.IsSlot(id.index, 0)) {
+            std::snprintf(detail, size, "%s slot %u", name, id.index);
+            return true;
+        }
+    }
+    return false;
 }
 
 TemporalUpscaler::~TemporalUpscaler() {
@@ -388,6 +435,11 @@ void TemporalUpscaler::RecordFsr4Reactive(vk::CommandBuffer cmdbuf, vk::ImageVie
 
 void TemporalUpscaler::OnSceneColor(VideoCore::ImageId color) {
     scene_color = color;
+    scene_color_uid = texture_cache.UidOf(color);
+}
+
+VideoCore::Image* TemporalUpscaler::Live(VideoCore::ImageId id, u64 uid) const {
+    return id ? texture_cache.TryGetLiveImage(id, uid) : nullptr;
 }
 
 namespace {
@@ -535,7 +587,9 @@ bool TemporalUpscaler::OnFrameStart() {
     ui_read_barrier = false;
     done_this_frame = false;
     ldr_target = {};
+    ldr_target_uid = 0;
     scene_color = {};
+    scene_color_uid = 0;
     snapshot_taken = false;
     opaque_valid = false;
     mask_ready = false;
@@ -1241,11 +1295,12 @@ void TemporalUpscaler::DebugView(vk::Image target, bool ldr, u32 w, u32 h, u32 o
 void TemporalUpscaler::OnBlendedSceneDraw() {
     // The mask is opt-in (menu, BB_REACTIVE=1): on Bloodborne's thin mist it trades trails for
     // jitter shimmer, which looked worse. Toggle 1 << 27 switches it off.
-    if (snapshot_taken || !scene_color || !Active() || !ReactiveOn()) {
+    auto* color_ptr = Live(scene_color, scene_color_uid);
+    if (snapshot_taken || !color_ptr || !Active() || !ReactiveOn()) {
         return;
     }
     snapshot_taken = true;
-    auto& color = texture_cache.GetImage(scene_color);
+    auto& color = *color_ptr;
     // With a live preset the scene is in the reduced proxy: the mask and the FSR context
     // must use that size, or each frame would recreate the context (native <-> reduced).
     const bool reduced = ReducedScene(color);
@@ -1313,10 +1368,11 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
 }
 
 void TemporalUpscaler::OnSceneComposite() {
-    if (!opaque_valid || mask_ready || failed || !ReactiveOn()) {
+    auto* color_ptr = Live(scene_color, scene_color_uid);
+    if (!opaque_valid || mask_ready || failed || !ReactiveOn() || !color_ptr) {
         return;
     }
-    auto& color = texture_cache.GetImage(scene_color);
+    auto& color = *color_ptr;
     const bool reduced = ReducedScene(color);
     const auto scene = Scaled() ? SceneSize(color.info.size.width, color.info.size.height)
                                 : std::array<u32, 2>{color.info.size.width, color.info.size.height};
@@ -1422,8 +1478,13 @@ void TemporalUpscaler::Run() {
         profiler->Mark(0xF5A0'0000ull ^ std::hash<std::string_view>{}(label),
                        [label] { return std::string{label}; });
     }
-    auto& color = texture_cache.GetImage(scene_color);
-    auto& depth = texture_cache.GetImage(camera_motion.Depth());
+    auto* color_ptr = Live(scene_color, scene_color_uid);
+    auto* depth_ptr = camera_motion.DepthImage();
+    if (!color_ptr || !depth_ptr) {
+        return;
+    }
+    auto& color = *color_ptr;
+    auto& depth = *depth_ptr;
     const u32 ow = color.info.size.width, oh = color.info.size.height;
     const bool reduced = ReducedScene(color) && scene_targets.EligibleScene(depth);
     const u32 w = reduced ? scene_targets.Size().width : ow;
@@ -1796,15 +1857,17 @@ bool TemporalUpscaler::Scaled() const {
 }
 
 void TemporalUpscaler::OnColorTarget(VideoCore::ImageId color) {
-    if (ui_phase || !camera_motion.Depth()) {
+    const auto* depth_ptr = camera_motion.DepthImage();
+    if (ui_phase || !depth_ptr) {
         return;
     }
     const auto& image = texture_cache.GetImage(color);
-    const auto& depth = texture_cache.GetImage(camera_motion.Depth());
+    const auto& depth = *depth_ptr;
     if (UiComposition::FrameFormat(image.info.pixel_format) &&
         image.info.size.width == depth.info.size.width &&
         image.info.size.height == depth.info.size.height) {
         ldr_target = color;
+        ldr_target_uid = image.image_uid;
     }
 }
 
@@ -1887,6 +1950,7 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
         return;
     case UiComposition::Background::Temporal:
         ldr_target = color;
+        ldr_target_uid = texture_cache.UidOf(color);
         RunScaled();
         if (ui_phase) {
             break;
@@ -2065,10 +2129,13 @@ void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
         (ui_depth_format == vk::Format::eD32SfloatS8Uint ? vk::ImageAspectFlagBits::eStencil
                                                       : vk::ImageAspectFlags{});
     // Copy depth if blit is supported; otherwise just clear it (UI depth test still works).
-    const bool copy = depth_id && depth_blit &&
-        texture_cache.GetImage(depth_id).info.pixel_format == ui_depth_format;
+    auto* depth_image = depth_id ? texture_cache.TryGetImage(depth_id, 0) : nullptr;
+    if (depth_image && False(depth_image->flags & VideoCore::ImageFlagBits::Registered)) {
+        depth_image = nullptr;
+    }
+    const bool copy = depth_image && depth_blit && depth_image->info.pixel_format == ui_depth_format;
     if (copy) {
-        runtime.Transit(&texture_cache.GetImage(depth_id), vk::ImageLayout::eTransferSrcOptimal,
+        runtime.Transit(depth_image, vk::ImageLayout::eTransferSrcOptimal,
                         vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
         runtime.FlushBarriers();
     }
@@ -2078,16 +2145,21 @@ void TemporalUpscaler::PrepareUiDepth(VideoCore::ImageId depth_id) {
     vk::Image source{};
     vk::ImageBlit region{};
     if (copy) {
-        const auto& image = texture_cache.GetImage(depth_id);
+        const auto& image = *depth_image;
         source = vk::Image(image.backing->image);
         region = {
             .srcSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, 1},
             .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
-                vk::Offset3D{s32(image.info.size.width), s32(image.info.size.height), 1}},
+                vk::Offset3D{s32(image.backing->image.image_ci.extent.width),
+                             s32(image.backing->image.image_ci.extent.height), 1}},
             .dstSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, 1},
             .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
                 vk::Offset3D{s32(ui_width), s32(ui_height), 1}},
         };
+        if (!BoundBlit(region, image.backing->image.image_ci.extent, ui_depth_image.image_ci.extent,
+                       BbEngine::ImageBounds::Site::UiDepthBlit)) {
+            source = vk::Image{};
+        }
     }
     // bbport: recorded on the recording thread (direct recording here waited for it to finish
     // everything queued, every frame).
@@ -2131,15 +2203,16 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
         profiler->Mark(0xF5A1'0000ull, [] { return std::string{"upscaler RunUiOnly"}; });
     }
     const auto& color = texture_cache.GetImage(color_id);
-    const auto depth_format = depth_id ? texture_cache.GetImage(depth_id).info.pixel_format
-                                      : vk::Format::eD32SfloatS8Uint;
+    const auto* depth_image = depth_id ? texture_cache.TryGetImage(depth_id, 0) : nullptr;
+    const auto depth_format = depth_image ? depth_image->info.pixel_format : vk::Format::eD32SfloatS8Uint;
     EnsureUiResources(target_width, target_height, color.info.pixel_format, depth_format);
     PrepareUiDepth(depth_id);
     // Copy only the background already drawn. The subsequent menu/HUD/text draws execute
     // directly at output resolution, including frames with no scene or camera at all.
     vk::Image source = color.GetImage();
     auto source_layout = vk::ImageLayout::eTransferSrcOptimal;
-    u32 source_width = color.info.size.width, source_height = color.info.size.height;
+    vk::Extent3D source_extent = color.backing->image.image_ci.extent;
+    u32 source_width = source_extent.width, source_height = source_extent.height;
     if (!scaled_session && camera_motion.Depth() && scene_targets.Reduced() &&
         scene_targets.EligibleScene(color)) {
         VideoCore::ImageViewInfo view;
@@ -2149,8 +2222,9 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
                                               vk::AccessFlagBits2::eTransferRead);
         source = proxy.image;
         source_layout = proxy.layout;
-        source_width = render_width;
-        source_height = render_height;
+        source_extent = proxy.extent;
+        source_width = proxy.extent.width;
+        source_height = proxy.extent.height;
     } else {
         runtime.Transit(&texture_cache.GetImage(color_id), vk::ImageLayout::eTransferSrcOptimal,
                         vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
@@ -2183,14 +2257,16 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
     }
     const bool bars = x0 > 0 || y0 > 0 || x1 < s32(ui_width) || y1 < s32(ui_height);
     const auto from = [&](s32 v, u32 dst, u32 src) { return s32(std::lround(double(v) * src / dst)); };
-    const vk::ImageBlit region{
+    vk::ImageBlit region{
         .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
         .srcOffsets = std::array{vk::Offset3D{from(x0, ui_width, source_width), from(y0, ui_height, source_height), 0},
             vk::Offset3D{from(x1, ui_width, source_width), from(y1, ui_height, source_height), 1}},
         .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
         .dstOffsets = std::array{vk::Offset3D{x0, y0, 0}, vk::Offset3D{x1, y1, 1}},
     };
-    scheduler.Record([source, source_layout, ui = vk::Image(ui_image), bars,
+    const bool blit = BoundBlit(region, source_extent, ui_image.image_ci.extent,
+                                BbEngine::ImageBounds::Site::UiColorBlit);
+    scheduler.Record([source, source_layout, ui = vk::Image(ui_image), bars, blit,
                       region](vk::CommandBuffer cmd) {
         vk::ImageMemoryBarrier2 barrier{
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
@@ -2215,8 +2291,10 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
             };
             cmd.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &cleared});
         }
-        cmd.blitImage(source, source_layout, ui, vk::ImageLayout::eTransferDstOptimal, region,
-                      vk::Filter::eLinear);
+        if (blit) {
+            cmd.blitImage(source, source_layout, ui, vk::ImageLayout::eTransferDstOptimal, region,
+                          vk::Filter::eLinear);
+        }
         barrier.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
         barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
         barrier.dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
@@ -2241,14 +2319,22 @@ void TemporalUpscaler::RunScaled() {
         profiler->Mark(0xF5A0'0000ull ^ std::hash<std::string_view>{}(label),
                        [label] { return std::string{label}; });
     }
-    auto& color = texture_cache.GetImage(ldr_target);
+    auto* color_ptr = Live(ldr_target, ldr_target_uid);
+    const auto* last = camera_motion.DepthImage();
+    if (!color_ptr || !last) {
+        return;
+    }
+    auto& color = *color_ptr;
     // The scene fills the top-left w x h of its targets (iw x ih, aligned by the game).
     const u32 iw = color.info.size.width, ih = color.info.size.height;
-    if (const auto& last = texture_cache.GetImage(camera_motion.Depth());
-        last.info.size.width != iw || last.info.size.height != ih) {
+    if (last->info.size.width != iw || last->info.size.height != ih) {
         camera_motion.RepickDepth(iw, ih);
     }
-    auto& depth = texture_cache.GetImage(camera_motion.Depth());
+    auto* depth_ptr = camera_motion.DepthImage();
+    if (!depth_ptr) {
+        return;
+    }
+    auto& depth = *depth_ptr;
     const auto [w, h] = SceneSize(iw, ih);
     const u32 ow = target_width, oh = target_height;
     if (depth.info.size.width != iw || depth.info.size.height != ih || w > ow || h > oh) {

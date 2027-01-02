@@ -21,6 +21,8 @@
 #include "ffx_vk_fsr4_v07.h"
 #include "ffx_vk_fsr4_v07_assets.h"
 #include "bbport_settings.h"
+#include "engine/image_holders.h"
+#include "lantern_switches.h"
 #include "video_core/renderer_vulkan/fsr411/fsr411.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -117,8 +119,50 @@ struct Fsr4Upscaler::Impl {
     bool built_ok = false, built_fatal = false;
     std::string built_problem;
 
+    struct Registered {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        u64 frame = 0;
+    };
+    std::array<Registered, 8> registered{};
+    u32 registered_count = 0;
+    BbEngine::ImageHolders::Registration holder;
+
     Impl(const Instance& instance_, Scheduler& scheduler_)
-        : instance{instance_}, scheduler{scheduler_} {}
+        : instance{instance_}, scheduler{scheduler_},
+          holder{Lantern::Switches::Get().image_holders, "FSR 4 external images",
+                 [this](const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) {
+                     return Holds(freed, detail, size);
+                 }} {}
+
+    bool Holds(const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) const {
+        for (u32 i = 0; i < registered_count; ++i) {
+            const auto& r = registered[i];
+            const u64 image = u64(reinterpret_cast<std::uintptr_t>(r.image));
+            const u64 view = u64(reinterpret_cast<std::uintptr_t>(r.view));
+            if (freed.HasImage(image) || freed.HasView(view)) {
+                std::snprintf(detail, size,
+                              "registry slot %u of %u: image %#llx view %#llx, set at provider frame %llu, now %llu", i,
+                              registered_count, static_cast<unsigned long long>(image),
+                              static_cast<unsigned long long>(view), static_cast<unsigned long long>(r.frame),
+                              static_cast<unsigned long long>(next_frame_id));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void NoteRegistered(VkImage image, VkImageView view) {
+        for (u32 i = 0; i < registered_count; ++i) {
+            if (registered[i].view == view) {
+                registered[i] = {image, view, next_frame_id};
+                return;
+            }
+        }
+        if (registered_count < registered.size()) {
+            registered[registered_count++] = {image, view, next_frame_id};
+        }
+    }
 
     ~Impl() {
         if (prep.joinable()) prep.join();
@@ -220,6 +264,7 @@ struct Fsr4Upscaler::Impl {
         }
         backend = {};
         in_flight.clear();
+        registered_count = 0;
         model = -1;
     }
 
@@ -348,7 +393,12 @@ struct Fsr4Upscaler::Impl {
             .restoreStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             .restoreAccessMask = access,
         };
-        return ffxFsr4VkSetExternalImageState(&backend, &state);
+        const VkResult result = ffxFsr4VkSetExternalImageState(&backend, &state);
+        static const bool holders = Lantern::Switches::Get().image_holders;
+        if (holders && result == VK_SUCCESS) {
+            NoteRegistered(state.image, state.view);
+        }
+        return result;
     }
 
     bool RecordFsr4Vk(const Frame& f) {

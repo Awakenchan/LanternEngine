@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <boost/container/small_vector.hpp>
+#include <cstdio>
 #include <cstdlib>
 #include "bbport_toggles.h"
+#include "engine/image_bounds.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -83,6 +85,117 @@ static vk::Extent3D CopyExtent(const VideoCore::ImageInfo& src, u32 src_mip,
     };
     return {dimension(src.size.width, dst.size.width), dimension(src.size.height, dst.size.height),
             depth};
+}
+
+using BoundedCopies = boost::container::small_vector<vk::BufferImageCopy, 8>;
+
+static BoundedCopies BoundCopies(const VideoCore::Image& image, std::span<const vk::BufferImageCopy> copies,
+                                 BbEngine::ImageBounds::Site site) {
+    namespace Bounds = BbEngine::ImageBounds;
+    const auto& ci = image.backing->image.image_ci;
+    BoundedCopies out;
+    for (const auto& copy : copies) {
+        const auto& sub = copy.imageSubresource;
+        auto fitted = copy;
+        bool keep = sub.mipLevel < ci.mipLevels;
+        if (keep) {
+            const Bounds::Extent extent =
+                Bounds::MipExtent({ci.extent.width, ci.extent.height, ci.extent.depth}, sub.mipLevel);
+            const Bounds::Box asked{copy.imageOffset.x,       copy.imageOffset.y,        copy.imageOffset.z,
+                                    copy.imageExtent.width, copy.imageExtent.height, copy.imageExtent.depth};
+            const Bounds::Box box = Bounds::ClampBox(asked, extent);
+            const Bounds::Range layers = Bounds::ClampRange(sub.baseArrayLayer, sub.layerCount, ci.arrayLayers);
+            keep = !Bounds::Empty(box) && box.x == asked.x && box.y == asked.y && box.z == asked.z &&
+                   layers.base == sub.baseArrayLayer && layers.count > 0;
+            if (keep) {
+                fitted.imageExtent = vk::Extent3D{box.width, box.height, box.depth};
+                fitted.imageSubresource.layerCount = layers.count;
+                if (!fitted.bufferRowLength) {
+                    fitted.bufferRowLength = copy.imageExtent.width;
+                }
+                if (!fitted.bufferImageHeight) {
+                    fitted.bufferImageHeight = copy.imageExtent.height;
+                }
+                if (Bounds::Same(box, asked) && layers.count == sub.layerCount) {
+                    out.push_back(copy);
+                    continue;
+                }
+            }
+        }
+        if (Bounds::Get().ShouldReport(site)) {
+            std::printf("Bounds: %s of image %ux%ux%u %s guest %#llx (%u levels %u layers) asked mip %u layers "
+                        "%u+%u at %d,%d,%d size %ux%ux%u; %s\n",
+                        Bounds::SiteName(site), ci.extent.width, ci.extent.height, ci.extent.depth,
+                        vk::to_string(ci.format).c_str(), static_cast<unsigned long long>(image.info.guest_address),
+                        ci.mipLevels, ci.arrayLayers, sub.mipLevel, sub.baseArrayLayer, sub.layerCount,
+                        copy.imageOffset.x, copy.imageOffset.y, copy.imageOffset.z, copy.imageExtent.width,
+                        copy.imageExtent.height, copy.imageExtent.depth,
+                        keep ? "clamped to the image" : "dropped, nothing of it lies in the image");
+            std::fflush(stdout);
+        }
+        if (keep) {
+            out.push_back(fitted);
+        }
+    }
+    return out;
+}
+
+template <typename Region>
+static bool BoundRegion(const VideoCore::Image& src, const VideoCore::Image& dst, Region& region,
+                        BbEngine::ImageBounds::Site site) {
+    namespace Bounds = BbEngine::ImageBounds;
+    const auto& sci = src.backing->image.image_ci;
+    const auto& dci = dst.backing->image.image_ci;
+    const auto real = [](const vk::ImageCreateInfo& ci, u32 mip) {
+        Bounds::Extent e = Bounds::MipExtent({ci.extent.width, ci.extent.height, ci.extent.depth}, mip);
+        if (ci.imageType != vk::ImageType::e3D) {
+            e.depth = ~0u;
+        }
+        return e;
+    };
+    const auto& ss = region.srcSubresource;
+    const auto& ds = region.dstSubresource;
+    if (ss.mipLevel >= sci.mipLevels || ds.mipLevel >= dci.mipLevels) {
+        if (Bounds::Get().ShouldReport(site)) {
+            std::printf("Bounds: %s asked mip %u of %u-level %ux%u %s into mip %u of %u-level %ux%u %s; dropped\n",
+                        Bounds::SiteName(site), ss.mipLevel, sci.mipLevels, sci.extent.width, sci.extent.height,
+                        vk::to_string(sci.format).c_str(), ds.mipLevel, dci.mipLevels, dci.extent.width,
+                        dci.extent.height, vk::to_string(dci.format).c_str());
+            std::fflush(stdout);
+        }
+        return false;
+    }
+    const Bounds::Extent asked{region.extent.width, region.extent.height, region.extent.depth};
+    const Bounds::Extent fitted = Bounds::ClampCopyExtent(
+        asked, {region.srcOffset.x, region.srcOffset.y, region.srcOffset.z, 0, 0, 0}, real(sci, ss.mipLevel),
+        {region.dstOffset.x, region.dstOffset.y, region.dstOffset.z, 0, 0, 0}, real(dci, ds.mipLevel),
+        src.info.props.is_block == dst.info.props.is_block);
+    const Bounds::Range src_layers = Bounds::ClampRange(ss.baseArrayLayer, ss.layerCount, sci.arrayLayers);
+    const Bounds::Range dst_layers = Bounds::ClampRange(ds.baseArrayLayer, ds.layerCount, dci.arrayLayers);
+    const bool layers_same = Bounds::Same(src_layers, {ss.baseArrayLayer, ss.layerCount}) &&
+                             Bounds::Same(dst_layers, {ds.baseArrayLayer, ds.layerCount});
+    if (Bounds::Same(asked, fitted) && layers_same) {
+        return true;
+    }
+    const bool keep = fitted.width && fitted.height && fitted.depth && src_layers.count && dst_layers.count &&
+                      src_layers.base == ss.baseArrayLayer && dst_layers.base == ds.baseArrayLayer;
+    if (Bounds::Get().ShouldReport(site)) {
+        std::printf("Bounds: %s from %ux%u %s (mip %u, layers %u+%u) into %ux%u %s (mip %u, layers %u+%u) asked "
+                    "%ux%ux%u; %s %ux%ux%u\n",
+                    Bounds::SiteName(site), sci.extent.width, sci.extent.height, vk::to_string(sci.format).c_str(),
+                    ss.mipLevel, ss.baseArrayLayer, ss.layerCount, dci.extent.width, dci.extent.height,
+                    vk::to_string(dci.format).c_str(), ds.mipLevel, ds.baseArrayLayer, ds.layerCount, asked.width,
+                    asked.height, asked.depth, keep ? "clamped to" : "dropped, clamped to", fitted.width,
+                    fitted.height, fitted.depth);
+        std::fflush(stdout);
+    }
+    if (!keep) {
+        return false;
+    }
+    region.extent = vk::Extent3D{fitted.width, fitted.height, fitted.depth};
+    region.srcSubresource.layerCount = src_layers.count;
+    region.dstSubresource.layerCount = dst_layers.count;
+    return true;
 }
 
 static u64 BufferImageCopySize(const vk::BufferImageCopy& copy, const vk::Format pixel_format) {
@@ -287,6 +400,13 @@ Runtime::TransferMark::~TransferMark() {
 void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
                           std::span<const vk::BufferImageCopy> upload_copies) {
     SetBackingSamples(dst, dst->info.num_samples, false);
+    const auto bounded = BoundCopies(*dst, upload_copies, BbEngine::ImageBounds::Site::Upload);
+    const bool asked = !upload_copies.empty();
+    upload_copies = bounded;
+    if (asked && upload_copies.empty()) {
+        dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+        return;
+    }
     scheduler.EndRendering();
     const TransferMark mark{*this, "image upload", *dst};
 
@@ -319,6 +439,12 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
 void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
                             std::span<const vk::BufferImageCopy> download_copies) {
     SetBackingSamples(src, src->info.num_samples);
+    const auto bounded = BoundCopies(*src, download_copies, BbEngine::ImageBounds::Site::Download);
+    const bool asked = !download_copies.empty();
+    download_copies = bounded;
+    if (asked && download_copies.empty()) {
+        return;
+    }
     scheduler.EndRendering();
     const TransferMark mark{*this, "image download", *src};
 
@@ -371,13 +497,16 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
         if (!copy) {
             continue;
         }
-        regions.push_back(vk::ImageCopy{
+        vk::ImageCopy region{
             .srcSubresource{.aspectMask = src_aspect, .mipLevel = mip, .baseArrayLayer = 0,
                             .layerCount = copy.source},
             .dstSubresource{.aspectMask = dst_aspect, .mipLevel = mip, .baseArrayLayer = 0,
                             .layerCount = copy.destination},
             .extent = CopyExtent(src->info, mip, dst->info, mip, copy.depth),
-        });
+        };
+        if (BoundRegion(*src, *dst, region, BbEngine::ImageBounds::Site::ImageCopy)) {
+            regions.push_back(region);
+        }
     }
     if (regions.empty()) {
         return;
@@ -431,6 +560,23 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst) 
         upload.imageSubresource.aspectMask = dst->aspect_mask & ~vk::ImageAspectFlagBits::eStencil;
         upload.imageSubresource.layerCount = layers.destination;
         upload.imageExtent.depth = dst->info.props.is_volume ? layers.depth : 1u;
+        const auto down_fit = BoundCopies(*src, {&download, 1}, BbEngine::ImageBounds::Site::Download);
+        const auto up_fit = BoundCopies(*dst, {&upload, 1}, BbEngine::ImageBounds::Site::Upload);
+        if (down_fit.empty() || up_fit.empty()) {
+            continue;
+        }
+        if (down_fit[0].imageExtent != download.imageExtent || up_fit[0].imageExtent != upload.imageExtent) {
+            const u32 row = download.bufferRowLength ? download.bufferRowLength : download.imageExtent.width;
+            const u32 rows = download.bufferImageHeight ? download.bufferImageHeight : download.imageExtent.height;
+            download = down_fit[0];
+            upload = up_fit[0];
+            download.bufferRowLength = upload.bufferRowLength = row;
+            download.bufferImageHeight = upload.bufferImageHeight = rows;
+            download.imageExtent.width = upload.imageExtent.width =
+                std::min(download.imageExtent.width, upload.imageExtent.width);
+            download.imageExtent.height = upload.imageExtent.height =
+                std::min(download.imageExtent.height, upload.imageExtent.height);
+        }
         copy_size = std::max<u64>(copy_size, BufferImageCopySize(download, src->info.pixel_format));
         regions.emplace_back(download, upload);
     }
@@ -500,7 +646,7 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
     ASSERT(mip_block_h == std::max(src->info.size.height >> src_dim, 1u));
     ASSERT(mip_block_p == std::max(src->info.mips_layout[0].pitch >> src_dim, 1u));
 
-    const vk::ImageCopy image_copy{
+    vk::ImageCopy image_copy{
         .srcSubresource{
             .aspectMask = src->aspect_mask,
             .mipLevel = 0,
@@ -515,6 +661,9 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
         },
         .extent = CopyExtent(src->info, 0, dst->info, mip, copy.depth),
     };
+    if (!BoundRegion(*src, *dst, image_copy, BbEngine::ImageBounds::Site::ImageCopy)) {
+        return;
+    }
 
     SetBackingSamples(dst, dst->info.num_samples);
     SetBackingSamples(src, src->info.num_samples);
@@ -572,6 +721,11 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
 
 void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
                                const VideoCore::SubresourceRange& sub_range) {
+    const auto layers = SanitizeCopyLayers(src->info, dst->info, 0, 0, sub_range.base.layer,
+                                           sub_range.base.layer, sub_range.extent.layers);
+    if (!layers) {
+        return;
+    }
     scheduler.EndRendering();
 
     bool needs_flush =
@@ -585,23 +739,26 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
 
     const auto aspect_mask = src->aspect_mask & dst->aspect_mask;
 
-    const vk::ImageCopy region = {
+    vk::ImageCopy region = {
         .srcSubresource{
             .aspectMask = aspect_mask,
             .mipLevel = 0,
             .baseArrayLayer = sub_range.base.layer,
-            .layerCount = sub_range.extent.layers,
+            .layerCount = layers.source,
         },
         .srcOffset = {0, 0, 0},
         .dstSubresource{
             .aspectMask = aspect_mask,
             .mipLevel = 0,
             .baseArrayLayer = sub_range.base.layer,
-            .layerCount = sub_range.extent.layers,
+            .layerCount = layers.destination,
         },
         .dstOffset = {0, 0, 0},
-        .extent = {dst->info.size.width, dst->info.size.height, 1},
+        .extent = CopyExtent(src->info, 0, dst->info, 0, layers.depth),
     };
+    if (!BoundRegion(*src, *dst, region, BbEngine::ImageBounds::Site::ImageCopy)) {
+        return;
+    }
 
     scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
                       region](vk::CommandBuffer cmdbuf) {
@@ -639,7 +796,7 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
         return;
     }
     if (!needs_resolve) {
-        const vk::ImageCopy region = {
+        vk::ImageCopy region = {
             .srcSubresource{
                 .aspectMask = vk::ImageAspectFlagBits::eColor,
                 .mipLevel = src_range.base.level,
@@ -657,13 +814,16 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
             .extent = CopyExtent(src->info, src_range.base.level, dst->info, dst_range.base.level,
                                  copy.depth),
         };
+        if (!BoundRegion(*src, *dst, region, BbEngine::ImageBounds::Site::Resolve)) {
+            return;
+        }
         scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
                           region](vk::CommandBuffer cmdbuf) {
             cmdbuf.copyImage(src_image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
                              vk::ImageLayout::eTransferDstOptimal, region);
         });
     } else {
-        const vk::ImageResolve region = {
+        vk::ImageResolve region = {
             .srcSubresource{
                 .aspectMask = vk::ImageAspectFlagBits::eColor,
                 .mipLevel = src_range.base.level,
@@ -681,6 +841,9 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
             .extent = CopyExtent(src->info, src_range.base.level, dst->info, dst_range.base.level,
                                  copy.depth),
         };
+        if (!BoundRegion(*src, *dst, region, BbEngine::ImageBounds::Site::Resolve)) {
+            return;
+        }
         scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
                           region](vk::CommandBuffer cmdbuf) {
             cmdbuf.resolveImage(src_image, vk::ImageLayout::eTransferSrcOptimal, dst_image,

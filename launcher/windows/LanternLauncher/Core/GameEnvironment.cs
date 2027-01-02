@@ -160,6 +160,7 @@ namespace BloodborneLauncher.Core
             };
             // The Play page's DLC switch: off, the game is told no add-ons are installed.
             env["BB_DLC"] = s.Bool("dlc_enabled") ? "1" : "0";
+            env["LANTERN_LAUNCHER_SETTINGS"] = Paths.ConfigFile;
             if (s.Bool("dlc_enabled") && DlcDir(s) is { Length: > 0 } dlc) env["BB_DLC_DIR"] = dlc;
             if (RegionPatchOnline is { } region) env["BB_REGION_PATCH_ONLINE"] = region;
             if (ResolutionPatchChoice is { } resolution) env["BB_RESOLUTION_PATCH"] = resolution;
@@ -253,8 +254,11 @@ namespace BloodborneLauncher.Core
                 env["BB_PIPELINE_TAKE"] = "0";
                 env["BB_MODS_ENABLED"] = "0";
             }
-            var (vram, integrated) = GpuMemory();
-            ApplyGcMarks(env, s.Bool("exp_vram_budget") && !s.Bool("safe_mode_next"), vram, integrated);
+            if (s.Bool("safe_mode_next"))
+            {
+                var (vram, integrated) = GpuMemory();
+                ApplyGcMarks(env, false, vram, integrated);
+            }
             // The Hunter's Dream account (scripts/online.py uses it in that pool only).
             foreach (var (variable, value) in ThdStart.Account(s.HuntersDreamToken, s.Str("hd_name"), s.HuntersDreamRefused))
                 env[variable] = value;

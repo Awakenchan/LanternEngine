@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "video_core/renderer_vulkan/vk_point_shadow.h"
+#include "engine/image_holders.h"
 
 #include <algorithm>
 #include <array>
@@ -1254,6 +1255,21 @@ void PointShadow::Flush(bool animate_noise) {
                                  vk::AccessFlagBits2::eMemoryWrite};
             cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
         });
+}
+
+}
+
+namespace Vulkan {
+
+bool PointShadow::HoldsImage(const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) const {
+    for (int i = 0; i < 2; ++i) {
+        if (pending[i] && freed.IsSlot(pending[i].index, pending_uid[i])) {
+            std::snprintf(detail, size, "pending light target %d slot %u uid %llu", i, pending[i].index,
+                          static_cast<unsigned long long>(pending_uid[i]));
+            return true;
+        }
+    }
+    return false;
 }
 
 }

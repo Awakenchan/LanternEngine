@@ -14,6 +14,10 @@
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/texture_cache/image.h"
 
+namespace BbEngine::ImageHolders {
+struct Freed;
+}
+
 namespace VideoCore {
 class TextureCache;
 }
@@ -51,6 +55,7 @@ public:
     }
     void Ended(u64 hash);
     [[nodiscard]] std::array<VAddr, 2> PendingAddresses() const;
+    bool HoldsImage(const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) const;
     void Kept() noexcept {
         ++kept_draws;
     }

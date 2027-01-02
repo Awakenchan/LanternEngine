@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
+#include "engine/image_holders.h"
 
 #include <algorithm>
 #include <chrono>
@@ -416,6 +417,10 @@ void CameraMotion::OnConstants(const float* data) {
     }
 }
 
+VideoCore::Image* CameraMotion::DepthImage() const noexcept {
+    return depth_id ? texture_cache.TryGetLiveImage(depth_id, depth_uid) : nullptr;
+}
+
 void CameraMotion::OnGBufferPass(VideoCore::ImageId depth, float x_sign, float y_sign) {
     if (depth != depth_id) {
         // Another depth target: another G-buffer pass, with its own camera.
@@ -424,12 +429,13 @@ void CameraMotion::OnGBufferPass(VideoCore::ImageId depth, float x_sign, float y
                 std::move(earlier_passes.begin() + 1, earlier_passes.end(), earlier_passes.begin());
                 --earlier_count;
             }
-            earlier_passes[earlier_count++] = {depth_id, pass_camera, pass_has_camera};
+            earlier_passes[earlier_count++] = {depth_id, depth_uid, pass_camera, pass_has_camera};
         }
         depth_id = depth;
         pass_has_camera = false;
         ++frame_gbuffer_passes;
     }
+    depth_uid = texture_cache.UidOf(depth);
     gbuffer_x_sign = x_sign;
     gbuffer_y_sign = y_sign;
 }
@@ -440,9 +446,11 @@ bool CameraMotion::RepickDepth(u32 width, u32 height) {
     }
     std::array<Vulkan::UpscalerSkips::PassDepth, 4> sizes{};
     for (u32 i = 0; i < earlier_count; ++i) {
-        const auto& image = texture_cache.GetImage(earlier_passes[i].depth);
-        sizes[i] = {image.info.size.width, image.info.size.height,
-                    earlier_passes[i].has_camera && earlier_passes[i].camera.valid};
+        const auto* image = texture_cache.TryGetLiveImage(earlier_passes[i].depth, earlier_passes[i].uid);
+        sizes[i] = image ? Vulkan::UpscalerSkips::PassDepth{image->info.size.width, image->info.size.height,
+                                                            earlier_passes[i].has_camera &&
+                                                                earlier_passes[i].camera.valid}
+                         : Vulkan::UpscalerSkips::PassDepth{};
     }
     const int picked = Vulkan::UpscalerSkips::PickDepth(sizes.data(), earlier_count, width, height);
     if (picked < 0) {
@@ -452,12 +460,13 @@ bool CameraMotion::RepickDepth(u32 width, u32 height) {
     static bool told = false;
     if (!told) {
         told = true;
-        const auto& last = texture_cache.GetImage(depth_id);
+        const auto* last = DepthImage();
         std::printf("Camera motion: the last G-buffer depth is %ux%u, the frame %ux%u: an earlier pass's depth "
                     "and camera are used\n",
-                    last.info.size.width, last.info.size.height, width, height);
+                    last ? last->info.size.width : 0u, last ? last->info.size.height : 0u, width, height);
     }
     depth_id = pass.depth;
+    depth_uid = pass.uid;
     pass_camera = pass.camera;
     pass_has_camera = true;
     return true;
@@ -500,6 +509,7 @@ void CameraMotion::OnDisplayPass(VideoCore::ImageId frame) {
     frame_gbuffer_passes = 0;
     earlier_count = 0;
     depth_id = {};
+    depth_uid = 0;
 }
 
 bool CameraMotion::MirroredPasses() const noexcept {
@@ -523,7 +533,11 @@ bool CameraMotion::MirroredPasses() const noexcept {
 }
 
 void CameraMotion::Overlay(VideoCore::ImageId frame) {
-    auto& depth = texture_cache.GetImage(depth_id);
+    auto* depth_ptr = DepthImage();
+    if (!depth_ptr) {
+        return;
+    }
+    auto& depth = *depth_ptr;
     auto& color = texture_cache.GetImage(frame);
     const auto depth_format = depth.info.pixel_format;
     if ((depth_format != vk::Format::eD32Sfloat && depth_format != vk::Format::eD32SfloatS8Uint) ||
@@ -638,6 +652,22 @@ void CameraMotion::Overlay(VideoCore::ImageId frame) {
         device.destroyImageView(depth_view);
         device.destroyImageView(color_view);
     });
+}
+
+bool CameraMotion::HoldsImage(const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) const {
+    if (depth_id && freed.IsSlot(depth_id.index, 0)) {
+        std::snprintf(detail, size, "G-buffer depth slot %u, %u passes this frame", depth_id.index,
+                      frame_gbuffer_passes);
+        return true;
+    }
+    for (u32 i = 0; i < earlier_count; ++i) {
+        const auto id = earlier_passes[i].depth;
+        if (id && freed.IsSlot(id.index, 0)) {
+            std::snprintf(detail, size, "earlier pass %u of %u depth slot %u", i, earlier_count, id.index);
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace Vulkan

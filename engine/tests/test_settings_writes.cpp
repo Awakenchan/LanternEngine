@@ -33,6 +33,9 @@ namespace {
 constexpr int ThreadSaves = 400;
 constexpr std::size_t LongLineLength = 1500;
 constexpr std::chrono::milliseconds ExitLockHold{600};
+constexpr std::chrono::seconds LongLockHold{30};
+constexpr std::chrono::seconds LongLockFlushBound{20};
+constexpr std::chrono::seconds WriterFlushBound{240};
 
 void Require(bool ok, const char* what) {
     if (!ok) {
@@ -284,8 +287,31 @@ void WorkerSavesAndRetries(const fs::path& folder) {
     Require(BbSettings::FlushSaves(std::chrono::seconds(10)), "the save worker finishes after the lock is free");
     Require(Has(ReadAll(file), "sharpness=0.37"), "a save that found the file locked is tried again and written");
     const auto after = BbSettings::SaveFailureCounts();
-    Require(after.not_locked > counts.not_locked && after.dropped == counts.dropped, "the locked tries are counted and nothing is dropped");
+    Require(after.not_locked > counts.not_locked && after.overdue == counts.overdue, "the locked tries are counted and the save was not overdue");
     Require(fs::exists(file.string() + ".lock"), "the lock file stays, so every program locks the same file");
+}
+
+void LongLockKeepsSave(const fs::path& folder) {
+    const fs::path file = folder / "long-lock.ini";
+    WriteAll(file, "upscaler=fsr3\n");
+    UseConfig(file);
+    BbSettings::Load();
+    auto& s = BbSettings::Get();
+    const auto counts = BbSettings::SaveFailureCounts();
+    {
+        const HeldFile lock(fs::path(file.string() + ".lock"));
+        s.sharpness = 0.41f;
+        BbSettings::Save();
+        const auto deadline = std::chrono::steady_clock::now() + LongLockHold;
+        while (BbSettings::SaveFailureCounts().overdue == counts.overdue && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        Require(BbSettings::SaveFailureCounts().overdue > counts.overdue, "a lock held past every retry makes the save overdue");
+        Require(!BbSettings::FlushSaves(std::chrono::milliseconds(0)), "an overdue save is still pending, not dropped");
+        Require(!Has(ReadAll(file), "sharpness=0.41"), "nothing is written while the lock is held");
+    }
+    Require(BbSettings::FlushSaves(LongLockFlushBound), "the overdue save finishes once the lock is free");
+    Require(Has(ReadAll(file), "sharpness=0.41"), "a save that waited past every retry still reaches lantern.ini");
 }
 
 void UnknownAndLongLinesStay(const fs::path& folder) {
@@ -386,12 +412,15 @@ int Writer(const char* path, int cycles) {
         BbSettings::Save();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    const bool flushed = BbSettings::FlushSaves(std::chrono::seconds(30));
+    const bool flushed = BbSettings::FlushSaves(WriterFlushBound);
     const auto counts = BbSettings::SaveFailureCounts();
-    std::printf("engine-writer cycles=%d unreadable=%u not_replaced=%u not_locked=%u dropped=%u flushed=%d\n", cycles,
-                unsigned(counts.unreadable), unsigned(counts.not_replaced), unsigned(counts.not_locked),
-                unsigned(counts.dropped), flushed ? 1 : 0);
-    return flushed && counts.dropped == 0 ? 0 : 1;
+    char last[32];
+    std::snprintf(last, sizeof last, "menu_pos=%.4f,%.4f", double(s.menu_x.load()), double(s.menu_y.load()));
+    const bool kept = Has(ReadAll(path), last);
+    std::printf("engine-writer cycles=%d unreadable=%u not_replaced=%u not_locked=%u overdue=%u flushed=%d last_save=%d\n",
+                cycles, unsigned(counts.unreadable), unsigned(counts.not_replaced), unsigned(counts.not_locked),
+                unsigned(counts.overdue), flushed ? 1 : 0, kept ? 1 : 0);
+    return flushed && kept ? 0 : 1;
 }
 
 int RoundTrip(const char* path) {
@@ -440,6 +469,7 @@ int main(int argc, char** argv) {
     LateKeysKeepLauncherEdits(folder);
     SaveReplacesTheFile(folder);
     WorkerSavesAndRetries(folder);
+    LongLockKeepsSave(folder);
     UnknownAndLongLinesStay(folder);
     AbsentFileGetsHeader(folder);
     TwoWritersKeepEveryKey(folder);

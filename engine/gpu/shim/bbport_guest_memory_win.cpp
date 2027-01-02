@@ -13,6 +13,8 @@
 #include <thread>
 #include <windows.h>
 #include "common/path_util.h"
+#include "bbport_toggles.h"
+#include "engine/free_trace.h"
 #include "engine/ram_census.h"
 #include "engine/vram_arena.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -278,6 +280,9 @@ void ImportChunk(u64 n) {
         return;
     }
     auto* chunk = new Chunk{n * WindowBytes(), size, buffer, memory, 0};
+    BbEngine::FreeTrace::Note(BbEngine::FreeTrace::Path::ImportWindow, BbEngine::FreeTrace::Kind::Import,
+                              BbStats::frame_number.load(std::memory_order_relaxed), 0, size, n * WindowBytes(),
+                              u64(reinterpret_cast<std::uintptr_t>(static_cast<VkDeviceMemory>(memory))), 0);
     {
         std::scoped_lock lk{mutex};
         static std::uint32_t next_index = 0;

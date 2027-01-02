@@ -1360,6 +1360,7 @@ void Instance::CollectPhysicalMemoryInfo() {
             largest_heap_size = memory_props.memoryHeaps[i].size;
         }
     }
+    largest_device_local_heap = largest_heap_size;
     constexpr u64 kSmallVramBytes = 3_GB;
     if (!IsIntegrated() && largest_heap_size != 0 && largest_heap_size < kSmallVramBytes) {
         std::printf("GPU: warning, %llu MiB of VRAM is under the 3 GB the game needs; it starts, but "

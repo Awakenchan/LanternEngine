@@ -4,6 +4,7 @@
 #include "bbport_toggles.h"
 #include "engine/loading.h"
 #include "engine/vram_staging.h"
+#include "engine/free_trace.h"
 #include <algorithm>
 #include <bit>
 #include <cstdio>
@@ -40,6 +41,15 @@ template <class T, class... Args>
 std::unique_ptr<T> MakeStaging(Args&&... args) {
     const BbEngine::VramOwners::Scope owner{BbEngine::VramOwners::Owner::Staging};
     return std::make_unique<T>(std::forward<Args>(args)...);
+}
+
+void TraceStaging(BbEngine::FreeTrace::Path path, BbEngine::FreeTrace::Kind kind, const VideoCore::Buffer& buffer,
+                  u64 tick) {
+    if (!BbEngine::FreeTrace::On()) {
+        return;
+    }
+    BbEngine::FreeTrace::Note(path, kind, BbStats::frame_number.load(std::memory_order_relaxed), 0, buffer.SizeBytes(),
+                              0, u64(reinterpret_cast<std::uintptr_t>(static_cast<VkBuffer>(buffer.Handle()))), tick);
 }
 
 u64 RoundAllocationSize(u64 size) {
@@ -179,10 +189,8 @@ void StagingBufferPool::TickFrame() {
         return;
     }
     ++frame;
-    static const bool low_vram = [] {
-        const char* env = std::getenv("BB_LOW_VRAM_STAGING");
-        return !(env && env[0] == '0');
-    }();
+    static const bool low_vram =
+        BbEngine::VramStaging::QuickTrim(std::getenv("BB_LOW_VRAM_STAGING"), instance.IsLowVramAmd());
     static const u64 vram_idle_frames = [] {
         const char* env = std::getenv("BB_STAGING_VRAM_IDLE_FRAMES");
         return env && env[0] ? std::strtoull(env, nullptr, 10) : u64{300};
@@ -249,6 +257,8 @@ void StagingBufferPool::TrimRing(Ring& ring, u64 keep, u64 idle_frames) {
             !scheduler.IsFree(block.buffer->LastTick())) {
             continue;
         }
+        TraceStaging(BbEngine::FreeTrace::Path::StagingRing, BbEngine::FreeTrace::Kind::Trim, *block.buffer,
+                     block.buffer->LastTick());
         blocks.erase(blocks.begin() + i);
         if (i < ring.current) {
             --ring.current;
@@ -307,14 +317,20 @@ void StagingBufferPool::TrimVramOverKeep() {
     }
     for (std::size_t k = gone.size(); k-- > 0;) {
         vram_given_back += cache[gone[k]].buffer->SizeBytes();
+        TraceStaging(BbEngine::FreeTrace::Path::StagingLarge, BbEngine::FreeTrace::Kind::Free, *cache[gone[k]].buffer,
+                     cache[gone[k]].tick);
         cache.erase(cache.begin() + gone[k]);
     }
 }
 
 void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache, u64 idle_frames) {
     std::erase_if(cache, [this, idle_frames](const LargeBuffer& entry) {
-        return !entry.held && frame - entry.last_used_frame >= idle_frames &&
-               scheduler.IsFree(entry.tick);
+        const bool gone = !entry.held && frame - entry.last_used_frame >= idle_frames && scheduler.IsFree(entry.tick);
+        if (gone) {
+            TraceStaging(BbEngine::FreeTrace::Path::StagingLarge, BbEngine::FreeTrace::Kind::Free, *entry.buffer,
+                         entry.tick);
+        }
+        return gone;
     });
 }
 

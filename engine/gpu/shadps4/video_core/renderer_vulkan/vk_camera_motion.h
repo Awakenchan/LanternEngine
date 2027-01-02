@@ -13,6 +13,10 @@
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/texture_cache/image.h"
 
+namespace BbEngine::ImageHolders {
+struct Freed;
+}
+
 namespace VideoCore {
 class TextureCache;
 }
@@ -57,7 +61,7 @@ public:
 
     /// Both cameras and the scene depth of the current frame are known.
     [[nodiscard]] bool Ready() const noexcept {
-        return current.valid && previous.valid && depth_id;
+        return current.valid && previous.valid && DepthImage();
     }
     /// bbport: the last frame drew more than one G-buffer pass: a menu's 3D preview (character
     /// creation's ChrMake_BG renders two to four), not the world alone. Not a planar reflection:
@@ -68,8 +72,10 @@ public:
         return last_frame_gbuffer_passes > 1 && !last_frame_reflection;
     }
     [[nodiscard]] VideoCore::ImageId Depth() const noexcept {
-        return depth_id;
+        return DepthImage() ? depth_id : VideoCore::ImageId{};
     }
+    [[nodiscard]] VideoCore::Image* DepthImage() const noexcept;
+    bool HoldsImage(const BbEngine::ImageHolders::Freed& freed, char* detail, std::size_t size) const;
     bool RepickDepth(u32 width, u32 height);
     /// The render size in the scene constants (the game's viewport; its targets may be
     /// allocated larger, e.g. 1916x1080 for a 1916x1078 scene), or zero before the first camera.
@@ -163,8 +169,10 @@ private:
     std::array<float, 2> jitter{}, previous_jitter{};
     std::array<u32, 2> render_size{};
     VideoCore::ImageId depth_id{};
+    u64 depth_uid = 0;
     struct EarlierPass {
         VideoCore::ImageId depth{};
+        u64 uid = 0;
         Camera camera{};
         bool has_camera = false;
     };

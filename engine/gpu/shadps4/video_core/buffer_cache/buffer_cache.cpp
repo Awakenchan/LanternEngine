@@ -23,6 +23,7 @@
 #include "engine/vram_area.h"
 #include "engine/game_status.h"
 #include "engine/vram_release.h"
+#include "engine/free_trace.h"
 #include "bbport_sections.h"
 #include "bbport_free_check.h"
 #include "bbport_guest_memory.h"
@@ -502,6 +503,16 @@ static bool EvacuateInUse() {
         return env && env[0] == '1';
     }();
     return on;
+}
+
+static void TraceArena(BbEngine::FreeTrace::Path path, BbEngine::FreeTrace::Kind kind, const Buffer& arena,
+                       VAddr address, u64 size, VkDeviceMemory memory, u64 tick) {
+    if (!BbEngine::FreeTrace::On()) {
+        return;
+    }
+    BbEngine::FreeTrace::Note(path, kind, BbStats::frame_number.load(std::memory_order_relaxed),
+                              arena.BufferDeviceAddress() + (address - arena.cpu_addr), size, address,
+                              u64(reinterpret_cast<std::uintptr_t>(memory)), tick);
 }
 
 static bool PromoteUnderTarget() {
@@ -2488,6 +2499,8 @@ bool BufferCache::EvictVramBlock(u64 block) {
                 .memory = {},
                 .memoryOffset = 0,
             });
+            TraceArena(BbEngine::FreeTrace::Path::VramCleanup, BbEngine::FreeTrace::Kind::Unmap, arena, address,
+                       block_size, static_cast<VkDeviceMemory>(memory), scheduler.CurrentTick());
         }
     }
     resident_ranges.Subtract(block, block + 1);
@@ -2830,6 +2843,9 @@ void BufferCache::FreeEmptyChunks(u32 now) {
             draining_chunk = VK_NULL_HANDLE;
         }
         DropChunkView(memory);
+        BbEngine::FreeTrace::Note(BbEngine::FreeTrace::Path::VramCleanup, BbEngine::FreeTrace::Kind::Free,
+                                  BbStats::frame_number.load(std::memory_order_relaxed), 0, size, 0,
+                                  u64(reinterpret_cast<std::uintptr_t>(memory)), chunk.empty_tick);
         instance.GetDevice().freeMemory(vk::DeviceMemory{memory});
         BbStats::residency_alloc_bytes.fetch_sub(size, std::memory_order_relaxed);
         chunk_freed_bytes.fetch_add(size, std::memory_order_relaxed);
@@ -3291,6 +3307,9 @@ void BufferCache::ProcessDemotions() {
                     .memory = chunk->memory,
                     .memoryOffset = backing.offset << block_shift,
                 });
+                TraceArena(idle ? BbEngine::FreeTrace::Path::VramCleanup : BbEngine::FreeTrace::Path::Promotions,
+                           BbEngine::FreeTrace::Kind::Rebind, arena, address, block_size,
+                           static_cast<VkDeviceMemory>(chunk->memory), tick);
             }
         }
         // Its uploads up to `tick` land in the VRAM copy first; the rebind waits for them.
@@ -4234,6 +4253,8 @@ void BufferCache::QueuePromotions(u64 submitted) {
                     .memory = memory,
                     .memoryOffset = offset,
                 });
+                TraceArena(BbEngine::FreeTrace::Path::Promotions, BbEngine::FreeTrace::Kind::Rebind, arena, address,
+                           block_size, static_cast<VkDeviceMemory>(memory), submitted);
             }
         }
         MarkCpuModified(address, block_size, CpuModifiedBy::Promotion);
@@ -4335,6 +4356,8 @@ void BufferCache::ProcessPendingUnmaps() {
                         .memory = {},
                         .memoryOffset = 0,
                     });
+                    TraceArena(BbEngine::FreeTrace::Path::ImportWindow, BbEngine::FreeTrace::Kind::Unmap, arena, a,
+                               b - a, VK_NULL_HANDLE, scheduler.CurrentTick());
                 }
             }
             resident_ranges.Subtract(range.start, range.end);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/renderer_vulkan/vk_scene_resolution.h"
+#include "engine/image_holders.h"
 #include "video_core/renderer_vulkan/vk_gpu_savings.h"
+#include "video_core/renderer_vulkan/vk_image_bounds.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -242,12 +244,18 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
     for (auto aspect : {vk::ImageAspectFlagBits::eColor, vk::ImageAspectFlagBits::eDepth,
                         vk::ImageAspectFlagBits::eStencil}) {
         if (!(original.aspect_mask & aspect)) continue;
-        const vk::ImageBlit region{
+        vk::ImageBlit region{
             .srcSubresource = {aspect, to_native ? 0u : e.level, 0, 1},
             .srcOffsets = std::array{vk::Offset3D{}, to_native ? reduced : native},
             .dstSubresource = {aspect, to_native ? e.level : 0u, 0, 1},
             .dstOffsets = std::array{vk::Offset3D{}, to_native ? native : reduced},
         };
+        const auto& native_extent = original.backing->image.image_ci.extent;
+        if (!BoundBlit(region, to_native ? e.image.image_ci.extent : native_extent,
+                       to_native ? native_extent : e.image.image_ci.extent,
+                       BbEngine::ImageBounds::Site::SceneProxyBlit)) {
+            continue;
+        }
         // Nearest preserves depth/stencil and avoids assuming linear blit support for
         // integer G-buffer formats. FSR reconstructs color at the HDR scene boundary.
         const vk::Filter filter = linear ? vk::Filter::eLinear : vk::Filter::eNearest;
@@ -524,7 +532,7 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
     e.state.ProxyWrite();
     auto attachment_info = info;
     attachment_info.is_storage = true; // include stencil in attachment views
-    return {e.image, View(e, original, attachment_info), e.layout, e.image.image_ci.usage};
+    return {e.image, View(e, original, attachment_info), e.layout, e.image.image_ci.usage, e.image.image_ci.extent};
 }
 bool SceneTargets::ProxyCurrent(const VideoCore::Image& image, u32 level, u32 levels) const {
     if (copying || !image.scene_proxy || image.info.props.is_depth || levels != 1) {
@@ -553,7 +561,7 @@ std::optional<SceneTargets::Target> SceneTargets::SampleProxy(
     }
     auto& e = *entries.find(Key(image.image_uid, level))->second;
     const auto layout = PrepareSample(image, level);
-    return Target{e.image, View(e, image, info), layout, e.image.image_ci.usage};
+    return Target{e.image, View(e, image, info), layout, e.image.image_ci.usage, e.image.image_ci.extent};
 }
 SceneTargets::Target SceneTargets::Read(VideoCore::ImageId id,
                                        const VideoCore::ImageViewInfo& info,
@@ -561,6 +569,28 @@ SceneTargets::Target SceneTargets::Read(VideoCore::ImageId id,
     auto& original = *lookup(id, 0);
     auto& e = Get(id);
     Transition(e, original.aspect_mask, vk::ImageLayout::eGeneral, stages, access);
-    return {e.image, View(e, original, info), e.layout, e.image.image_ci.usage};
+    return {e.image, View(e, original, info), e.layout, e.image.image_ci.usage, e.image.image_ci.extent};
+}
+bool SceneTargets::HoldsImage(const BbEngine::ImageHolders::Freed& freed, char* detail,
+                              std::size_t size) const {
+    for (const auto& [key, entry] : entries) {
+        if (freed.IsUid(entry->uid)) {
+            std::snprintf(detail, size, "proxy of level %u, source slot %u, %s, %zu proxies live", entry->level,
+                          entry->source.index, tracked.contains(entry->uid) ? "tracked" : "not tracked",
+                          entries.size());
+            return true;
+        }
+    }
+    for (const auto& [key, entry] : recent) {
+        if (entry && freed.IsUid(entry->uid)) {
+            std::snprintf(detail, size, "recent proxy of level %u, source slot %u", entry->level, entry->source.index);
+            return true;
+        }
+    }
+    if (tracked.contains(freed.uid)) {
+        std::snprintf(detail, size, "uid still tracked without a proxy");
+        return true;
+    }
+    return false;
 }
 } // namespace Vulkan
